@@ -8,15 +8,17 @@ use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
 
 pub struct Param {
     pub name: &'static str,
-    value: AtomicI32,
+    // Kept outside the struct so the struct itself is immutable and the compiler
+    // can fold `default` into the search code in normal builds.
+    value: &'static AtomicI32,
     pub default: i32,
     pub min: i32,
     pub max: i32,
 }
 
 impl Param {
-    const fn new(name: &'static str, default: i32, min: i32, max: i32) -> Param {
-        Param { name, value: AtomicI32::new(default), default, min, max }
+    const fn new(name: &'static str, value: &'static AtomicI32, default: i32, min: i32, max: i32) -> Param {
+        Param { name, value, default, min, max }
     }
     #[inline(always)]
     pub fn get(&self) -> i32 {
@@ -36,15 +38,12 @@ impl Param {
 
 macro_rules! params {
     ($($id:ident = $def:expr, $min:expr, $max:expr;)*) => {
-        $(#[allow(non_upper_case_globals)] pub static $id: Param = Param::new(stringify!($id), $def, $min, $max);)*
+        $(#[allow(non_upper_case_globals)] pub static $id: Param = Param::new(stringify!($id), { static V: AtomicI32 = AtomicI32::new($def); &V }, $def, $min, $max);)*
         pub static ALL: &[&Param] = &[$(&$id),*];
     };
 }
 
 params! {
-    // Evaluation scaling
-    T_OptimismScale = 440, 200, 700;
-    T_OptimismDiv = 90, 30, 200;
     // Quiet move futility (move loop)
     T_FutBase = 170, 50, 300;
     T_FutMult = 109, 50, 200;

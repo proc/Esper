@@ -34,10 +34,10 @@ const VERSION: u32 = 0x6A44_8AFA;
 const STACK_TABLE_HASH: u32 = 0x5A7A_B1E5;
 const MAX_THREATS: usize = 256;
 
-pub const DEFAULT_NET_NAME: &str = "nn-684d0e60e71d.nnue";
+pub const DEFAULT_NET_NAME: &str = "nn-cffaa7088d7d.nnue";
 
 #[cfg(feature = "embed")]
-static EMBEDDED: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/nn-684d0e60e71d.nnue"));
+static EMBEDDED: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/nn-cffaa7088d7d.nnue"));
 
 #[repr(C, align(64))]
 #[derive(Clone, Copy)]
@@ -544,6 +544,79 @@ trait IdxSink {
     fn push_if(&mut self, x: u32, cond: bool);
 }
 
+/// Where the next index of a list goes while the list is being filled. A local
+/// of the filling code, so the position stays in a register: pushing through
+/// the list itself reloads and stores its length around every element, as the
+/// compiler cannot tell an element store from a store to the length. Writes are
+/// unchecked; the lists are sized for the most a single move can change.
+struct Cur<T> {
+    p: *mut T,
+}
+
+impl<const N: usize> IdxList<N> {
+    /// Cursor at the end of the list; hand it back with `commit`.
+    #[inline(always)]
+    fn cur(&mut self) -> Cur<u32> {
+        // SAFETY: `n <= N`.
+        Cur { p: unsafe { (self.v.as_mut_ptr() as *mut u32).add(self.n) } }
+    }
+    #[inline(always)]
+    fn commit(&mut self, c: Cur<u32>) {
+        // SAFETY: the cursor came from `cur` and only moved forward.
+        self.n = unsafe { c.p.offset_from(self.v.as_ptr() as *const u32) } as usize;
+        debug_assert!(self.n <= N);
+    }
+}
+
+impl<const N: usize> IdxList16<N> {
+    #[inline(always)]
+    fn cur(&mut self) -> Cur<u16> {
+        // SAFETY: `n <= N`.
+        Cur { p: unsafe { (self.v.as_mut_ptr() as *mut u16).add(self.n) } }
+    }
+    #[inline(always)]
+    fn commit(&mut self, c: Cur<u16>) {
+        // SAFETY: the cursor came from `cur` and only moved forward.
+        self.n = unsafe { c.p.offset_from(self.v.as_ptr() as *const u16) } as usize;
+        debug_assert!(self.n <= N);
+    }
+}
+
+impl IdxSink for Cur<u32> {
+    #[inline(always)]
+    fn push(&mut self, x: u32) {
+        unsafe {
+            self.p.write(x);
+            self.p = self.p.add(1);
+        }
+    }
+    #[inline(always)]
+    fn push_if(&mut self, x: u32, cond: bool) {
+        unsafe {
+            self.p.write(x);
+            self.p = self.p.add(cond as usize);
+        }
+    }
+}
+
+impl IdxSink for Cur<u16> {
+    #[inline(always)]
+    fn push(&mut self, x: u32) {
+        debug_assert!(x <= u16::MAX as u32);
+        unsafe {
+            self.p.write(x as u16);
+            self.p = self.p.add(1);
+        }
+    }
+    #[inline(always)]
+    fn push_if(&mut self, x: u32, cond: bool) {
+        unsafe {
+            self.p.write(x as u16);
+            self.p = self.p.add(cond as usize);
+        }
+    }
+}
+
 impl<const N: usize> IdxSink for IdxList<N> {
     #[inline(always)]
     fn push(&mut self, x: u32) {
@@ -600,6 +673,8 @@ fn psq_diff<const N: usize>(
 ) {
     let base = psq_base(persp, ksq, block);
     let orient = orientation(persp, ksq);
+    let (adds_list, subs_list) = (adds, subs);
+    let (mut adds, mut subs) = (adds_list.cur(), subs_list.cur());
     for c in 0..2 {
         for pt in PAWN..=KING {
             let o = old.0[c] & old.1[pt];
@@ -618,6 +693,8 @@ fn psq_diff<const N: usize>(
             }
         }
     }
+    adds_list.commit(adds);
+    subs_list.commit(subs);
 }
 
 /// All piece-attacks-piece relations of a position in a perspective-independent
@@ -754,12 +831,12 @@ fn threat_code(from: usize, to: usize, attacker: u8, attacked: u8) -> u32 {
 /// squares appear at one square and vanish at the other, so neither is listed
 /// (Stockfish's noRaysContaining).
 #[inline(always)]
-fn piece_threats<V: ThreatView, const N: usize, const XRAY: bool>(
+fn piece_threats<V: ThreatView, const XRAY: bool>(
     tb: &V,
     pc: u8,
     sq: usize,
-    with: &mut IdxList<N>,
-    without: &mut IdxList<N>,
+    with: &mut Cur<u32>,
+    without: &mut Cur<u32>,
     other: usize,
 ) {
     let pt = piece_type(pc);
@@ -824,7 +901,9 @@ fn piece_threats<V: ThreatView, const N: usize, const XRAY: bool>(
 /// Threat changes from `p0` to `p1`, worked out from the pieces that left and
 /// arrived rather than by rescanning both boards. A threat can appear in both
 /// lists; the accumulator arithmetic is linear, so that is harmless.
-fn threat_changes_inc<const N: usize>(p0: &Position, p1: &Position, added: &mut IdxList<N>, removed: &mut IdxList<N>) {
+fn threat_changes_inc<const N: usize>(p0: &Position, p1: &Position, added_list: &mut IdxList<N>, removed_list: &mut IdxList<N>) {
+    let (mut added_cur, mut removed_cur) = (added_list.cur(), removed_list.cur());
+    let (added, removed) = (&mut added_cur, &mut removed_cur);
     let mut changed = (p0.by_color[0] ^ p1.by_color[0]) | (p0.by_color[1] ^ p1.by_color[1]);
     for pt in PAWN..=KING {
         changed |= p0.by_type[pt] ^ p1.by_type[pt];
@@ -837,19 +916,21 @@ fn threat_changes_inc<const N: usize>(p0: &Position, p1: &Position, added: &mut 
             if p0.board[to] == 0 {
                 // Quiet move (or promotion): lift on the old board, set down on
                 // the new one; neither needs a working copy.
-                piece_threats::<_, N, true>(p0, p0.board[from], from, removed, added, to);
-                piece_threats::<_, N, true>(p1, p1.board[to], to, added, removed, from);
+                piece_threats::<_, true>(p0, p0.board[from], from, removed, added, to);
+                piece_threats::<_, true>(p1, p1.board[to], to, added, removed, from);
             } else {
                 // Capture: lift the mover, then swap victim for mover on `to`.
                 // `to` stays occupied, so no line through it changes (no
                 // x-rays), and the board between the two steps differs from
                 // `p1` only on `to`, which neither piece's threats read.
-                piece_threats::<_, N, true>(p0, p0.board[from], from, removed, added, 64);
-                piece_threats::<_, N, false>(p1, p0.board[to], to, removed, added, 64);
-                piece_threats::<_, N, false>(p1, p1.board[to], to, added, removed, 64);
+                piece_threats::<_, true>(p0, p0.board[from], from, removed, added, 64);
+                piece_threats::<_, false>(p1, p0.board[to], to, removed, added, 64);
+                piece_threats::<_, false>(p1, p1.board[to], to, added, removed, 64);
             }
+            added_list.commit(added_cur);
+            removed_list.commit(removed_cur);
             if FAST_PATH_CANCEL {
-                cancel_duplicates(added, removed);
+                cancel_duplicates(added_list, removed_list);
             }
             return;
         }
@@ -861,7 +942,7 @@ fn threat_changes_inc<const N: usize>(p0: &Position, p1: &Position, added: &mut 
         let sq = pop_lsb(&mut c);
         let pc = tb.board[sq];
         if pc != 0 {
-            piece_threats::<_, N, true>(&tb, pc, sq, removed, added, 64);
+            piece_threats::<_, true>(&tb, pc, sq, removed, added, 64);
             tb.toggle(sq, pc);
         }
     }
@@ -872,10 +953,12 @@ fn threat_changes_inc<const N: usize>(p0: &Position, p1: &Position, added: &mut 
         let pc = p1.board[sq];
         if pc != 0 {
             tb.toggle(sq, pc);
-            piece_threats::<_, N, true>(&tb, pc, sq, added, removed, 64);
+            piece_threats::<_, true>(&tb, pc, sq, added, removed, 64);
         }
     }
-    cancel_duplicates(added, removed);
+    added_list.commit(added_cur);
+    removed_list.commit(removed_cur);
+    cancel_duplicates(added_list, removed_list);
 }
 
 /// Drop threats that were both lost and regained: each costs two row updates.
@@ -1101,6 +1184,7 @@ fn threat_changes(p0: &Position, p1: &Position, added: &mut IdxList<MAX_THREATS>
 /// Feature rows to add and subtract for perspective `p` (oriented by `orient`),
 /// given the threat changes and the pawns before and after.
 #[allow(clippy::too_many_arguments)]
+#[inline(always)]
 fn tp_rows<const N: usize, S: IdxSink>(
     net: &Network,
     p: usize,
@@ -1557,14 +1641,17 @@ fn compute_tp_diff(net: &Network, cur: &mut Entry, p0: &Position, p1: &Position)
         let mover = p0.board[from];
         let cap = p0.board[to];
         let placed = p1.board[to];
+        let (mut a, mut r) = (added.cur(), removed.cur());
         if cap == 0 {
-            piece_threats::<_, MAX_THREATS, true>(p0, mover, from, &mut removed, &mut added, to);
-            piece_threats::<_, MAX_THREATS, true>(p1, placed, to, &mut added, &mut removed, from);
+            piece_threats::<_, true>(p0, mover, from, &mut r, &mut a, to);
+            piece_threats::<_, true>(p1, placed, to, &mut a, &mut r, from);
         } else {
-            piece_threats::<_, MAX_THREATS, true>(p0, mover, from, &mut removed, &mut added, 64);
-            piece_threats::<_, MAX_THREATS, false>(p1, cap, to, &mut removed, &mut added, 64);
-            piece_threats::<_, MAX_THREATS, false>(p1, placed, to, &mut added, &mut removed, 64);
+            piece_threats::<_, true>(p0, mover, from, &mut r, &mut a, 64);
+            piece_threats::<_, false>(p1, cap, to, &mut r, &mut a, 64);
+            piece_threats::<_, false>(p1, placed, to, &mut a, &mut r, 64);
         }
+        added.commit(a);
+        removed.commit(r);
         if FAST_PATH_CANCEL {
             cancel_duplicates(&mut added, &mut removed);
         }
@@ -1579,7 +1666,10 @@ fn compute_tp_diff(net: &Network, cur: &mut Entry, p0: &Position, p1: &Position)
             let (adds, subs) = (&mut cur.tp_adds[p], &mut cur.tp_subs[p]);
             adds.clear();
             subs.clear();
-            tp_rows(net, p, orient, &added, &removed, (w0, b0), (w1, b1), adds, subs);
+            let (mut a, mut s) = (adds.cur(), subs.cur());
+            tp_rows(net, p, orient, &added, &removed, (w0, b0), (w1, b1), &mut a, &mut s);
+            adds.commit(a);
+            subs.commit(s);
         }
     }
     cur.tp_diff_ok = true;
@@ -1763,12 +1853,14 @@ impl NnueState {
         // Row addresses: piece-square changes and every active threat and
         // pawn-pair feature; then one pass updates the cache and builds `out`.
         let mut tidx = IdxList::<TP_LIST>::new();
+        let mut tc = tidx.cur();
         for &t in &self.threats_buf[..self.threats_len] {
             let idx = net.luts.threat_index(t, persp, orient);
-            tidx.push_if(idx, (idx as usize) < THREAT_DIMS);
+            tc.push_if(idx, (idx as usize) < THREAT_DIMS);
         }
         let (w, b) = (pos.pieces(WHITE, PAWN), pos.pieces(BLACK, PAWN));
-        net.luts.pair_indices(persp, orient, w | b, w, b, &mut tidx);
+        net.luts.pair_indices(persp, orient, w | b, w, b, &mut tc);
+        tidx.commit(tc);
         let mut pa = [std::ptr::null::<i8>(); 64];
         let mut ps = [std::ptr::null::<i8>(); 64];
         let mut ta = [std::mem::MaybeUninit::<*const i8>::uninit(); TP_LIST];
@@ -2155,6 +2247,7 @@ unsafe fn transform_neon_impl<const DOT: bool>(
         let m1 = vreinterpretq_u8_u16(vmull_u8(x1, y1));
         vshrq_n_u8::<1>(vuzp2q_u8(m0, m1))
     };
+    let mut word = 0u64;
     for j in (0..H).step_by(32) {
         let q0 = step16(j);
         let q1 = step16(j + 16);
@@ -2170,7 +2263,16 @@ unsafe fn transform_neon_impl<const DOT: bool>(
             let t1 = vreinterpretq_u16_u32(vtstq_u32(u1, u1));
             let packed = vtrn1q_u16(t0, t1);
             let byte = vaddvq_u16(vandq_u16(packed, vld1q_u16(MASK8.as_ptr())));
-            *bits.get_unchecked_mut(base_group as usize / 8 + j / 32) = byte as u8;
+            // Gather eight bytes in a register and store them as one word: the
+            // layer reads the bitset back as 64-bit words, and a wide load over
+            // separate byte stores cannot be forwarded from the store buffer.
+            let k = j / 32;
+            word |= (byte as u64) << (8 * (k & 7));
+            if k & 7 == 7 {
+                let at = bits.as_mut_ptr().add(base_group as usize / 8 + k - 7) as *mut u64;
+                at.write_unaligned(word);
+                word = 0;
+            }
         } else {
             let lo = vaddvq_u32(vandq_u32(vtstq_u32(u0, u0), bit4));
             let hi = vaddvq_u32(vandq_u32(vtstq_u32(u1, u1), bit4));

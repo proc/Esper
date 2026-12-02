@@ -165,14 +165,20 @@ impl TT {
 
     #[inline]
     pub fn probe(&self, key: u64) -> Option<TtData> {
+        // Branch-free scan: which slot holds the key is unpredictable, so test all
+        // five and branch once on the result.
         let b = self.bucket(key);
+        let mut hit = 0u64;
         for i in 0..ENTRIES_PER_BUCKET {
             let data = b.data[i].load(Relaxed);
-            if b.matches(i, key, data) {
-                return Some(unpack(data));
-            }
+            let m = (b.check[i].load(Relaxed) == check32(key, data)) as u64;
+            hit |= data & m.wrapping_neg();
         }
-        None
+        if hit != 0 {
+            Some(unpack(hit))
+        } else {
+            None
+        }
     }
 
     #[inline]

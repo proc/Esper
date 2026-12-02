@@ -201,6 +201,8 @@ struct Stack {
     prior_nmp_fail_high: i32,
     /// Which continuation table this ply's move feeds: in check * 2 + capture.
     cont_block: usize,
+    /// This ply's move is a capture onto a square the opponent attacks.
+    cap_att: bool,
 }
 
 /// Stockfish's reduction table: `SF_REDUCTIONS[i] = (2872.0 / 128.0 * (i as f64).ln()) as i32`.
@@ -227,14 +229,14 @@ static SF_REDUCTIONS: [i32; 256] = [
 #[inline(always)]
 fn sf_reduction(improving: bool, depth: i32, move_count: i32) -> i32 {
     let scale = SF_REDUCTIONS[depth.clamp(0, 255) as usize] * SF_REDUCTIONS[move_count.clamp(0, 255) as usize];
-    scale + !improving as i32 * scale * 197 / 512 + 948
+    scale + !improving as i32 * scale * 193 / 512 + 961
 }
 
 /// Divisor turning history into plies of pruning depth.
 #[inline(always)]
 fn lmr_divisor(depth: i32) -> i32 {
     let d = depth.min(16);
-    3000 + 7 * (d - 8) * (d - 8)
+    2989 + 6 * (d - 9) * (d - 8)
 }
 
 /// `ESPER_DEBUG_TIME` set in the environment: print each move's time decisions to stderr.
@@ -270,19 +272,21 @@ pub struct Searcher {
     pv_len: [usize; MAX_PLY + 2],
     // history heuristics
     butterfly: Box<[[i16; 4096]; 2]>,
-    capture_hist: Box<[[[i16; 8]; 64]; 16]>,
+    capture_hist: Box<[[[i16; 16]; 64]; 16]>,
     /// Continuation, pawn and correction histories (shared between threads).
     hist: Arc<SharedHist>,
     /// Butterfly-style history for the first few plies of the current search.
     low_ply_hist: Box<[[i16; 4096]; LOW_PLY_SIZE]>,
     /// Quiet move that last refuted a given (piece, to-square) move.
     counter: Vec<Move>,
+    /// The opponent's attack maps of the position at each ply, worked out once
+    /// per position and shared by move ordering and pruning.
+    threat_info: Vec<std::cell::Cell<ThreatInfo>>,
     /// Correction by move pairs: (move k plies back, previous move), k = 2, 4, 6.
     cont_corr: Vec<i16>,
     /// How often the hash move turned out best at non-PV nodes.
     tt_move_hist: i16,
     /// Optimism of each side, from the root move's running average score.
-    optimism: [i32; 2],
     /// Depth of the current iteration.
     root_depth: i32,
     /// Look harder for a mate: the root score already suggests one.
@@ -352,7 +356,7 @@ fn interpolate(x: f64, x0: f64, x1: f64, y0: f64, y1: f64) -> f64 {
 /// Bonus for a move that caused a cutoff at the given depth.
 #[inline(always)]
 fn stat_bonus(depth: i32) -> i32 {
-    (133 * depth - 81).min(1487)
+    (133 * depth - 85).min(1379)
 }
 
 /// Penalty for the moves tried before the one that caused the cutoff.
@@ -433,7 +437,7 @@ impl<T> std::ops::DerefMut for PlyVec<T> {
 pub struct SharedHist {
     /// Continuation history, `[in check][capture][piece-to of the earlier move][piece-to]`.
     cont_hist: Box<[AtomicI16]>,
-    /// Stand-in row for a missing earlier move (Stockfish's sentinel): reads -586
+    /// Stand-in row for a missing earlier move (Stockfish's sentinel): reads -553
     /// and is never written.
     cont_sentinel: Box<[AtomicI16]>,
     /// Indexed by pawn structure, piece and destination.
@@ -449,8 +453,8 @@ pub struct SharedHist {
 }
 
 /// Stockfish's starting values.
-const CONT_HIST_FILL: i16 = -586;
-const PAWN_HIST_FILL: i16 = -1338;
+const CONT_HIST_FILL: i16 = -553;
+const PAWN_HIST_FILL: i16 = -1292;
 const CORR_FILL: i16 = -5;
 
 impl SharedHist {
@@ -708,9 +712,10 @@ impl Picker {
     }
 
     /// Captures and promotions: victim value plus capture history.
-    fn score_captures(&mut self, s: &Searcher, pos: &Position, at: usize) -> usize {
+    fn score_captures(&mut self, s: &Searcher, ply: usize, pos: &Position, at: usize) -> usize {
         let mut list = MoveList::new();
         generate(pos, &mut list, true, false);
+        let threats = if list.as_slice().is_empty() { 0 } else { s.threat_info(ply).all };
         let mut out = at;
         for &m in list.as_slice() {
             if m == self.tt_move {
@@ -719,7 +724,7 @@ impl Picker {
             let pc = unsafe { *pos.board.get_unchecked(m.from()) } as usize;
             // En passant lands on an empty square: no victim, as in Stockfish.
             let victim = if m.flag() == FLAG_EP { 0 } else { piece_type(unsafe { *pos.board.get_unchecked(m.to()) }) };
-            let v = s.capture_hist[pc][m.to()][victim] as i32 + 7 * PIECE_VALUE[victim];
+            let v = s.capture_hist[pc][m.to()][victim | ((threats >> m.to()) as usize & 1) << 3] as i32 + 7 * PIECE_VALUE[victim];
             self.put(out, Ext { v, m, _pad: 0 });
             out += 1;
         }
@@ -733,33 +738,14 @@ impl Picker {
         let us = pos.stm;
         let them = us ^ 1;
         let occ = pos.occ();
-        // Enemy sliders see through our king (Stockfish's threat squares).
-        let occ_no_king = occ ^ bit(pos.king_sq(us));
         let detailed = true;
 
         // Squares attacked by enemy pieces of lesser value than the mover.
         let mut lesser = [0u64; 8];
         let mut checks = [0u64; 8];
         if detailed {
-            let pawns = pos.pieces(them, PAWN);
-            let pawn_att = if them == WHITE {
-                ((pawns & !FILE_A) << 7) | ((pawns & !FILE_H) << 9)
-            } else {
-                ((pawns & !FILE_A) >> 9) | ((pawns & !FILE_H) >> 7)
-            };
-            let (mut minor_att, mut rook_att) = (0u64, 0u64);
-            let mut b = pos.pieces(them, KNIGHT);
-            while b != 0 {
-                minor_att |= knight_attacks(pop_lsb(&mut b));
-            }
-            let mut b = pos.pieces(them, BISHOP);
-            while b != 0 {
-                minor_att |= bishop_attacks(pop_lsb(&mut b), occ_no_king);
-            }
-            let mut b = pos.pieces(them, ROOK);
-            while b != 0 {
-                rook_att |= rook_attacks(pop_lsb(&mut b), occ_no_king);
-            }
+            let ti = s.threat_info(ply);
+            let (pawn_att, minor_att, rook_att) = (ti.pawn, ti.minor, ti.rook);
             lesser[KNIGHT] = pawn_att;
             lesser[BISHOP] = pawn_att;
             lesser[ROOK] = pawn_att | minor_att;
@@ -786,7 +772,8 @@ impl Picker {
         let [t0, t1, t2] = self.tried;
         let mut out = at;
         for &m in list.as_slice() {
-            if m == self.tt_move || m == t0 || m == t1 || m == t2 {
+            // Without killer stages `tried` stays empty: skip those compares.
+            if m == self.tt_move || (KILLERS && (m == t0 || m == t1 || m == t2)) {
                 continue;
             }
             // Killers and the countermove get lighter reductions in this search, so
@@ -872,7 +859,7 @@ impl Picker {
                         self.end_cur = self.score_evasions(s, ply, pos, 0);
                         self.stage = Stage::All;
                     } else {
-                        self.end_cur = self.score_captures(s, pos, 0);
+                        self.end_cur = self.score_captures(s, ply, pos, 0);
                         self.stage = if self.noisy_only { Stage::All } else { Stage::GoodCapture };
                     }
                     let end = self.end_cur;
@@ -958,7 +945,7 @@ impl Picker {
                         while self.cur < self.end_cur {
                             let e = self.get(self.cur);
                             self.cur += 1;
-                            if e.m == self.tt_move || e.m == k0 || e.m == k1 || e.m == counter {
+                            if e.m == self.tt_move || (KILLERS && (e.m == k0 || e.m == k1 || e.m == counter)) {
                                 continue;
                             }
                             if e.v > GOOD_QUIET_THRESHOLD {
@@ -980,7 +967,8 @@ impl Picker {
                     while self.cur < self.end_cur {
                         let e = self.get(self.cur);
                         self.cur += 1;
-                        if e.m == self.tt_move || (self.cur > self.end_bad_caps && (e.m == k0 || e.m == k1 || e.m == counter))
+                        if e.m == self.tt_move
+                            || (KILLERS && self.cur > self.end_bad_caps && (e.m == k0 || e.m == k1 || e.m == counter))
                         {
                             continue;
                         }
@@ -1047,6 +1035,7 @@ impl Searcher {
                     tt_pv: false,
                     prior_nmp_fail_high: 0,
                     cont_block: 0,
+                    cap_att: false,
                 };
                 MAX_PLY + 8
             ]),
@@ -1054,13 +1043,13 @@ impl Searcher {
             pv: vec![[Move::NONE; MAX_PLY + 2]; MAX_PLY + 2],
             pv_len: [0; MAX_PLY + 2],
             butterfly: vec![[-5i16; 4096]; 2].into_boxed_slice().try_into().unwrap(),
-            capture_hist: vec![[[-742i16; 8]; 64]; 16].into_boxed_slice().try_into().unwrap(),
+            capture_hist: vec![[[-731i16; 16]; 64]; 16].into_boxed_slice().try_into().unwrap(),
             hist,
-            low_ply_hist: vec![[102i16; 4096]; LOW_PLY_SIZE].into_boxed_slice().try_into().unwrap(),
+            low_ply_hist: vec![[105i16; 4096]; LOW_PLY_SIZE].into_boxed_slice().try_into().unwrap(),
             counter: vec![Move::NONE; 1024],
+            threat_info: vec![std::cell::Cell::new(ThreatInfo { key: 0, all: 0, pawn: 0, minor: 0, rook: 0 }); MAX_PLY + 8],
             cont_corr: vec![5; 1024 * 1024],
-            tt_move_hist: 0,
-            optimism: [0; 2],
+            tt_move_hist: -40,
             root_depth: 1,
             seek_mate: false,
             prev_time_reduction: 0.85,
@@ -1111,14 +1100,14 @@ impl Searcher {
 
     pub fn clear(&mut self) {
         self.butterfly.iter_mut().for_each(|a| a.fill(-5));
-        self.capture_hist.iter_mut().flatten().for_each(|a| a.fill(-742));
+        self.capture_hist.iter_mut().flatten().for_each(|a| a.fill(-731));
         // Shared tables are cleared once, by the main thread.
         if self.id == 0 || !SHARED_HISTORY {
             self.hist.clear();
         }
         self.counter.fill(Move::NONE);
         self.cont_corr.fill(5);
-        self.tt_move_hist = 0;
+        self.tt_move_hist = -40;
         self.prev_time_reduction = 0.85;
         self.prev_avg_score = NONE;
         self.prev_best_score = NONE;
@@ -1160,9 +1149,9 @@ impl Searcher {
         self.best_score = 0;
         self.best_pv.clear();
         self.root_nodes.fill(0);
-        self.low_ply_hist.iter_mut().for_each(|a| a.fill(102));
+        self.low_ply_hist.iter_mut().for_each(|a| a.fill(105));
         // Stockfish decays the move history at the start of every search.
-        self.butterfly.iter_mut().flatten().for_each(|h| *h = (*h as i32 * 729 / 1024) as i16);
+        self.butterfly.iter_mut().flatten().for_each(|h| *h = (*h as i32 * 720 / 1024) as i16);
         for s in self.ss.iter_mut() {
             s.mv = Move::NONE;
             s.cont = NO_CONT;
@@ -1324,27 +1313,16 @@ impl Searcher {
         v.clamp(-MATE_BOUND + 1, MATE_BOUND - 1)
     }
 
-    /// Stockfish's post-processing of the network output: agreement with a plain
-    /// material count makes the evaluation bolder, optimism leans towards the
-    /// side that is doing well at the root, then material and 50-move scaling.
+    /// Stockfish's post-processing of the network output: scaling by the
+    /// material on the board, then damping as the 50-move counter runs up.
     #[inline]
     fn scale_eval_sf(&self, nnue: i32, pos: &Position) -> i32 {
         const VAL: [i32; 7] = [0, 208, 781, 825, 1276, 2538, 0];
-        let (us, them) = (pos.stm, pos.stm ^ 1);
-        let mut se = 0;
         let mut npm = 0;
-        for pt in PAWN..=QUEEN {
-            let (a, b) = (popcount(pos.pieces(us, pt)) as i32, popcount(pos.pieces(them, pt)) as i32);
-            se += VAL[pt] * (a - b);
-            if pt != PAWN {
-                npm += VAL[pt] * (a + b);
-            }
+        for pt in KNIGHT..=QUEEN {
+            npm += VAL[pt] * popcount(pos.by_type[pt]) as i32;
         }
-        let optimism = self.optimism[us];
-        let se_norm = se * 1024 / (se.abs() + 1024);
-        let nnue_norm = nnue * 1024 / (nnue.abs() + 1024);
-        let correl = se_norm * nnue_norm / 512;
-        let mut v = nnue + (nnue + optimism) * correl / 65536;
+        let mut v = nnue;
         let material = 521 * popcount(pos.by_type[PAWN]) as i32 + npm;
         v += (material as i64 * v as i64 / 90649) as i32;
         v -= v * pos.rule50.min(100) as i32 / 189;
@@ -1386,11 +1364,11 @@ impl Searcher {
             self.cont_corr[self.cont_corr_row(ply, back) * 1024 + self.ss[ply - 1].cont] as i32
         };
         let cntcv = if ply >= 1 && self.ss[ply - 1].cont != NO_CONT {
-            7885 * (cont(2) + cont(4)) + 6307 * cont(6)
+            8335 * cont(2) + 8337 * cont(4) + 6237 * cont(6)
         } else {
-            80695
+            76511
         };
-        13806 * pcv + 9512 * micv + 11615 * (wnp + bnp) + cntcv
+        14120 * pcv + 9650 * micv + 12401 * (wnp + bnp) + cntcv
     }
 
     /// Stockfish-style correction update with `bonus` in [-256, 256].
@@ -1399,12 +1377,12 @@ impl Searcher {
         let stm = pos.stm;
         let h = &*self.hist;
         hist_update_at(h.pawn_corr(pos.by_type[QUEEN] != 0, stm, pos.pawn_key), bonus, SF_CORR_LIMIT);
-        hist_update_at(h.minor_corr(stm, pos.minor_key), bonus * 150 / 128, SF_CORR_LIMIT);
-        hist_update_at(h.nonpawn_corr(WHITE, stm, pos.nonpawn_key[WHITE]), bonus * 186 / 128, SF_CORR_LIMIT);
-        hist_update_at(h.nonpawn_corr(BLACK, stm, pos.nonpawn_key[BLACK]), bonus * 186 / 128, SF_CORR_LIMIT);
+        hist_update_at(h.minor_corr(stm, pos.minor_key), bonus * 144 / 128, SF_CORR_LIMIT);
+        hist_update_at(h.nonpawn_corr(WHITE, stm, pos.nonpawn_key[WHITE]), bonus * 179 / 128, SF_CORR_LIMIT);
+        hist_update_at(h.nonpawn_corr(BLACK, stm, pos.nonpawn_key[BLACK]), bonus * 179 / 128, SF_CORR_LIMIT);
         if ply >= 1 && self.ss[ply - 1].cont != NO_CONT {
             let to = self.ss[ply - 1].cont;
-            for (back, w) in [(2usize, 130), (4, 70), (6, 35)] {
+            for (back, w) in [(2usize, 124), (4, 70), (6, 32)] {
                 let idx = self.cont_corr_row(ply, back) * 1024 + to;
                 hist_update(&mut self.cont_corr[idx], bonus * w / 128, SF_CORR_LIMIT);
             }
@@ -1491,9 +1469,9 @@ impl Searcher {
     /// Update the continuation histories of the move `idx` (piece * 64 + to) played
     /// at `ply`, pairing it with the moves made 1, 2, 3, 4 and 6 plies earlier.
     fn update_cont(&mut self, ply: usize, in_check: bool, idx: usize, bonus: i32) {
-        const WEIGHTS: [(usize, i32); 5] = [(1, 520), (2, 390), (3, 145), (4, 251), (6, 209)];
+        const WEIGHTS: [(usize, i32); 5] = [(1, 511), (2, 345), (3, 151), (4, 257), (6, 203)];
         // Entries that already agree with each other reinforce the update.
-        const CONSISTENCY: [i32; 6] = [94, 103, 110, 106, 119, 126];
+        const CONSISTENCY: [i32; 6] = [95, 98, 113, 108, 123, 119];
         let mut positive = 0;
         for (back, weight) in WEIGHTS {
             if in_check && back > 2 {
@@ -1517,16 +1495,30 @@ impl Searcher {
     fn update_quiet(&mut self, ply: usize, pos: &Position, m: Move, bonus: i32) {
         hist_update(&mut self.butterfly[pos.stm][m.from_to()], bonus, MAIN_HIST_LIMIT);
         if ply < LOW_PLY_SIZE {
-            hist_update(&mut self.low_ply_hist[ply][m.from_to()], bonus * 712 / 1024, MAIN_HIST_LIMIT);
+            hist_update(&mut self.low_ply_hist[ply][m.from_to()], bonus * 734 / 1024, MAIN_HIST_LIMIT);
         }
         let idx = pos.board[m.from()] as usize * 64 + m.to();
-        self.update_cont(ply, pos.in_check(), idx, bonus * 750 / 1024);
+        self.update_cont(ply, pos.in_check(), idx, bonus * 795 / 1024);
         let pawn_idx = self.pawn_hist_base(&pos) + idx;
-        let scale = if bonus > -4 { 1104 } else { 459 };
+        let scale = if bonus > -5 { 1056 } else { 423 };
         hist_update_at(&self.hist.pawn_hist[pawn_idx], bonus * scale / 1024, PAWN_HIST_LIMIT);
     }
 
     /// The stored refutation of the opponent's last move, if any.
+    #[inline(always)]
+    fn threat_info(&self, ply: usize) -> ThreatInfo {
+        let pos = &self.pos[ply];
+        // SAFETY: `threat_info` has an entry for every ply `pos` has.
+        let slot = unsafe { self.threat_info.get_unchecked(ply) };
+        let t = slot.get();
+        if t.key == pos.key {
+            return t;
+        }
+        let t = pos.threat_info();
+        slot.set(t);
+        t
+    }
+
     #[inline(always)]
     fn counter_move(&self, ply: usize) -> Move {
         if ply >= 1 && self.ss[ply - 1].cont != NO_CONT {
@@ -1536,11 +1528,11 @@ impl Searcher {
         }
     }
 
-    fn update_capture(&mut self, pos: &Position, m: Move, bonus: i32) {
+    fn update_capture(&mut self, pos: &Position, m: Move, bonus: i32, threats: u64) {
         let pc = pos.board[m.from()] as usize;
         // En passant lands on an empty square: slot 0, as Stockfish's piece_on(to).
         let victim = if m.flag() == FLAG_EP { 0 } else { piece_type(pos.board[m.to()]) };
-        hist_update(&mut self.capture_hist[pc][m.to()][victim], bonus, CAPTURE_HIST_LIMIT);
+        hist_update(&mut self.capture_hist[pc][m.to()][victim | ((threats >> m.to()) as usize & 1) << 3], bonus, CAPTURE_HIST_LIMIT);
     }
 
     /// Start loading the hash entry of the position after `m` as soon as the move
@@ -1573,6 +1565,7 @@ impl Searcher {
     fn make_null(&mut self, ply: usize) {
         self.ss[ply].mv = Move::NONE;
         self.ss[ply].cont = NO_CONT;
+        self.ss[ply].cap_att = false;
         self.pos[ply + 1] = self.pos[ply].make_null();
         let key = self.pos[ply + 1].key;
         self.tt.prefetch(self.pos[ply + 1].tt_key());
@@ -1616,14 +1609,14 @@ impl Searcher {
                     + tune::T_CapFutBase.get()
                     + tune::T_CapFutMult.get() * lmr_depth
                     + PIECE_VALUE[victim]
-                    + 134 * capt_hist / 1024;
+                    + 117 * capt_hist / 1024;
                 if fut <= alpha {
                     return true;
                 }
             }
         }
         // Exchange test, in centipawns (Stockfish's margin is in units of 208 per pawn).
-        let margin = (tune::T_CapSeeMult.get() * depth + capt_hist * 34 / 1024) * 100 / 208;
+        let margin = (tune::T_CapSeeMult.get() * depth + capt_hist * 33 / 1024) * 100 / 208;
         !self.stalemate_sac(pos, m, alpha) && !pos.see_ge(m, -margin)
     }
 
@@ -1734,7 +1727,8 @@ impl Searcher {
 
     /// `pv_node` is the node type the caller chose, as Stockfish's template
     /// argument (not inferred from the window, which a PV node can narrow).
-    fn qsearch(&mut self, ply: usize, mut alpha: i32, beta: i32, pv_node: bool) -> i32 {
+    fn qsearch<const PV: bool>(&mut self, ply: usize, mut alpha: i32, beta: i32) -> i32 {
+        let pv_node = PV;
         self.pv_len[ply] = 0;
         if self.nodes & 1023 == 0 {
             self.check_time();
@@ -1799,7 +1793,7 @@ impl Searcher {
             }
             if best >= beta {
                 // Lean the stand-pat score toward beta.
-                best = (441 * best + 583 * beta) / 1024;
+                best = (478 * best + 546 * beta) / 1024;
                 if tte.is_none() {
                     self.tt.store(pos.tt_key(), Move::NONE, NONE, raw_eval, DEPTH_UNSEARCHED, BOUND_LOWER, false);
                 }
@@ -1831,7 +1825,7 @@ impl Searcher {
             move_count += 1;
             if best > -MATE_BOUND {
                 let gives_check = pos.gives_check(m);
-                if !gives_check && Some(m.to()) != prev_to && futility_base > -MATE_BOUND && !m.is_promo() {
+                if !gives_check && Some(m.to()) != prev_to && futility_base > -MATE_BOUND {
                     if move_count > 2 {
                         continue;
                     }
@@ -1861,7 +1855,7 @@ impl Searcher {
                 }
             }
             self.make(ply, m);
-            let score = -self.qsearch(ply + 1, -beta, -alpha, pv_node);
+            let score = -self.qsearch::<PV>(ply + 1, -beta, -alpha);
             self.unmake();
             if self.stopped {
                 return 0;
@@ -1892,7 +1886,7 @@ impl Searcher {
             }
         }
         if best.abs() < MATE_BOUND && best > beta {
-            best = (462 * best + 562 * beta) / 1024;
+            best = (482 * best + 542 * beta) / 1024;
         }
         let bound = if best >= beta { BOUND_LOWER } else { BOUND_UPPER };
         self.tt.store(pos.tt_key(), best_move, score_to_tt(best, ply), raw_eval, 0, bound, tt_pv);
@@ -1902,11 +1896,13 @@ impl Searcher {
     // -- main search ------------------------------------------------------------
 
     #[allow(clippy::too_many_arguments)]
-    fn search(&mut self, ply: usize, mut alpha: i32, mut beta: i32, mut depth: i32, cut_node: bool, pv_node: bool) -> i32 {
+    fn search<const PV: bool>(&mut self, ply: usize, mut alpha: i32, mut beta: i32, mut depth: i32, cut_node: bool) -> i32 {
+        let pv_node = PV;
         if depth <= 0 {
-            return self.qsearch(ply, alpha, beta, pv_node);
+            return self.qsearch::<PV>(ply, alpha, beta);
         }
-        let root = ply == 0;
+        // Only a PV search starts at the root.
+        let root = PV && ply == 0;
         self.pv_len[ply] = 0;
         if self.nodes & 1023 == 0 {
             self.check_time();
@@ -1918,6 +1914,9 @@ impl Searcher {
             self.seldepth = ply + 1;
         }
         let pos = self.pos_at(ply);
+        // This ply's stack entry, addressed once: the buffer is never resized and
+        // going through `self.ss` makes every access reload the base and rescale.
+        let ssp: *mut Stack = unsafe { self.ss.0.as_mut_ptr().add(ply) };
         let in_check = pos.checkers != 0;
         let mut near_rep = false;
         if !root {
@@ -1943,16 +1942,16 @@ impl Searcher {
             }
         }
         let all_node = !pv_node && !cut_node;
-        let prior_reduction = if ply > 0 { std::mem::take(&mut self.ss[ply - 1].reduction) } else { 0 };
-        self.ss[ply].stat_score = 0;
-        self.ss[ply].move_count = 0;
-        self.ss[ply + 1].prior_nmp_fail_high = 0;
-        self.ss[ply].follow_pv = root
-            || (self.ss[ply - 1].follow_pv
+        let prior_reduction = if ply > 0 { std::mem::take(&mut unsafe { &mut *ssp.wrapping_sub(1) }.reduction) } else { 0 };
+        unsafe { &mut *ssp }.stat_score = 0;
+        unsafe { &mut *ssp }.move_count = 0;
+        unsafe { &mut *ssp.wrapping_add(1) }.prior_nmp_fail_high = 0;
+        unsafe { &mut *ssp }.follow_pv = root
+            || (unsafe { &mut *ssp.wrapping_sub(1) }.follow_pv
                 && ply - 1 < self.best_pv.len()
-                && self.ss[ply - 1].mv == self.best_pv[ply - 1]);
+                && unsafe { &mut *ssp.wrapping_sub(1) }.mv == self.best_pv[ply - 1]);
 
-        let excluded = self.ss[ply].excluded;
+        let excluded = unsafe { &mut *ssp }.excluded;
         // Esper's old check extension; Stockfish has none.
         if SF_CHECK_EXT
             && in_check
@@ -1964,7 +1963,7 @@ impl Searcher {
             depth += 1;
         }
         depth = depth.min(MAX_PLY as i32 - 1);
-        self.ss[ply + 2].cutoff_cnt = 0;
+        unsafe { &mut *ssp.wrapping_add(2) }.cutoff_cnt = 0;
         // NearRep (Esper's own) blocks hash cutoffs one repetition early; Stockfish
         // relies on its draw detection alone.
         if SF_PARITY {
@@ -1974,12 +1973,12 @@ impl Searcher {
         // The hash table is probed in singular (excluded-move) searches too; only the
         // cutoff is skipped there, and the PV flag carries over from the outer visit.
         let tte = self.tt.probe(pos.tt_key());
-        self.ss[ply].tt_hit = tte.is_some();
+        unsafe { &mut *ssp }.tt_hit = tte.is_some();
         let mut tt_move = Move::NONE;
         let mut tt_score = NONE;
         let mut tt_depth = -1;
         let mut tt_bound = 0;
-        let mut tt_pv = if excluded.is_none() { pv_node || tte.is_some_and(|t| t.pv) } else { self.ss[ply].tt_pv };
+        let mut tt_pv = if excluded.is_none() { pv_node || tte.is_some_and(|t| t.pv) } else { unsafe { &mut *ssp }.tt_pv };
         if let Some(t) = tte {
             tt_score = if t.bound == 0 { NONE } else { score_from_tt(t.score, ply, pos.rule50) };
             tt_depth = t.depth;
@@ -1992,8 +1991,42 @@ impl Searcher {
         if root && !self.root_move.is_none() && pos.is_pseudo_legal(self.root_move) {
             tt_move = self.root_move;
         }
-        self.ss[ply].tt_pv = tt_pv;
+        unsafe { &mut *ssp }.tt_pv = tt_pv;
         let tt_capture = tt_move.is_capture_stage();
+
+        // Hash cutoff (run before the static evaluation and the hindsight depth adjustment; Stockfish runs it after them. Measured here: 1.1% cheaper per node and +3.8 +/- 8.3 Elo at fixed nodes): with enough depth, update the
+        // histories as for a cutoff, then return unless the 50-move rule is near or
+        // the position after the hash move disagrees.
+        if !pv_node
+            && excluded.is_none()
+            && !near_rep
+            && tt_score != NONE
+            && if SF_TT_DEPTH { tt_depth > depth - (tt_score <= beta) as i32 } else { tt_depth >= depth }
+        {
+            if tt_bound & (if tt_score >= beta { BOUND_LOWER } else { BOUND_UPPER }) != 0
+                && (!SF_TT_CUTOFF || cut_node == (tt_score >= beta) || depth > 4)
+            {
+                if tt_score >= beta && !tt_move.is_none() {
+                    if !tt_capture {
+                        self.update_quiet(ply, &pos, tt_move, 142 * depth);
+                    }
+                    // The opponent's early quiet move ran into a known refutation.
+                    if ply >= 1 {
+                        let prev = unsafe { &mut *ssp.wrapping_sub(1) };
+                        if prev.cont != NO_CONT && !prev.mv.is_capture() && prev.move_count < 5 {
+                            let prev_in_check = self.pos[ply - 1].in_check();
+                            self.update_cont(ply - 1, prev_in_check, prev.cont, -2240);
+                        }
+                    }
+                }
+                if pos.rule50 < 96 && self.tt_cutoff_confirmed(&pos, tt_move, tt_score, beta, depth) {
+                    return tt_score;
+                }
+            } else if depth > 5 {
+                // Deep enough but bounded the wrong way: let the entry be replaced sooner.
+                self.tt.penalize(pos.tt_key(), 1);
+            }
+        }
 
         // Correction value, computed once per node as Stockfish does.
         let corr_raw = if SF_CORRECTION { self.correction_raw(ply) } else { 0 };
@@ -2005,10 +2038,10 @@ impl Searcher {
         if in_check {
             raw_eval = NONE;
             // Stockfish carries the evaluation from two plies back through a check.
-            static_eval = if SF_EVAL_STORE && ply >= 2 { self.ss[ply - 2].static_eval } else { NONE };
+            static_eval = if SF_EVAL_STORE && ply >= 2 { unsafe { &mut *ssp.wrapping_sub(2) }.static_eval } else { NONE };
             eval = static_eval;
         } else if !excluded.is_none() {
-            static_eval = self.ss[ply].static_eval;
+            static_eval = unsafe { &mut *ssp }.static_eval;
             raw_eval = static_eval;
             eval = static_eval;
         } else {
@@ -2028,16 +2061,16 @@ impl Searcher {
                 eval = tt_score;
             }
         }
-        self.ss[ply].static_eval = static_eval;
+        unsafe { &mut *ssp }.static_eval = static_eval;
 
         let mut improving = if SF_PARITY {
-            static_eval != NONE && ply >= 2 && self.ss[ply - 2].static_eval != NONE && static_eval > self.ss[ply - 2].static_eval
+            static_eval != NONE && ply >= 2 && unsafe { &mut *ssp.wrapping_sub(2) }.static_eval != NONE && static_eval > unsafe { &mut *ssp.wrapping_sub(2) }.static_eval
         } else {
             !in_check && {
-                if ply >= 2 && self.ss[ply - 2].static_eval != NONE {
-                    static_eval > self.ss[ply - 2].static_eval
-                } else if ply >= 4 && self.ss[ply - 4].static_eval != NONE {
-                    static_eval > self.ss[ply - 4].static_eval
+                if ply >= 2 && unsafe { &mut *ssp.wrapping_sub(2) }.static_eval != NONE {
+                    static_eval > unsafe { &mut *ssp.wrapping_sub(2) }.static_eval
+                } else if ply >= 4 && unsafe { &mut *ssp.wrapping_sub(4) }.static_eval != NONE {
+                    static_eval > unsafe { &mut *ssp.wrapping_sub(4) }.static_eval
                 } else {
                     true
                 }
@@ -2045,7 +2078,7 @@ impl Searcher {
         };
         // Hindsight: a big reduction of the previous move that the evaluation
         // does not support is partly given back; a quiet position loses a ply.
-        let prev_eval = if ply >= 1 { self.ss[ply - 1].static_eval } else { NONE };
+        let prev_eval = if ply >= 1 { unsafe { &mut *ssp.wrapping_sub(1) }.static_eval } else { NONE };
         let opponent_worsening = static_eval > -prev_eval;
         if SF_HINDSIGHT && excluded.is_none() {
             if prior_reduction >= 3 && !opponent_worsening {
@@ -2056,40 +2089,6 @@ impl Searcher {
                 && static_eval + prev_eval > 166
             {
                 depth -= 1;
-            }
-        }
-
-        // Hash cutoff (Stockfish's step 6): with enough depth, update the
-        // histories as for a cutoff, then return unless the 50-move rule is near or
-        // the position after the hash move disagrees.
-        if !pv_node
-            && excluded.is_none()
-            && !near_rep
-            && tt_score != NONE
-            && if SF_TT_DEPTH { tt_depth > depth - (tt_score <= beta) as i32 } else { tt_depth >= depth }
-        {
-            if tt_bound & (if tt_score >= beta { BOUND_LOWER } else { BOUND_UPPER }) != 0
-                && (!SF_TT_CUTOFF || cut_node == (tt_score >= beta) || depth > 4)
-            {
-                if tt_score >= beta && !tt_move.is_none() {
-                    if !tt_capture {
-                        self.update_quiet(ply, &pos, tt_move, 131 * depth);
-                    }
-                    // The opponent's early quiet move ran into a known refutation.
-                    if ply >= 1 {
-                        let prev = self.ss[ply - 1];
-                        if prev.cont != NO_CONT && !prev.mv.is_capture() && prev.move_count < 5 {
-                            let prev_in_check = self.pos[ply - 1].in_check();
-                            self.update_cont(ply - 1, prev_in_check, prev.cont, -2210);
-                        }
-                    }
-                }
-                if pos.rule50 < 96 && self.tt_cutoff_confirmed(&pos, tt_move, tt_score, beta, depth) {
-                    return tt_score;
-                }
-            } else if depth > 5 {
-                // Deep enough but bounded the wrong way: let the entry be replaced sooner.
-                self.tt.penalize(pos.key, 1);
             }
         }
 
@@ -2136,28 +2135,28 @@ impl Searcher {
             }
         }
 
-        self.ss[ply + 1].killers = [Move::NONE; 2];
-        self.ss[ply].double_ext = if ply > 0 { self.ss[ply - 1].double_ext } else { 0 };
+        unsafe { &mut *ssp.wrapping_add(1) }.killers = [Move::NONE; 2];
+        unsafe { &mut *ssp }.double_ext = if ply > 0 { unsafe { &mut *ssp.wrapping_sub(1) }.double_ext } else { 0 };
 
         // Stockfish skips everything up to the move loop when in check.
         if !in_check {
             // The change in static evaluation caused by the opponent's last quiet move
             // says something about that move's quality.
             if ply >= 1 {
-                let prev = self.ss[ply - 1];
+                let prev = unsafe { &mut *ssp.wrapping_sub(1) };
                 if prev.cont != NO_CONT && !prev.mv.is_capture() && prev.static_eval != NONE && !self.pos[ply - 1].in_check() {
-                    let diff = (-(prev.static_eval + static_eval)).clamp(-189, 194) + 60;
-                    hist_update(&mut self.butterfly[pos.stm ^ 1][prev.mv.from_to()], diff * 11, MAIN_HIST_LIMIT);
+                    let diff = (-(prev.static_eval + static_eval)).clamp(-191, 177) + 60;
+                    hist_update(&mut self.butterfly[pos.stm ^ 1][prev.mv.from_to()], diff * 10, MAIN_HIST_LIMIT);
                     if tte.is_none() && prev.cont / 64 & 7 != PAWN && !prev.mv.is_promo() {
                         let i = self.pawn_hist_base(&pos) + prev.cont;
-                        hist_update_at(&self.hist.pawn_hist[i], diff * 13, PAWN_HIST_LIMIT);
+                        hist_update_at(&self.hist.pawn_hist[i], diff * 14, PAWN_HIST_LIMIT);
                     }
                 }
             }
 
             // Razoring
             if all_node && eval < alpha - tune::T_RazorMargin.get() * depth && !self.seek_mate {
-                return self.qsearch(ply, alpha, beta, false);
+                return self.qsearch::<false>(ply, alpha, beta);
             }
 
             // Reverse futility pruning (static null move)
@@ -2171,40 +2170,40 @@ impl Searcher {
                 && eval < MATE_BOUND
                 && beta > -MATE_BOUND
             {
-                let mult = (45 + 4 * depth).min(85) - 20 * tte.is_none() as i32;
+                let mult = (45 + 4 * depth).min(87) - 20 * tte.is_none() as i32;
                 let margin = mult * depth
-                    - (tune::T_RfpImproving.get() * improving as i32 + 335 * opponent_worsening as i32) * mult / 1024
-                    + corr_raw.abs() / 198435;
+                    - (tune::T_RfpImproving.get() * improving as i32 + 316 * opponent_worsening as i32) * mult / 1024
+                    + corr_raw.abs() / 187260;
                 if eval - margin >= beta {
-                    return (661 * beta + 363 * eval) / 1024;
+                    return (702 * beta + 322 * eval) / 1024;
                 }
             }
 
             // Null move pruning
             let nmp_ok = if SF_NMP {
                 cut_node
-                    && static_eval + 50 * self.ss[ply].prior_nmp_fail_high >= beta - 13 * depth - 47 * improving as i32 + 365
-                    && beta >= -2000
+                    && static_eval + 50 * unsafe { &mut *ssp }.prior_nmp_fail_high >= beta - 13 * depth - 46 * improving as i32 + 390
+                    && beta >= -2028
             } else {
                 !pv_node && depth >= 3 && eval >= beta && beta > -MATE_BOUND
             };
             if nmp_ok
                 && excluded.is_none()
                 && ply > 0
-                && !self.ss[ply - 1].mv.is_none()
+                && !unsafe { &mut *ssp.wrapping_sub(1) }.mv.is_none()
                 && pos.has_non_pawn_material(pos.stm)
                 && ply >= self.nmp_min_ply
             {
                 // Total depth taken off the null-move search.
                 let r = if SF_NMP {
-                    7 + depth / 3 + ((static_eval - beta) / 256).max(0) - (self.id & 1) as i32
+                    7 + depth / 3 + ((static_eval - beta) / 261).clamp(0, ply as i32 / 2) - (self.id & 1) as i32
                 } else {
                     1 + 3 + depth / 4 + !improving as i32 + ((eval - beta) / 200).clamp(0, NMP_EVAL_PLIES)
                 };
                 // Searching for a mate, null-move cutoffs are less trustworthy.
                 let r = if self.seek_mate { r - r / 2 } else { r };
                 self.make_null(ply);
-                let v = -self.search(ply + 1, -beta, -beta + 1, depth - r, if SF_NMP { false } else { !cut_node }, false);
+                let v = -self.search::<false>(ply + 1, -beta, -beta + 1, depth - r, if SF_NMP { false } else { !cut_node });
                 self.unmake();
                 if self.stopped {
                     return 0;
@@ -2212,18 +2211,18 @@ impl Searcher {
                 // Unproven mates and tablebase wins are not returned.
                 if v >= beta && v < MATE_BOUND {
                     if self.nmp_min_ply != 0 || depth < 16 {
-                        self.ss[ply].prior_nmp_fail_high += 1;
+                        unsafe { &mut *ssp }.prior_nmp_fail_high += 1;
                         return v;
                     }
                     // Verification search at high depth guards against zugzwang.
                     self.nmp_min_ply = ply + 3 * (depth - r).max(0) as usize / 4;
-                    let verify = self.search(ply, beta - 1, beta, depth - r, false, false);
+                    let verify = self.search::<false>(ply, beta - 1, beta, depth - r, false);
                     self.nmp_min_ply = 0;
                     if self.stopped {
                         return 0;
                     }
                     if verify >= beta {
-                        self.ss[ply].prior_nmp_fail_high += 1;
+                        unsafe { &mut *ssp }.prior_nmp_fail_high += 1;
                         return v;
                     }
                 }
@@ -2232,12 +2231,12 @@ impl Searcher {
             improving |= static_eval >= beta;
 
             // Internal iterative reduction
-            if !self.ss[ply].follow_pv && !all_node && depth >= 6 && tt_move.is_none() {
+            if !unsafe { &mut *ssp }.follow_pv && !all_node && depth >= 6 && tt_move.is_none() {
                 depth -= 1;
             }
 
             // ProbCut: a capture that beats beta by a margin at reduced depth
-            let pc_beta = beta + 241 - 64 * improving as i32;
+            let pc_beta = beta + 242 - 66 * improving as i32;
             if depth >= 3 && beta.abs() < MATE_BOUND && !(tt_score != NONE && tt_score < pc_beta) {
                 // Stockfish's threshold is in its units of 208 per pawn.
                 let see_margin = (pc_beta - static_eval) * 100 / 208;
@@ -2256,10 +2255,11 @@ impl Searcher {
                     if m != tm && !pos.see_ge(m, see_margin) {
                         continue;
                     }
+                    unsafe { &mut *ssp }.cap_att = (self.threat_info(ply).all >> m.to()) & 1 != 0;
                     self.make(ply, m);
-                    let mut v = -self.qsearch(ply + 1, -pc_beta, -pc_beta + 1, false);
+                    let mut v = -self.qsearch::<false>(ply + 1, -pc_beta, -pc_beta + 1);
                     if v >= pc_beta && pc_depth > 0 {
-                        v = -self.search(ply + 1, -pc_beta, -pc_beta + 1, pc_depth, !cut_node, false);
+                        v = -self.search::<false>(ply + 1, -pc_beta, -pc_beta + 1, pc_depth, !cut_node);
                     }
                     self.unmake();
                     if self.stopped {
@@ -2288,8 +2288,9 @@ impl Searcher {
                         continue;
                     }
                     tried += 1;
+                    unsafe { &mut *ssp }.cap_att = m.is_capture_stage() && (self.threat_info(ply).all >> m.to()) & 1 != 0;
                     self.make(ply, m);
-                    let v = -self.search(ply + 1, -beta, -beta + 1, depth - 4, false, false);
+                    let v = -self.search::<false>(ply + 1, -beta, -beta + 1, depth - 4, false);
                     self.unmake();
                     if self.stopped {
                         return 0;
@@ -2320,6 +2321,9 @@ impl Searcher {
         }
 
         let mut picker = Picker::new(tt_move, false, depth);
+        // The continuation-history rows of the two previous moves, fixed for this node.
+        let c1 = self.cont_row(ply, 1) as *const [AtomicI16; 1024];
+        let c2 = self.cont_row(ply, 2) as *const [AtomicI16; 1024];
         let has_pieces = pos.has_non_pawn_material(pos.stm);
         // Built when a second move is searched: most nodes cut off on the first.
         let mut ci: Option<CheckInfo> = None;
@@ -2331,6 +2335,8 @@ impl Searcher {
         let mut n_quiets = 0;
         let mut noisies = [Move::NONE; SEARCHED_CAP];
         let mut n_noisies = 0;
+        // Squares the opponent attacks, worked out when first needed.
+        let mut threats: Option<u64> = None;
 
         loop {
             let m = picker.next(self, ply, skip_quiets);
@@ -2351,7 +2357,7 @@ impl Searcher {
             }
             move_count += 1;
             // Set before the singular search, which overwrites it (as in Stockfish).
-            self.ss[ply].move_count = move_count;
+            unsafe { &mut *ssp }.move_count = move_count;
             let capture = m.is_capture_stage();
             let gives_check = if move_count == 1 {
                 pos.gives_check(m)
@@ -2362,16 +2368,22 @@ impl Searcher {
             let idx = pc * 64 + m.to();
             // En passant targets an empty square: no victim, as in Stockfish.
             let victim = if m.flag() == FLAG_EP { 0 } else { piece_type(pos.board[m.to()]) };
-            let capt_hist = self.capture_hist[pc][m.to()][victim] as i32;
+            // The capture history is split by whether the target square is attacked.
+            let to_att = if capture || gives_check {
+                ((*threats.get_or_insert_with(|| self.threat_info(ply).all) >> m.to()) & 1) as usize
+            } else {
+                0
+            };
+            let capt_hist = self.capture_hist[pc][m.to()][victim | to_att << 3] as i32;
             let new_depth_base = depth - 1;
 
             // Stockfish's reduction, in 1024ths of a ply.
             let mut r = sf_reduction(improving, depth, move_count);
             if pv_node {
-                r -= 512;
+                r -= 532;
             }
             if tt_pv {
-                r += 929;
+                r += 958;
             }
 
             // Shallow-depth pruning
@@ -2392,22 +2404,24 @@ impl Searcher {
                             + tune::T_CapFutBase.get()
                             + tune::T_CapFutMult.get() * lmr_depth
                             + PIECE_VALUE[victim]
-                            + 134 * capt_hist / 1024;
+                            + 117 * capt_hist / 1024;
                         if static_eval != NONE && fut <= alpha {
                             continue;
                         }
                     }
                     // Exchange test for captures and checks (Stockfish's units of 208 per pawn).
-                    let margin = (tune::T_CapSeeMult.get() * depth + capt_hist * 34 / 1024) * 100 / 208;
+                    let margin = (tune::T_CapSeeMult.get() * depth + capt_hist * 33 / 1024) * 100 / 208;
                     if !self.stalemate_sac(&pos, m, alpha) && !pos.see_ge(m, -margin) {
                         continue;
                     }
-                } else if !self.ss[ply].follow_pv || !pv_node {
+                } else if !unsafe { &mut *ssp }.follow_pv || !pv_node {
                     let pawn_idx = self.pawn_hist_base(&pos) + idx;
-                    let mut history =
-                        self.cont_score(ply, 1, idx) + self.cont_score(ply, 2, idx) + ld(&self.hist.pawn_hist[pawn_idx]);
+                    let mut history = (961 * ld(unsafe { &(&*c1)[idx & 1023] })
+                        + 923 * ld(unsafe { &(&*c2)[idx & 1023] })
+                        + 1012 * ld(&self.hist.pawn_hist[pawn_idx]))
+                        / 1024;
                     // Continuation-history pruning
-                    if history < -4136 * depth {
+                    if history < -4346 * depth {
                         continue;
                     }
                     history += 69 * self.butterfly[pos.stm][m.from_to()] as i32 / 32;
@@ -2424,7 +2438,7 @@ impl Searcher {
                         continue;
                     }
                     lmr_depth = lmr_depth.max(0);
-                    if !pos.see_ge(m, -23 * lmr_depth * lmr_depth * 100 / 208) {
+                    if !pos.see_ge(m, -25 * lmr_depth * lmr_depth * 100 / 208) {
                         continue;
                     }
                 }
@@ -2454,35 +2468,35 @@ impl Searcher {
             {
                 let margin = (tune::T_SingularMargin.get() + 66 * (tt_pv && !pv_node) as i32) * depth / 63;
                 let s_beta = tt_score - margin;
-                self.ss[ply].excluded = m;
-                let v = self.search(ply, s_beta - 1, s_beta, (depth - 1) / 2, cut_node, false);
-                self.ss[ply].excluded = Move::NONE;
+                unsafe { &mut *ssp }.excluded = m;
+                let v = self.search::<false>(ply, s_beta - 1, s_beta, (depth - 1) / 2, cut_node);
+                unsafe { &mut *ssp }.excluded = Move::NONE;
                 if self.stopped {
                     return 0;
                 }
                 // The excluded search may have marked this node as on the PV (Stockfish
                 // keeps the flag in the stack, so it sees the change).
-                tt_pv = self.ss[ply].tt_pv;
+                tt_pv = unsafe { &mut *ssp }.tt_pv;
                 if v < s_beta {
-                    let corr_adj = corr_raw.abs() / 198368;
+                    let corr_adj = corr_raw.abs() / 201447;
                     let deep = (ply as i32 > self.root_depth) as i32;
-                    let double = tune::T_DoubleExtMargin.get() + 204 * pv_node as i32
-                        - 152 * !tt_capture as i32
+                    let double = tune::T_DoubleExtMargin.get() + 191 * pv_node as i32
+                        - 161 * !tt_capture as i32
                         - corr_adj
-                        - 1175 * self.tt_move_hist as i32 / 114178
-                        - 38 * deep;
-                    let triple = tune::T_TripleExtMargin.get() + 279 * pv_node as i32 - 188 * !tt_capture as i32
-                        + 81 * tt_pv as i32
+                        - 383 * self.tt_move_hist as i32 / 32768
+                        - 37 * deep;
+                    let triple = tune::T_TripleExtMargin.get() + 267 * pv_node as i32 - 198 * !tt_capture as i32
+                        + 79 * tt_pv as i32
                         - corr_adj
-                        - 43 * deep;
+                        - 42 * deep;
                     ext = 1 + (v < s_beta - double) as i32 + (v < s_beta - triple) as i32;
                     depth += 1;
                 } else if v >= beta && v.abs() < MATE_BOUND {
                     // Multi-cut: other moves beat beta too.
-                    hist_update(&mut self.tt_move_hist, -421 - 110 * depth, 8192);
+                    hist_update(&mut self.tt_move_hist, -396 - 102 * depth, 8192);
                     if !in_check && static_eval != NONE && v > static_eval {
-                        let bonus = ((v - static_eval) * 664 / 1024).clamp(-SF_CORR_LIMIT / 4, SF_CORR_LIMIT / 4);
-                        self.update_correction_sf(ply, bonus);
+                        let bonus = ((v - static_eval) * 704 / 1024).clamp(-SF_CORR_LIMIT / 4, SF_CORR_LIMIT / 4);
+                        self.update_correction_sf(ply, 1098 * bonus / 1024);
                     }
                     return v;
                 } else if tt_score >= beta || cut_node {
@@ -2491,20 +2505,25 @@ impl Searcher {
             }
 
             // Stockfish's statScore: how well this move has done before.
-            let stat_score = if capture {
+            // Depth 1 outside the PV skips it along with the reduction adjustments.
+            let lmr_adjust = pv_node || depth > 1;
+            let stat_score = if !lmr_adjust {
+                unsafe { &mut *ssp }.stat_score
+            } else if capture {
                 // Stockfish reads the captured piece here, a pawn for en passant.
                 if m.flag() == FLAG_EP {
-                    873 * PIECE_VALUE[PAWN] / 128 + self.capture_hist[pc][m.to()][PAWN] as i32
+                    (973 * PIECE_VALUE[PAWN] + 124 * self.capture_hist[pc][m.to()][PAWN | to_att << 3] as i32) / 128
                 } else {
-                    873 * PIECE_VALUE[victim] / 128 + capt_hist
+                    (973 * PIECE_VALUE[victim] + 124 * capt_hist) / 128
                 }
             } else {
-                (2252 * self.butterfly[pos.stm][m.from_to()] as i32
-                    + 1126 * self.cont_score(ply, 1, idx)
-                    + 1093 * self.cont_score(ply, 2, idx))
+                (2236 * self.butterfly[pos.stm][m.from_to()] as i32
+                    + 1160 * ld(unsafe { &(&*c1)[idx & 1023] })
+                    + 1082 * ld(unsafe { &(&*c2)[idx & 1023] }))
                     / 1024
             };
-            self.ss[ply].stat_score = stat_score;
+            unsafe { &mut *ssp }.stat_score = stat_score;
+            unsafe { &mut *ssp }.cap_att = capture && to_att != 0;
             self.make(ply, m);
             debug_assert_eq!(gives_check, self.pos[ply + 1].checkers != 0);
             let mut new_depth = new_depth_base + ext;
@@ -2512,73 +2531,77 @@ impl Searcher {
             let mut score;
 
             // Late move reductions
-            if tt_pv {
-                r -= 3023
-                    + pv_node as i32 * 1004
-                    + (tt_score > alpha) as i32 * 885
-                    + (tt_depth >= depth) as i32 * (816 + cut_node as i32 * 940);
-            }
-            r += 697;
-            r -= move_count * 65;
-            r -= corr_raw.abs() / 26310;
-            if cut_node {
-                r += tune::T_LmrCutNode.get() + 933 * tt_move.is_none() as i32;
-            }
-            if self.tactical_helper {
-                r -= 1024;
-            }
-            if tt_capture {
-                r += 1079;
-            }
-            let cutoffs = self.ss[ply + 1].cutoff_cnt;
-            if cutoffs > 1 {
-                r += 264 + 1095 * (cutoffs > 2) as i32 + 1138 * all_node as i32;
-            } else if m == tt_move {
-                r -= 2179;
-            }
-            r -= stat_score * 439 / 4096;
-            if !capture && alpha.abs() < MATE_BOUND {
-                r += 3 * (alpha - eval).clamp(-64, 96);
-            }
-            if all_node {
-                r += r * 276 / (256 * depth + 268);
-            }
-            if self.seek_mate && r > 0 {
-                r += (if gives_check { -r } else { r }) / 4;
+            if lmr_adjust {
+                if tt_pv {
+                    r -= 3188
+                        + pv_node as i32 * 986
+                        + (tt_score != NONE && tt_score > alpha) as i32 * 889
+                        + (tt_depth >= depth) as i32 * (834 + cut_node as i32 * 933);
+                }
+                r += 696;
+                r -= move_count * 70;
+                r -= corr_raw.abs() / 25622;
+                if cut_node {
+                    r += tune::T_LmrCutNode.get() + 1031 * tt_move.is_none() as i32;
+                }
+                if self.tactical_helper {
+                    r -= 1024;
+                }
+                if tt_capture {
+                    r += 1057;
+                }
+                let cutoffs = unsafe { &mut *ssp.wrapping_add(1) }.cutoff_cnt;
+                if cutoffs > 1 {
+                    r += 257 + 1061 * (cutoffs > 2) as i32 + 1154 * all_node as i32;
+                } else if m == tt_move {
+                    r -= 1909;
+                }
+                r -= stat_score * 429 / 4096;
+                if !capture && alpha.abs() < MATE_BOUND {
+                    r += 3 * (alpha - eval).clamp(-64, 96);
+                }
+                if all_node {
+                    r += r * 268 / (256 * depth + 286);
+                }
+                if self.seek_mate && r > 0 {
+                    r += (if gives_check { -r } else { r }) / 4;
+                }
             }
             if depth >= 2 && move_count > 1 {
                 // A negative reduction may extend, but not deep in the tree.
                 let cap = if (ply as i32) < 2 * self.root_depth { 2 } else { 0 };
                 let d = (new_depth + (-r / 1024).min(cap)).max(1) + pv_node as i32;
-                self.ss[ply].reduction = new_depth - d;
-                score = -self.search(ply + 1, -alpha - 1, -alpha, d, true, false);
-                self.ss[ply].reduction = 0;
+                unsafe { &mut *ssp }.reduction = new_depth - d;
+                score = -self.search::<false>(ply + 1, -alpha - 1, -alpha, d, true);
+                unsafe { &mut *ssp }.reduction = 0;
                 if score > alpha {
-                    let deeper = d < new_depth && score > best + 53 && (!DEEPER_PLY_GUARD || (ply as i32) < 2 * self.root_depth);
+                    let deeper = d < new_depth && score > best + 58 && (!DEEPER_PLY_GUARD || (ply as i32) < 2 * self.root_depth);
                     let shallower = score < best + 8;
                     new_depth += deeper as i32 - shallower as i32;
                     if new_depth > d {
-                        score = -self.search(ply + 1, -alpha - 1, -alpha, new_depth, !cut_node, false);
+                        score = -self.search::<false>(ply + 1, -alpha - 1, -alpha, new_depth, !cut_node);
                     }
                     // The move did better than its late position suggested.
-                    self.update_cont(ply, in_check, idx, 1334);
+                    self.update_cont(ply, in_check, idx, 1305);
                 }
             } else if !pv_node || move_count > 1 {
                 // No LMR here, but a very large reduction still costs a ply or two.
                 if tt_move.is_none() {
-                    r += 1127;
+                    r += 1244;
                 }
-                let d = new_depth - (r > 5234) as i32 - (r > 5487 && new_depth > 2) as i32;
-                score = -self.search(ply + 1, -alpha - 1, -alpha, d, !cut_node, false);
+                let d = new_depth - (r > 5114) as i32 - (r > 5309 && new_depth > 2) as i32;
+                score = -self.search::<false>(ply + 1, -alpha - 1, -alpha, d, !cut_node);
             } else {
                 score = alpha + 1;
             }
             if pv_node && (move_count == 1 || score > alpha) {
-                // Extend the hash move rather than drop into qsearch.
-                if m == tt_move && ((tt_score != NONE && tt_score.abs() >= MATE_BOUND && tt_depth > 0) || tt_depth > 1) {
+                // Extend root moves and the hash move rather than drop into qsearch.
+                if (root && self.root_depth >= 2)
+                    || (m == tt_move && ((tt_score != NONE && tt_score.abs() >= MATE_BOUND && tt_depth > 0) || tt_depth > 1))
+                {
                     new_depth = new_depth.max(1);
                 }
-                score = -self.search(ply + 1, -beta, -alpha, new_depth, false, true);
+                score = -self.search::<true>(ply + 1, -beta, -alpha, new_depth, false);
             }
             self.unmake();
             if self.stopped {
@@ -2621,7 +2644,7 @@ impl Searcher {
                         self.pv_len[ply] = n + 1;
                     }
                     if score >= beta {
-                        self.ss[ply].cutoff_cnt += (ext < 2 || pv_node) as i32;
+                        unsafe { &mut *ssp }.cutoff_cnt += (ext < 2 || pv_node) as i32;
                         break;
                     }
                     // Having raised alpha, search the remaining moves shallower.
@@ -2657,69 +2680,76 @@ impl Searcher {
             };
         } else if !best_move.is_none() {
             // The more moves had to be tried first, the more the best one is worth.
-            let prev_stat = if ply >= 1 { self.ss[ply - 1].stat_score } else { 0 };
-            let mut bonus = stat_bonus(depth) + 364 * (best_move == tt_move) as i32 + prev_stat / 28;
+            let prev_stat = if ply >= 1 { unsafe { &mut *ssp.wrapping_sub(1) }.stat_score } else { 0 };
+            // One ply more when the static evaluation did not foresee this score.
+            let hist_depth = depth + (!in_check && static_eval != NONE && static_eval <= best) as i32;
+            let mut bonus = stat_bonus(hist_depth) + 378 * (best_move == tt_move) as i32 + 38 * prev_stat / 1024;
             bonus += (bonus * (n_quiets + n_noisies) as i32).div_euclid(256);
-            let malus = stat_malus(depth);
+            let malus = stat_malus(hist_depth);
+            let all_threats = if best_move.is_capture_stage() || n_noisies > 0 {
+                *threats.get_or_insert_with(|| self.threat_info(ply).all)
+            } else {
+                0
+            };
             if !best_move.is_capture_stage() {
                 // Killers and the countermove are Esper's own, kept on quiet cutoffs.
                 if KILLERS && best >= beta {
-                    let k = &mut self.ss[ply].killers;
+                    let k = &mut unsafe { &mut *ssp }.killers;
                     if k[0] != best_move {
                         k[1] = k[0];
                         k[0] = best_move;
                     }
-                    if ply >= 1 && self.ss[ply - 1].cont != NO_CONT {
-                        let c = self.ss[ply - 1].cont;
+                    if ply >= 1 && unsafe { &mut *ssp.wrapping_sub(1) }.cont != NO_CONT {
+                        let c = unsafe { &mut *ssp.wrapping_sub(1) }.cont;
                         self.counter[c] = best_move;
                     }
                 }
-                self.update_quiet(ply, &pos, best_move, bonus * 899 / 1024);
+                self.update_quiet(ply, &pos, best_move, bonus * 903 / 1024);
                 // Earlier quiets are penalised most, later ones progressively less.
-                let mut m = malus * 1159 / 1024;
+                let mut m = malus * 1168 / 1024;
                 for &q in &quiets[..n_quiets] {
-                    m = m * 921 / 1024;
+                    m = m * 922 / 1024;
                     self.update_quiet(ply, &pos, q, -m);
                 }
             } else {
-                self.update_capture(&pos, best_move, bonus * 1427 / 1024);
+                self.update_capture(&pos, best_move, bonus * 1423 / 1024, all_threats);
             }
             // The opponent's previous quiet move was an early try and got refuted.
             if ply >= 1 {
-                let prev = self.ss[ply - 1];
+                let prev = unsafe { &mut *ssp.wrapping_sub(1) };
                 if prev.cont != NO_CONT && !prev.mv.is_capture() && prev.move_count == 1 + prev.tt_hit as i32 {
                     let prev_in_check = self.pos[ply - 1].in_check();
-                    self.update_cont(ply - 1, prev_in_check, prev.cont, -malus * 713 / 1024);
+                    self.update_cont(ply - 1, prev_in_check, prev.cont, -malus * 704 / 1024);
                 }
             }
             for &n in &noisies[..n_noisies] {
-                self.update_capture(&pos, n, -malus * 1489 / 1024);
+                self.update_capture(&pos, n, -malus * 1380 / 1024, all_threats);
             }
             if !pv_node {
-                hist_update(&mut self.tt_move_hist, if best_move == tt_move { 918 } else { -747 }, 8192);
+                hist_update(&mut self.tt_move_hist, if best_move == tt_move { 948 } else { -786 }, 8192);
             }
         } else if ply >= 1 {
             // Nothing here beat alpha, so the opponent's previous move did well.
-            let prev = self.ss[ply - 1];
+            let prev = unsafe { &mut *ssp.wrapping_sub(1) };
             if prev.cont != NO_CONT && !prev.mv.is_capture() {
                 let prev_in_check = self.pos[ply - 1].in_check();
-                let mut scale = -241 + (59 * depth).min(420) + 186 * (prev.move_count > 9) as i32;
-                scale -= prev.stat_score / 98;
-                scale += 142 * (!in_check && static_eval != NONE && best <= static_eval - 106) as i32;
-                scale += 159 * (!prev_in_check && prev.static_eval != NONE && best <= -prev.static_eval - 68) as i32;
-                let scaled = (150 * depth - 85).min(1337) * scale.max(0);
-                self.update_cont(ply - 1, prev_in_check, prev.cont, scaled * 263 / 16384);
-                hist_update(&mut self.butterfly[pos.stm ^ 1][prev.mv.from_to()], scaled * 215 / 32768, MAIN_HIST_LIMIT);
+                let mut scale = -235 + (59 * depth).min(431) + 200 * (prev.move_count > 8) as i32;
+                scale -= prev.stat_score / 109;
+                scale += 152 * (!in_check && static_eval != NONE && best <= static_eval - 111) as i32;
+                scale += 153 * (!prev_in_check && prev.static_eval != NONE && best <= -prev.static_eval - 64) as i32;
+                let scaled = (148 * depth - 83).min(1217) * scale.max(0);
+                self.update_cont(ply - 1, prev_in_check, prev.cont, scaled * 286 / 16384);
+                hist_update(&mut self.butterfly[pos.stm ^ 1][prev.mv.from_to()], scaled * 212 / 32768, MAIN_HIST_LIMIT);
                 if prev.cont / 64 & 7 != PAWN && !prev.mv.is_promo() {
                     let i = self.pawn_hist_base(&pos) + prev.cont;
-                    hist_update_at(&self.hist.pawn_hist[i], scaled * 324 / 8192, PAWN_HIST_LIMIT);
+                    hist_update_at(&self.hist.pawn_hist[i], scaled * 329 / 8192, PAWN_HIST_LIMIT);
                 }
             } else if prev.cont != NO_CONT {
                 // A capture: credit it in the capture history.
                 let before = &self.pos[ply - 1];
                 let to = prev.mv.to();
                 let captured = if prev.mv.flag() == FLAG_EP { PAWN } else { piece_type(before.board[to]) };
-                hist_update(&mut self.capture_hist[pos.board[to] as usize][to][captured], 892, CAPTURE_HIST_LIMIT);
+                hist_update(&mut self.capture_hist[pos.board[to] as usize][to][captured | (prev.cap_att as usize) << 3], 847, CAPTURE_HIST_LIMIT);
             }
         }
         if pv_node {
@@ -2727,8 +2757,8 @@ impl Searcher {
         }
         // A position that fails low under a PV parent is marked as PV too.
         if best <= alpha && ply >= 1 {
-            tt_pv |= self.ss[ply - 1].tt_pv;
-            self.ss[ply].tt_pv = tt_pv;
+            tt_pv |= unsafe { &mut *ssp.wrapping_sub(1) }.tt_pv;
+            unsafe { &mut *ssp }.tt_pv = tt_pv;
         }
         if excluded.is_none() && !(root && self.pv_idx > 0) {
             let bound = if best >= beta {
@@ -2748,9 +2778,9 @@ impl Searcher {
             && !(!best_move.is_none() && best_move.is_capture())
             && (best > static_eval) == !best_move.is_none()
         {
-            let k = if best_move.is_none() { 18 } else { 12 };
+            let k = if best_move.is_none() { 19 } else { 12 };
             let bonus = ((best - static_eval) * depth * k / 128).clamp(-SF_CORR_LIMIT / 4, SF_CORR_LIMIT / 4);
-            self.update_correction_sf(ply, 1061 * bonus / 1024);
+            self.update_correction_sf(ply, 1057 * bonus / 1024);
         }
         best
     }
@@ -2843,12 +2873,7 @@ impl Searcher {
                 let prev = prev_scores[pv_idx];
                 let mate_threshold = 750 + 220000 / (depth * depth);
                 self.seek_mate = SF_SEEK_MATE && prev != -INF && prev.abs() >= mate_threshold;
-                if SF_EVAL_SCALE {
-                    let opt = tune::T_OptimismScale.get() * avg / (avg.abs() + tune::T_OptimismDiv.get());
-                    self.optimism[root.stm] = opt;
-                    self.optimism[root.stm ^ 1] = -opt;
-                }
-                let mut delta = (5 + (self.id % 8) as i64 + mss.abs() / 10193).min(2 * INF as i64) as i32;
+                let mut delta = (5 + (self.id % 8) as i64 + mss.abs() / 11172).min(2 * INF as i64) as i32;
                 let mut alpha = (avg as i64 - delta as i64).max(-INF as i64) as i32;
                 let mut beta = (avg as i64 + delta as i64).min(INF as i64) as i32;
                 let mut fail_highs = 0;
@@ -2859,7 +2884,7 @@ impl Searcher {
                 let score = loop {
                     let adjusted =
                         (depth - fail_highs - self.fail_high_recovery - 3 * (self.search_again + 1) / 4).max(1);
-                    let s = self.search(0, alpha, beta, adjusted, false, true);
+                    let s = self.search::<true>(0, alpha, beta, adjusted, false);
                     if self.stopped {
                         break s;
                     }
@@ -2894,7 +2919,7 @@ impl Searcher {
                         let line = Line { score: s, seldepth: self.seldepth, pv: self.pv[0][..self.pv_len[0]].to_vec() };
                         self.print_info(depth, pv_idx, &line, label);
                     }
-                    delta += 47 * delta / 128;
+                    delta += 49 * delta / 128;
                 };
                 if fail_highs > 0 && pv_idx == 0 {
                     self.fail_high_recovery = (fail_highs + 1) / 2 + 2;
@@ -2956,11 +2981,17 @@ impl Searcher {
                 && !self.shared.stop.0.load(Relaxed)
                 && !self.shared.stop_on_ponderhit.0.load(Relaxed)
             {
-                let prev_avg = if self.prev_avg_score == NONE { best } else { self.prev_avg_score };
                 let falling_w = tune::T_TimeFalling.get() as f64 / 100.0;
-                let falling = ((11.48 + falling_w * (prev_avg - best) as f64 + 1.1 * (iter_values[iter_idx] - best) as f64)
-                    / 100.0)
-                    .clamp(0.576, 1.728);
+                // With no earlier search to compare against (the first move of a
+                // game), Stockfish's previous score is infinite, which gives the
+                // largest factor: the first move gets the longest think.
+                let falling = if self.prev_avg_score == NONE {
+                    1.728
+                } else {
+                    ((11.48 + falling_w * (self.prev_avg_score - best) as f64 + 1.1 * (iter_values[iter_idx] - best) as f64)
+                        / 100.0)
+                        .clamp(0.576, 1.728)
+                };
                 time_reduction =
                     interpolate((depth - last_best_depth) as f64, 4.96, 18.79, 0.639, 1.712).clamp(0.629, 1.544);
                 let reduction = (1.468 + self.prev_time_reduction) / (2.284 * time_reduction);

@@ -5,7 +5,7 @@
 <h1 align="center">Esper</h1>
 
 Esper is a UCI chess engine written in Rust. It evaluates positions with
-Stockfish's `nn-684d0e60e71d.nnue` network and has a Stockfish-style search with
+Stockfish's `nn-cffaa7088d7d.nnue` network and has a Stockfish-style search with
 Lazy SMP, Syzygy tablebase support, and NEON, AVX2 and AVX-512 code paths.
 
 ## Quick start
@@ -27,7 +27,7 @@ UCI engine; standard chess only, Chess960 is not supported.
 | Command | Result |
 |---|---|
 | `cargo build --release` | Optimised build, network embedded; picks its SIMD path at run time |
-| `cargo build --release --no-default-features` | Network and opening book left out; the network is loaded from `nn-684d0e60e71d.nnue` in the working directory or next to the binary |
+| `cargo build --release --no-default-features` | Network and opening book left out; the network is loaded from `nn-cffaa7088d7d.nnue` in the working directory or next to the binary |
 | `cargo build --release --no-default-features --features embed` | Network embedded, opening book left out |
 | `cargo build --release --features portable` | Hand-written SIMD left unused (for checking the SIMD paths) |
 | `cargo build --release --features tune` | Search parameters exposed as `T_*` UCI options for SPSA |
@@ -229,7 +229,7 @@ is actually evaluated. Piece-square sums are refreshed through a per-king-square
 cache; threat sums are refreshed only when a king crosses the centre files.
 
 The raw score is then scaled as Stockfish does: blended with the correction
-histories, adjusted for optimism and material, and damped as the 50-move counter
+histories, adjusted for material, and damped as the 50-move counter
 rises.
 
 ### Search
@@ -258,7 +258,7 @@ and countermove ordering, and the switches below).
 - **Transposition table**: lock-free, five entries per 64-byte bucket with 32-bit checks, shared by
   all threads, with Stockfish's replacement and aging rules.
 - **Root**: each root move keeps effort-weighted averages of its scores, which
-  centre the aspiration window and set the evaluation's optimism.
+  centre the aspiration window.
 
 `src/search.rs` begins with a block of constants that switch individual features
 on or off (for example `MULTI_CUT`, `SF_NMP`, `SF_PARITY`, `SHARED_HISTORY`), so each one can be
@@ -292,7 +292,7 @@ thinks as usual. `go infinite`, `go ponder`
 and `go searchmoves` always search. Moves are drawn at random in proportion to
 their weights unless `BookBestMove` is set.
 
-The embedded book (`books/esper.bin`, 1.70 million entries, 27 MB) is built from
+The embedded book (`books/esper.bin`, 1.65 million entries, 26 MB) is built from
 the first 40 plies of all 2,483,177 games in the CCRL 40/40 database
 (`CCRL-4040-commented.[2483177].pgn`). A move is included if engines played it in
 at least 3 games, it scored at least 20% for the side playing it, and it scored
@@ -304,6 +304,11 @@ chosen most often. The book was made with `pgn2book` from the devilfish project:
 ```bash
 pgn2book -in CCRL-4040.pgn -plies 40 -min-games 3 -min-share 0 -max-loss 0.30 -min-score 0.20 -out books/esper.bin
 ```
+
+The book was then checked with the engine itself: every position was searched,
+and a move was removed when it scored 80 centipawns or more below the best move
+in a 40,000-node search. That took out about 6,800 moves and the 49,000 entries
+that could only be reached through them.
 
 Any Polyglot book can be used instead through `BookFile`. Books are looked up in
 place (a binary search over the raw entries), so the embedded one costs no

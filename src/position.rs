@@ -185,6 +185,18 @@ pub struct CheckInfo {
     ksq: usize,
 }
 
+/// See `Position::threat_info`. `key` is the position it was computed for.
+#[derive(Clone, Copy)]
+pub struct ThreatInfo {
+    pub key: u64,
+    /// Every attacked square (Stockfish's threats_by(ALL_PIECES)).
+    pub all: u64,
+    pub pawn: u64,
+    /// Knights and bishops.
+    pub minor: u64,
+    pub rook: u64,
+}
+
 #[derive(Clone, Copy)]
 pub struct Position {
     /// Indexed by piece type (1..=6); index 0 is unused.
@@ -311,6 +323,38 @@ impl Position {
             | (king_attacks(sq) & self.by_type[KING])
             | (bishop_attacks(sq, occ) & (self.by_type[BISHOP] | self.by_type[QUEEN]))
             | (rook_attacks(sq, occ) & (self.by_type[ROOK] | self.by_type[QUEEN]))
+    }
+
+    /// The opponent's attacks by piece class, with its sliders seeing through
+    /// our king: one pass that serves `threats` and the move ordering.
+    pub fn threat_info(&self) -> ThreatInfo {
+        let them = self.stm ^ 1;
+        let occ = self.occ() ^ bit(self.king_sq(self.stm));
+        let pawns = self.pieces(them, PAWN);
+        let pawn = if them == WHITE {
+            ((pawns & !FILE_A) << 7) | ((pawns & !FILE_H) << 9)
+        } else {
+            ((pawns & !FILE_A) >> 9) | ((pawns & !FILE_H) >> 7)
+        };
+        let (mut minor, mut rook, mut queen) = (0u64, 0u64, 0u64);
+        let mut b = self.pieces(them, KNIGHT);
+        while b != 0 {
+            minor |= knight_attacks(pop_lsb(&mut b));
+        }
+        let mut b = self.pieces(them, BISHOP);
+        while b != 0 {
+            minor |= bishop_attacks(pop_lsb(&mut b), occ);
+        }
+        let mut b = self.pieces(them, ROOK);
+        while b != 0 {
+            rook |= rook_attacks(pop_lsb(&mut b), occ);
+        }
+        let mut b = self.pieces(them, QUEEN);
+        while b != 0 {
+            let sq = pop_lsb(&mut b);
+            queen |= bishop_attacks(sq, occ) | rook_attacks(sq, occ);
+        }
+        ThreatInfo { key: self.key, all: pawn | minor | rook | queen | king_attacks(self.king_sq(them)), pawn, minor, rook }
     }
 
     #[inline]
