@@ -269,8 +269,8 @@ impl Engine {
                             if keep {
                                 println!("info string book move {}", to_san(&pos, bm));
                                 match bp {
-                                    Some(p) => println!("bestmove {} ponder {}", bm.to_uci(), p.to_uci()),
-                                    None => println!("bestmove {}", bm.to_uci()),
+                                    Some(p) => println!("bestmove {} ponder {}", pos.move_to_uci(bm), pos.move_to_uci(p)),
+                                    None => println!("bestmove {}", pos.move_to_uci(bm)),
                                 }
                                 lag.lock().unwrap().on_bestmove();
                                 book_played = true;
@@ -309,12 +309,12 @@ impl Engine {
                             };
                             println!(
                                 "info depth 1 seldepth 1 multipv 1 score cp {score}{wdl_str} nodes 0 nps 0 tbhits 1 time 0 pv {}",
-                                r.mv.to_uci()
+                                pos.move_to_uci(r.mv)
                             );
                             while (shared.pondering.0.load(Relaxed) || hold) && !shared.stop.0.load(Relaxed) {
                                 std::thread::sleep(std::time::Duration::from_millis(1));
                             }
-                            println!("bestmove {}", r.mv.to_uci());
+                            println!("bestmove {}", pos.move_to_uci(r.mv));
                             lag.lock().unwrap().on_bestmove();
                         } else {
                             if !silent {
@@ -352,9 +352,9 @@ impl Engine {
                                     );
                                     println!("bestmove 0000");
                                 } else if ponder.is_none() {
-                                    println!("bestmove {}", best.to_uci());
+                                    println!("bestmove {}", pos.move_to_uci(best));
                                 } else {
-                                    println!("bestmove {} ponder {}", best.to_uci(), ponder.to_uci());
+                                    println!("bestmove {} ponder {}", pos.move_to_uci(best), pos.move_to_uci(ponder));
                                 }
                                 lag.lock().unwrap().on_bestmove();
                             }
@@ -527,8 +527,8 @@ impl Engine {
                 } else {
                     println!("info string book move {}", to_san(&self.pos, m));
                     match ponder {
-                        Some(p) => println!("bestmove {} ponder {}", m.to_uci(), p.to_uci()),
-                        None => println!("bestmove {}", m.to_uci()),
+                        Some(p) => println!("bestmove {} ponder {}", self.pos.move_to_uci(m), self.pos.move_to_uci(p)),
+                        None => println!("bestmove {}", self.pos.move_to_uci(m)),
                     }
                     if let Some(t) = limits.time[self.pos.stm] {
                         let mut lag = self.lag.lock().unwrap();
@@ -578,7 +578,8 @@ impl Engine {
     }
 
     fn book_move(&mut self) -> Option<Move> {
-        if self.book_depth != 0 && self.pos.fullmove as u32 > self.book_depth {
+        // The book is for standard chess only.
+        if chess960() || (self.book_depth != 0 && self.pos.fullmove as u32 > self.book_depth) {
             return None;
         }
         if !self.ensure_book() {
@@ -653,7 +654,7 @@ impl Engine {
         let mut total = 0;
         for m in legal_moves(&self.pos) {
             let n = if depth <= 1 { 1 } else { perft(&self.pos.make(m), depth - 1) };
-            println!("{}: {}", m.to_uci(), n);
+            println!("{}: {}", self.pos.move_to_uci(m), n);
             total += n;
         }
         let secs = start.elapsed().as_secs_f64().max(1e-9);
@@ -695,6 +696,7 @@ impl Engine {
             }
             "auto move overhead" => self.auto_overhead = value.trim().eq_ignore_ascii_case("true"),
             "uci_showwdl" => self.show_wdl = value.trim().eq_ignore_ascii_case("true"),
+            "uci_chess960" => CHESS960.store(value.trim().eq_ignore_ascii_case("true"), Relaxed),
             "contempt" => {
                 if let Ok(n) = value.parse::<i32>() {
                     self.contempt = n.clamp(-100, 100);
@@ -837,7 +839,7 @@ impl Engine {
             let n = self.shared.total_nodes(self.threads);
             if verbose {
                 let bm = self.pool.as_ref().unwrap().main.best_move;
-                println!("{:<72} bestmove {:<6} nodes {}", fen, bm.to_uci(), n);
+                println!("{:<72} bestmove {:<6} nodes {}", fen, self.pos.move_to_uci(bm), n);
             }
             nodes += n;
         }
@@ -1052,7 +1054,9 @@ impl Engine {
         }
     }
 
-    /// Check the incrementally updated accumulators against full refreshes.
+    /// Check the incrementally updated accumulators against full refreshes, in
+    /// random games from the current position (castling is favoured, so that
+    /// Chess960 castles get tested too).
     fn selftest(&mut self, games: usize) {
         self.wait();
         let mut inc = NnueState::new(self.net.clone(), 520);
@@ -1066,7 +1070,7 @@ impl Engine {
         };
         let (mut checked, mut bad) = (0u64, 0u64);
         for _ in 0..games {
-            let mut stack = vec![Position::startpos()];
+            let mut stack = vec![self.pos];
             inc.reset();
             for ply in 0..500 {
                 let pos = stack[ply];
@@ -1075,7 +1079,10 @@ impl Engine {
                     break;
                 }
                 let caps: Vec<Move> = moves.iter().copied().filter(|m| m.is_capture()).collect();
-                let m = if !caps.is_empty() && rnd() % 3 == 0 {
+                let castle = moves.iter().copied().find(|m| m.is_castle());
+                let m = if let Some(c) = castle.filter(|_| rnd() % 2 == 0) {
+                    c
+                } else if !caps.is_empty() && rnd() % 3 == 0 {
                     caps[(rnd() % caps.len() as u64) as usize]
                 } else {
                     moves[(rnd() % moves.len() as u64) as usize]
@@ -1116,6 +1123,7 @@ impl Engine {
                 println!("option name Auto Move Overhead type check default true");
                 println!("option name Ponder type check default false");
                 println!("option name UCI_ShowWDL type check default false");
+                println!("option name UCI_Chess960 type check default false");
                 println!("option name Contempt type spin default 0 min -100 max 100");
                 println!("option name ExperienceFile type string default esper.exp");
                 println!("option name ExperienceWrite type check default false");

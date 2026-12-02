@@ -2793,7 +2793,7 @@ impl Searcher {
         }
         let ms = self.start.elapsed().as_millis().max(1) as u64;
         let nodes = self.shared.total_nodes(self.threads).max(self.nodes);
-        let pv: Vec<String> = line.pv.iter().map(|m| m.to_uci()).collect();
+        let pv: Vec<String> = line.pv.iter().map(|&m| self.pos[0].move_to_uci(m)).collect();
         let wdl = if self.show_wdl {
             let (w, d, l) = score_to_wdl(line.score, &self.pos[0]);
             format!(" wdl {w} {d} {l}")

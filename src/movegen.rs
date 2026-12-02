@@ -217,11 +217,13 @@ fn generate_into(pos: &Position, list: &mut MoveCursor, noisy: bool, quiet: bool
     }
 
     if quiet && pos.checkers == 0 {
+        // Castling is encoded as the king's move to the g- or c-file (in
+        // Chess960 that can be its own square).
         if pos.can_castle(true) {
-            list.push(Move::new(ksq, ksq + 2, FLAG_KCASTLE));
+            list.push(Move::new(ksq, 56 * us + 6, FLAG_KCASTLE));
         }
         if pos.can_castle(false) {
-            list.push(Move::new(ksq, ksq - 2, FLAG_QCASTLE));
+            list.push(Move::new(ksq, 56 * us + 2, FLAG_QCASTLE));
         }
     }
 }
@@ -238,9 +240,24 @@ pub fn has_legal_move(pos: &Position) -> bool {
     list.as_slice().iter().any(|&m| pos.is_legal(m))
 }
 
+/// Read a UCI move. Castling is accepted as the king taking its own rook, and
+/// also as the king's two-square move unless `UCI_Chess960` is on (there that
+/// string can be an ordinary king move).
 pub fn parse_move(pos: &Position, s: &str) -> Option<Move> {
+    parse_move_as(pos, s, chess960())
+}
+
+/// `parse_move` with the `UCI_Chess960` setting given.
+pub fn parse_move_as(pos: &Position, s: &str, c960: bool) -> Option<Move> {
     let s = s.to_ascii_lowercase();
-    legal_moves(pos).into_iter().find(|m| m.to_uci() == s)
+    legal_moves(pos).into_iter().find(|&m| {
+        if m.is_castle() {
+            let rsq = pos.castle_rook(pos.stm, m.flag() == FLAG_KCASTLE);
+            Move::new(m.from(), rsq, FLAG_QUIET).to_uci() == s || (!c960 && m.to_uci() == s)
+        } else {
+            m.to_uci() == s
+        }
+    })
 }
 
 /// Standard algebraic notation for a legal move.
@@ -328,4 +345,105 @@ pub fn perft(pos: &Position, depth: u32) -> u64 {
         }
     }
     nodes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Positions from the published Chess960 perft suite, and hand-made ones
+    /// for king/rook swaps, a king that castles in place and a castling rook
+    /// shielding the king's landing square (counts checked with python-chess).
+    const CHESS960_PERFT: [(&str, [u64; 4]); 10] = [
+        ("bqnb1rkr/pp3ppp/3ppn2/2p5/5P2/P2P4/NPP1P1PP/BQ1BNRKR w HFhf - 0 1", [21, 528, 12189, 326672]),
+        ("2nnrbkr/p1qppppp/8/1ppb4/6PP/3PP3/PPP2P2/BQNNRBKR w HEhe - 0 1", [21, 807, 18002, 667366]),
+        ("qnr1bkrb/pppp2pp/3np3/5p2/8/P2P2P1/NPP1PP1P/QN1RBKRB w GDg - 0 1", [33, 823, 26895, 713420]),
+        ("bnqnrbkr/1pp2pp1/p7/3pP2p/4P1P1/8/PPPP3P/BNQNRBKR w HEhe d6 0 1", [31, 984, 28677, 962591]),
+        ("nqn2krb/p1prpppp/1pbp4/7P/5P2/8/PPPPPKP1/NQNRB1RB w g - 0 1", [21, 461, 10608, 248069]),
+        ("1r3kr1/8/8/8/8/8/8/1R3KR1 w GBgb - 0 1", [23, 439, 9836, 209468]),
+        ("1rk3r1/8/8/8/8/8/8/1RK3R1 w GBgb - 0 1", [23, 442, 9940, 214105]),
+        ("k7/8/8/8/8/8/8/qRK5 w B - 0 1", [4, 47, 592, 11702]),
+        ("k7/8/8/8/8/8/8/4KRr1 w F - 0 1", [5, 51, 736, 10460]),
+        ("2k5/8/8/8/8/8/8/1RK2b2 w B - 0 1", [13, 125, 1995, 22661]),
+    ];
+
+    #[test]
+    fn chess960_perft() {
+        crate::bitboard::init();
+        for (fen, counts) in CHESS960_PERFT {
+            let pos = Position::from_fen(fen).unwrap();
+            for (d, &n) in counts.iter().enumerate() {
+                assert_eq!(perft(&pos, d as u32 + 1), n, "{fen} depth {}", d + 1);
+            }
+        }
+    }
+
+    /// Random Chess960 games: keys, FEN round trips, check detection and
+    /// hash-move validation must agree with a plain make.
+    #[test]
+    fn chess960_consistency() {
+        crate::bitboard::init();
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut castles = 0;
+        for (fen, _) in CHESS960_PERFT {
+            for _ in 0..20 {
+                let mut pos = Position::from_fen(fen).unwrap();
+                for _ in 0..40 {
+                    let moves = legal_moves(&pos);
+                    if moves.is_empty() {
+                        break;
+                    }
+                    for &m in &moves {
+                        let next = pos.make(m);
+                        assert!(pos.is_pseudo_legal(m), "{} {}", pos.to_fen(), m.to_uci());
+                        assert_eq!(pos.key_after(m), next.key);
+                        assert_eq!(Position::from_fen(&next.to_fen()).unwrap().key, next.key, "{}", next.to_fen());
+                        assert_eq!(pos.gives_check(m), next.checkers != 0);
+                        assert!(parse_move_as(&pos, &pos.move_to_uci_as(m, true), true) == Some(m));
+                    }
+                    // A castle that is not legal here must not pass as a hash move.
+                    let us = pos.stm;
+                    for (to, flag) in [(56 * us + 6, FLAG_KCASTLE), (56 * us + 2, FLAG_QCASTLE)] {
+                        let m = Move::new(pos.king_sq(us), to, flag);
+                        assert_eq!(pos.is_pseudo_legal(m) && pos.is_legal(m), moves.contains(&m));
+                    }
+                    let castle = moves.iter().copied().find(|m| m.is_castle());
+                    let m = match castle {
+                        Some(c) if rnd() % 2 == 0 => {
+                            castles += 1;
+                            c
+                        }
+                        _ => moves[(rnd() % moves.len() as u64) as usize],
+                    };
+                    pos = pos.make(m);
+                }
+            }
+        }
+        assert!(castles > 50);
+    }
+
+    #[test]
+    fn castling_notation() {
+        crate::bitboard::init();
+        let std = Position::from_fen("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1").unwrap();
+        let oo = parse_move_as(&std, "e1g1", false).unwrap();
+        assert!(oo.is_castle());
+        assert_eq!(std.move_to_uci_as(oo, false), "e1g1");
+        assert_eq!(std.move_to_uci_as(oo, true), "e1h1");
+        assert_eq!(parse_move_as(&std, "e1a1", false).map(|m| m.flag()), Some(FLAG_QCASTLE));
+        assert!(parse_move_as(&std, "e1g1", true).is_none());
+        // King f1, rook g1: "f1g1" is the king taking its rook, i.e. castling.
+        let p = Position::from_fen("1r3kr1/pppppppp/8/8/8/8/PPPPPPPP/1R3KR1 w GBgb - 0 1").unwrap();
+        let m = parse_move_as(&p, "f1g1", true).unwrap();
+        assert_eq!(m.flag(), FLAG_KCASTLE);
+        let next = p.make(m);
+        assert_eq!(next.to_fen(), "1r3kr1/pppppppp/8/8/8/8/PPPPPPPP/1R3RK1 b kq - 1 1");
+        assert_eq!(p.make(parse_move_as(&p, "f1b1", true).unwrap()).to_fen(), "1r3kr1/pppppppp/8/8/8/8/PPPPPPPP/2KR2R1 b kq - 1 1");
+    }
 }

@@ -15,6 +15,15 @@ pub const KING: usize = 6;
 pub const NO_SQ: u8 = 64;
 pub const START_FEN: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
 
+/// The `UCI_Chess960` option. It only changes how castling moves are written
+/// and read (king takes own rook); castling itself works the same either way.
+pub static CHESS960: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[inline]
+pub fn chess960() -> bool {
+    CHESS960.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// A piece is `color << 3 | piece_type`; 0 is an empty square.
 #[inline(always)]
 pub fn make_piece(color: usize, pt: usize) -> u8 {
@@ -161,18 +170,6 @@ const fn make_zobrist() -> Zobrist {
 
 pub static ZOBRIST: Zobrist = make_zobrist();
 
-const fn make_castle_masks() -> [u8; 64] {
-    let mut m = [15u8; 64];
-    m[0] = 15 & !2; // a1: white queenside
-    m[4] = 15 & !3; // e1
-    m[7] = 15 & !1; // h1
-    m[56] = 15 & !8; // a8
-    m[60] = 15 & !12; // e8
-    m[63] = 15 & !4; // h8
-    m
-}
-static CASTLE_MASK: [u8; 64] = make_castle_masks();
-
 // ---------------------------------------------------------------------------
 // Position
 // ---------------------------------------------------------------------------
@@ -213,7 +210,12 @@ pub struct Position {
     /// Side-to-move pieces that are pinned to their own king.
     pub pinned: u64,
     pub stm: usize,
+    /// Castling rights: 1 white kingside, 2 white queenside, 4 and 8 black.
     pub castling: u8,
+    /// The rooks the castling rights were granted for, as set up from the FEN
+    /// (fixed for the game; Chess960 puts them on any file). Bits of lost
+    /// rights are left in place: only `castling` says which rights remain.
+    pub castle_rooks: u64,
     pub ep: u8,
     pub rule50: u8,
     pub plies_from_null: u16,
@@ -243,6 +245,7 @@ impl Position {
             pinned: 0,
             stm: WHITE,
             castling: 0,
+            castle_rooks: 0,
             ep: NO_SQ,
             rule50: 0,
             plies_from_null: 0,
@@ -389,6 +392,9 @@ impl Position {
 
     /// Play a (legal) move and return the resulting position.
     pub fn make(&self, m: Move) -> Position {
+        if m.is_castle() {
+            return self.make_castle(m);
+        }
         let mut p = *self;
         let us = self.stm;
         let them = us ^ 1;
@@ -426,23 +432,48 @@ impl Position {
                     p.key ^= ZOBRIST.ep[epsq & 7];
                 }
             }
-        } else if flag == FLAG_KCASTLE {
-            let rook = p.board[to + 1];
-            p.remove(to + 1);
-            p.put(rook, to - 1);
-        } else if flag == FLAG_QCASTLE {
-            let rook = p.board[to - 2];
-            p.remove(to - 2);
-            p.put(rook, to + 1);
         }
 
-        let rights = self.castling & CASTLE_MASK[from] & CASTLE_MASK[to];
-        if rights != self.castling {
-            p.key ^= ZOBRIST.castling[self.castling as usize] ^ ZOBRIST.castling[rights as usize];
-            p.castling = rights;
+        if self.castling != 0 {
+            let rights = self.rights_after(pt, from, to);
+            if rights != self.castling {
+                p.key ^= ZOBRIST.castling[self.castling as usize] ^ ZOBRIST.castling[rights as usize];
+                p.castling = rights;
+            }
         }
 
         p.stm = them;
+        if us == BLACK {
+            p.fullmove = p.fullmove.saturating_add(1);
+        }
+        p.update_check_info();
+        p
+    }
+
+    /// `make` for castling, kept out of line. King and rook are both lifted
+    /// first: in Chess960 either may land on the other's square.
+    #[inline(never)]
+    fn make_castle(&self, m: Move) -> Position {
+        let mut p = *self;
+        let us = self.stm;
+        let kingside = m.flag() == FLAG_KCASTLE;
+        let rsq = self.castle_rook(us, kingside);
+        let (king, rook) = (self.board[m.from()], self.board[rsq]);
+        p.rule50 = self.rule50.saturating_add(1);
+        p.plies_from_null = self.plies_from_null.saturating_add(1);
+        p.key ^= ZOBRIST.side;
+        if self.ep != NO_SQ {
+            p.key ^= ZOBRIST.ep[(self.ep & 7) as usize];
+            p.ep = NO_SQ;
+        }
+        p.remove(rsq);
+        p.remove(m.from());
+        p.put(king, m.to());
+        p.put(rook, 56 * us + if kingside { 5 } else { 3 });
+        let rights = self.castling & !(3 << (2 * us));
+        p.key ^= ZOBRIST.castling[self.castling as usize] ^ ZOBRIST.castling[rights as usize];
+        p.castling = rights;
+        p.stm = us ^ 1;
         if us == BLACK {
             p.fullmove = p.fullmove.saturating_add(1);
         }
@@ -491,11 +522,66 @@ impl Position {
                 k ^= ZOBRIST.ep[epsq & 7];
             }
         }
-        let rights = self.castling & CASTLE_MASK[from] & CASTLE_MASK[to];
-        if rights != self.castling {
-            k ^= ZOBRIST.castling[self.castling as usize] ^ ZOBRIST.castling[rights as usize];
+        if self.castling != 0 {
+            let rights = self.rights_after(piece_type(pc as u8), from, to);
+            if rights != self.castling {
+                k ^= ZOBRIST.castling[self.castling as usize] ^ ZOBRIST.castling[rights as usize];
+            }
         }
         k
+    }
+
+    /// Castling rights left after a move of a `pt` from `from` to `to`: a king
+    /// move gives up both of its side's rights, and a move from or onto a
+    /// castling rook's square gives up that rook's right.
+    #[inline(always)]
+    fn rights_after(&self, pt: usize, from: usize, to: usize) -> u8 {
+        let mut rights = self.castling;
+        if pt == KING {
+            rights &= !(3 << (2 * self.stm));
+        }
+        if (bit(from) | bit(to)) & self.castle_rooks != 0 {
+            for i in 0..4 {
+                if rights & (1 << i) != 0 {
+                    let rsq = self.castle_rook(i >> 1, i & 1 == 0);
+                    if rsq == from || rsq == to {
+                        rights &= !(1 << i);
+                    }
+                }
+            }
+        }
+        rights
+    }
+
+    /// Square of the rook that castles with `color`'s king on that side. Only
+    /// meaningful while the right is held: the kingside rook is the castling
+    /// rook furthest towards the h-file, the queenside one towards the a-file.
+    #[inline(always)]
+    pub fn castle_rook(&self, color: usize, kingside: bool) -> usize {
+        let b = self.castle_rooks & (0xFFu64 << (56 * color));
+        if kingside {
+            63 - b.leading_zeros() as usize
+        } else {
+            lsb(b)
+        }
+    }
+
+    /// The move in UCI notation. Castling is written as the king's two-square
+    /// move, or as the king taking its own rook when `UCI_Chess960` is on.
+    /// Any position of the game will do for `self`: the castling rooks are
+    /// fixed for the whole game.
+    pub fn move_to_uci(&self, m: Move) -> String {
+        self.move_to_uci_as(m, chess960())
+    }
+
+    /// `move_to_uci` with the `UCI_Chess960` setting given.
+    pub fn move_to_uci_as(&self, m: Move, chess960: bool) -> String {
+        if m.is_castle() && chess960 {
+            let from = m.from();
+            let rsq = self.castle_rook(if from < 8 { WHITE } else { BLACK }, m.flag() == FLAG_KCASTLE);
+            return Move::new(from, rsq, FLAG_QUIET).to_uci();
+        }
+        m.to_uci()
     }
 
     pub fn make_null(&self) -> Position {
@@ -512,8 +598,11 @@ impl Position {
         p
     }
 
-    /// Squares the king passes over (and lands on) must not be attacked;
-    /// squares between king and rook must be empty.
+    /// Castling (standard or Chess960): the king goes to the g- or c-file and
+    /// the rook to the f- or d-file. Every square either passes over or lands on
+    /// must be empty apart from the two pieces themselves, and the king must not
+    /// be in check, pass over an attacked square or land on one.
+    #[inline(always)]
     pub fn can_castle(&self, kingside: bool) -> bool {
         let us = self.stm;
         let right = if kingside { 1 } else { 2 } << (2 * us);
@@ -522,15 +611,45 @@ impl Position {
         }
         let base = 56 * us;
         let occ = self.occ();
-        let (empty, pass) = if kingside {
-            (bit(base + 5) | bit(base + 6), [base + 5, base + 6])
-        } else {
-            (bit(base + 1) | bit(base + 2) | bit(base + 3), [base + 3, base + 2])
-        };
-        if occ & empty != 0 {
+        let them = us ^ 1;
+        // Standard chess (king on the e-file, rooks in the corners) keeps the
+        // fixed squares: this runs on every move generation.
+        const CORNERS: u64 = 1 | 1 << 7 | 1 << 56 | 1 << 63;
+        if self.castle_rooks & !CORNERS == 0 && self.pieces(us, KING) == bit(base + 4) {
+            let (empty, pass) = if kingside {
+                (bit(base + 5) | bit(base + 6), [base + 5, base + 6])
+            } else {
+                (bit(base + 1) | bit(base + 2) | bit(base + 3), [base + 3, base + 2])
+            };
+            return occ & empty == 0 && !self.is_attacked_by(pass[0], them, occ) && !self.is_attacked_by(pass[1], them, occ);
+        }
+        self.can_castle_960(kingside)
+    }
+
+    /// `can_castle` for any king and rook files.
+    #[inline(never)]
+    fn can_castle_960(&self, kingside: bool) -> bool {
+        let us = self.stm;
+        let them = us ^ 1;
+        let base = 56 * us;
+        let occ = self.occ();
+        let ksq = self.king_sq(us);
+        let rsq = self.castle_rook(us, kingside);
+        let (kto, rto) = if kingside { (base + 6, base + 5) } else { (base + 2, base + 3) };
+        // All squares from `a` to `b` on one rank, both included.
+        let span = |a: usize, b: usize| (2u64 << a.max(b)).wrapping_sub(1u64 << a.min(b));
+        if (span(ksq, kto) | span(rsq, rto)) & occ & !(bit(ksq) | bit(rsq)) != 0 {
             return false;
         }
-        !self.is_attacked_by(pass[0], us ^ 1, occ) && !self.is_attacked_by(pass[1], us ^ 1, occ)
+        let mut pass = span(ksq, kto) & !bit(ksq) & !bit(kto);
+        while pass != 0 {
+            if self.is_attacked_by(pop_lsb(&mut pass), them, occ) {
+                return false;
+            }
+        }
+        // The landing square is tested without the rook, which in Chess960 can
+        // be shielding it (king c1, rook b1, enemy queen a1).
+        !self.is_attacked_by(kto, them, occ ^ bit(rsq))
     }
 
     /// Does `m` obey the movement rules in this position (ignoring pins / king safety,
@@ -545,6 +664,12 @@ impl Position {
         if pc == 0 || piece_color(pc) != us {
             return false;
         }
+        if m.is_castle() {
+            let kingside = flag == FLAG_KCASTLE;
+            return piece_type(pc) == KING
+                && to == 56 * us + if kingside { 6 } else { 2 }
+                && self.can_castle(kingside);
+        }
         let captured = self.board[to];
         if captured != 0 && (piece_color(captured) == us || piece_type(captured) == KING) {
             return false;
@@ -553,15 +678,6 @@ impl Position {
         let occ = self.occ();
         let tb = bit(to);
 
-        if m.is_castle() {
-            return pt == KING && from == 4 + 56 * us && self.can_castle(flag == FLAG_KCASTLE) && {
-                if flag == FLAG_KCASTLE {
-                    to == from + 2
-                } else {
-                    to == from - 2
-                }
-            };
-        }
         if flag == FLAG_EP {
             if pt != PAWN || self.ep == NO_SQ || to != self.ep as usize || pawn_attacks(us, from) & tb == 0 {
                 return false;
@@ -871,17 +987,28 @@ impl Position {
         if p.stm == BLACK {
             p.key ^= ZOBRIST.side;
         }
+        // Castling: KQkq (X-FEN: the outermost rook on that side) or the rook's
+        // file letter (Shredder-FEN, for Chess960 positions).
         if let Some(c) = parts.get(2) {
             for ch in c.chars() {
-                let (bitv, ksq, rsq, color) = match ch {
-                    'K' => (1, 4, 7, WHITE),
-                    'Q' => (2, 4, 0, WHITE),
-                    'k' => (4, 60, 63, BLACK),
-                    'q' => (8, 60, 56, BLACK),
-                    _ => continue,
+                let color = if ch.is_ascii_uppercase() { WHITE } else { BLACK };
+                let base = 56 * color;
+                let ksq = p.king_sq(color);
+                if ksq < base || ksq >= base + 8 {
+                    continue;
+                }
+                let rook = make_piece(color, ROOK);
+                let rsq = match ch.to_ascii_lowercase() {
+                    'k' => (ksq + 1..base + 8).rev().find(|&s| p.board[s] == rook),
+                    'q' => (base..ksq).find(|&s| p.board[s] == rook),
+                    f @ 'a'..='h' => Some(base + (f as u8 - b'a') as usize).filter(|&s| p.board[s] == rook),
+                    _ => None,
                 };
-                if p.board[ksq] == make_piece(color, KING) && p.board[rsq] == make_piece(color, ROOK) {
-                    p.castling |= bitv;
+                let Some(rsq) = rsq else { continue };
+                let right = if rsq > ksq { 1 } else { 2 } << (2 * color);
+                if p.castling & right == 0 {
+                    p.castling |= right;
+                    p.castle_rooks |= bit(rsq);
                 }
             }
         }
@@ -941,9 +1068,21 @@ impl Position {
         if self.castling == 0 {
             s.push('-');
         } else {
+            // KQkq when the rook is the outermost one on its side (always so in
+            // standard chess), else the rook's file (Shredder-FEN).
             for (i, ch) in "KQkq".chars().enumerate() {
                 if self.castling & (1 << i) != 0 {
-                    s.push(ch);
+                    let (color, kingside) = (i >> 1, i & 1 == 0);
+                    let rsq = self.castle_rook(color, kingside);
+                    let base = 56 * color;
+                    let rook = make_piece(color, ROOK);
+                    let outer = if kingside { rsq + 1..base + 8 } else { base..rsq };
+                    if outer.into_iter().any(|s| self.board[s] == rook) {
+                        let f = (b'a' + (rsq & 7) as u8) as char;
+                        s.push(if color == WHITE { f.to_ascii_uppercase() } else { f });
+                    } else {
+                        s.push(ch);
+                    }
                 }
             }
         }
