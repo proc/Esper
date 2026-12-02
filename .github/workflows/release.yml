@@ -1,0 +1,366 @@
+# Builds the release binaries of Esper and attaches them to a GitHub Release.
+#
+#   git tag v0.1.0 && git push origin v0.1.0     -> builds every target and publishes the release
+#   Actions tab -> Release -> Run workflow       -> builds every target, keeps the archives as
+#                                                   workflow artifacts only (no release), unless
+#                                                   it is run on a v* tag
+#
+# Three stages:
+#   prepare  works out the version and fetches the network file once
+#   build    one job per target: PGO build (tools/pgo.sh, tools/pgo.ps1), smoke test, archive
+#   release  checksums, then creates the GitHub Release (v* tags only)
+#
+# The tag must match the version in Cargo.toml (tag v0.1.0 <-> version = "0.1.0"),
+# because the engine reports the Cargo version as its UCI name.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+# Jobs only read the repository; the release job alone may write (see below).
+permissions:
+  contents: read
+
+# Never run two releases of the same ref at once.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # The .nnue files are Git LFS objects (about 138 MB each, three of them). Do
+  # not let any checkout download them: LFS bandwidth is metered per account,
+  # and only one network is needed. `prepare` fetches that one, once per run.
+  GIT_LFS_SKIP_SMUDGE: '1'
+
+jobs:
+  prepare:
+    name: Version and network file
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      net: ${{ steps.meta.outputs.net }}
+    steps:
+      - uses: actions/checkout@v7
+
+      # version: the tag name on a tag (v0.1.0); otherwise v<Cargo version>-<short sha>.
+      # net:     the network file src/nnue.rs embeds, read from the source so this
+      #          workflow does not need editing when the network changes.
+      - name: Work out version and network file
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo_version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            version=$GITHUB_REF_NAME
+            if [ "$version" != "v$cargo_version" ]; then
+              echo "::error::tag $version does not match Cargo.toml version $cargo_version (expected tag v$cargo_version); the binaries would report the wrong version"
+              exit 1
+            fi
+          else
+            version="v$cargo_version-$(git rev-parse --short=8 HEAD)"
+          fi
+          net=$(sed -n 's/.*include_bytes!.*\(nn-[0-9a-f]\{12\}\.nnue\).*/\1/p' src/nnue.rs | head -n 1)
+          if [ -z "$net" ] || [ ! -f "$net" ]; then
+            echo "::error::cannot find the embedded network file named in src/nnue.rs"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "net=$net" >> "$GITHUB_OUTPUT"
+          echo "Version $version, network $net" >> "$GITHUB_STEP_SUMMARY"
+
+      # The network is immutable (its name is its hash), so cache it. A tag run
+      # can read caches saved on the default branch, so running this workflow
+      # once by hand on main makes later releases skip the LFS download.
+      - name: Restore the network file from cache
+        id: net-cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/net
+          key: nnue-${{ steps.meta.outputs.net }}
+
+      - name: Fetch the network file from Git LFS
+        if: steps.net-cache.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          NET: ${{ steps.meta.outputs.net }}
+        run: |
+          set -euo pipefail
+          git lfs install --local
+          git lfs pull --include "$NET" --exclude ""
+          mkdir -p "$RUNNER_TEMP/net"
+          cp "$NET" "$RUNNER_TEMP/net/$NET"
+
+      # Stockfish names a network after the first 12 hex digits of its SHA-256,
+      # so the name doubles as an integrity check (and catches an LFS pointer
+      # file that was never replaced by the real network).
+      - name: Verify the network file
+        shell: bash
+        env:
+          NET: ${{ steps.meta.outputs.net }}
+        run: |
+          set -euo pipefail
+          sum=$(sha256sum "$RUNNER_TEMP/net/$NET" | cut -c1-12)
+          if [ "nn-$sum.nnue" != "$NET" ]; then
+            echo "::error::$NET has SHA-256 prefix $sum: wrong or incomplete file"
+            exit 1
+          fi
+          ls -l "$RUNNER_TEMP/net/$NET"
+
+      # Hand the network to the build jobs as a workflow artifact, so the five
+      # builds do not each download it from LFS.
+      - name: Pass the network file to the build jobs
+        uses: actions/upload-artifact@v7
+        with:
+          name: network
+          path: ${{ runner.temp }}/net/${{ steps.meta.outputs.net }}
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+
+  build:
+    name: Build ${{ matrix.label }}
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      # One broken target should not hide whether the others build.
+      fail-fast: false
+      matrix:
+        include:
+          # Every target is built natively on a runner of its own architecture,
+          # because the PGO scripts build for the host and must run the result.
+          # The x86-64 builds assume only x86-64-v2 and the arm64 builds only
+          # baseline NEON; the faster SIMD path is chosen at run time.
+          - label: macos-arm64
+            os: macos-26
+          - label: macos-x86_64
+            os: macos-26-intel
+          # The oldest Ubuntu image, so the binaries need only glibc 2.35. Move
+          # to a newer image when GitHub retires 22.04 (that raises the glibc
+          # the binaries require).
+          - label: linux-x86_64
+            os: ubuntu-22.04
+          - label: linux-arm64
+            os: ubuntu-22.04-arm
+          - label: windows-x86_64
+            os: windows-2025
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      NET: ${{ needs.prepare.outputs.net }}
+      LABEL: ${{ matrix.label }}
+      # Oldest macOS the binaries (and the C code of Fathom) should run on.
+      # Ignored on Linux and Windows.
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+    steps:
+      # Check files out byte for byte. Git on the Windows runners would otherwise
+      # rewrite line endings, including those of text the engine embeds
+      # (suites/wac.epd), making the Windows binary differ from the others.
+      - name: Keep line endings as committed
+        shell: bash
+        run: git config --global core.autocrlf false
+
+      # Leaves the .nnue files as small LFS pointer files (GIT_LFS_SKIP_SMUDGE).
+      - uses: actions/checkout@v7
+
+      # Replaces the pointer file of the embedded network with the real file.
+      - name: Get the network file
+        uses: actions/download-artifact@v8
+        with:
+          name: network
+          path: .
+
+      - name: Check the network file is the real one
+        shell: bash
+        run: |
+          set -euo pipefail
+          size=$(wc -c < "$NET")
+          if [ "$size" -lt 1000000 ]; then
+            echo "::error::$NET is only $size bytes: still a Git LFS pointer"
+            exit 1
+          fi
+
+      # Stable Rust with llvm-tools: that component ships the llvm-profdata of
+      # exactly rustc's LLVM version, which the PGO scripts look for. The C
+      # compiler build.rs needs for Fathom (clang, gcc or MSVC) and, on Windows,
+      # the resource compiler for the icon are already on the runner images.
+      - name: Install Rust
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal --component llvm-tools --no-self-update
+          rustup default stable
+          rustc -vV
+          cargo -V
+
+      # The project's own PGO scripts: instrumented build, training run (bench),
+      # optimised build. Features are the defaults (embed + book). If PGO fails
+      # on this runner (for example the scripts reject a broken profile), fall
+      # back to a plain `cargo build --release` rather than ship nothing; the
+      # job then carries a warning and the release notes say "plain".
+      - name: Build (PGO, plain release build as fallback)
+        id: build
+        shell: bash
+        run: |
+          # No `set -e` yet: a failed PGO script must reach the fallback below.
+          set +e -uo pipefail
+          exe=""
+          if [ "$RUNNER_OS" = Windows ]; then
+            exe=".exe"
+            pwsh -NoProfile -ExecutionPolicy Bypass -File tools/pgo.ps1
+            status=$?
+          else
+            tools/pgo.sh
+            status=$?
+          fi
+          set -e
+          if [ "$status" -eq 0 ] && [ -f "target/release/esper-pgo$exe" ]; then
+            kind=pgo
+            bin="target/release/esper-pgo$exe"
+          else
+            echo "::warning title=PGO failed on $LABEL::falling back to a plain cargo build --release; see the log of this step"
+            cargo build --release --locked
+            kind=plain
+            bin="target/release/esper$exe"
+          fi
+          echo "kind=$kind" >> "$GITHUB_OUTPUT"
+          echo "bin=$bin" >> "$GITHUB_OUTPUT"
+          echo "$LABEL: $kind build" >> "$GITHUB_STEP_SUMMARY"
+
+      # The finished binary must start, answer UCI and search with the embedded
+      # network before it is packaged.
+      - name: Smoke test
+        shell: bash
+        env:
+          BIN: ${{ steps.build.outputs.bin }}
+        run: |
+          set -euo pipefail
+          "$BIN" uci | grep -E '^id name|SIMD path|^uciok'
+          "$BIN" bench 10 | tail -n 5
+
+      # esper-<version>-<target>.tar.gz (.zip on Windows) holding one folder with
+      # the binary, the README and any licence files in the repository root.
+      - name: Package
+        id: package
+        shell: bash
+        env:
+          BIN: ${{ steps.build.outputs.bin }}
+          KIND: ${{ steps.build.outputs.kind }}
+        run: |
+          set -euo pipefail
+          name="esper-$VERSION-$LABEL"
+          mkdir -p "dist/$name"
+          if [ "$RUNNER_OS" = Windows ]; then
+            cp "$BIN" "dist/$name/esper.exe"
+          else
+            cp "$BIN" "dist/$name/esper"
+            chmod 755 "dist/$name/esper"
+          fi
+          cp README.md "dist/$name/"
+          for f in LICENSE* COPYING* NOTICE*; do
+            if [ -f "$f" ]; then cp "$f" "dist/$name/"; fi
+          done
+          cd dist
+          if [ "$RUNNER_OS" = Windows ]; then
+            archive="$name.zip"
+            7z a -tzip -mx=9 "$archive" "$name" > /dev/null
+          else
+            archive="$name.tar.gz"
+            tar -czf "$archive" "$name"
+          fi
+          rm -rf "$name"
+          # Read by the release job for the release notes.
+          echo "$KIND" > "$name.buildkind"
+          ls -l
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.package.outputs.name }}
+          path: dist/
+          retention-days: 14
+          # The archives are already compressed.
+          compression-level: 0
+          if-no-files-found: error
+
+  release:
+    name: Publish the release
+    needs: [prepare, build]
+    # Only for version tags; a manual run on a branch stops after the builds.
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # The only job that may write: it creates the release and uploads its files.
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      # Every esper-<version>-<target> artifact (not the network) into dist/.
+      - name: Collect the archives
+        uses: actions/download-artifact@v8
+        with:
+          pattern: esper-*
+          path: dist
+          merge-multiple: true
+
+      # One SHA256SUMS file covering every archive; check with
+      # `sha256sum -c esper-<version>-SHA256SUMS.txt` (shasum -a 256 -c on macOS).
+      - name: Checksums and release notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          {
+            echo "## Downloads"
+            echo
+            echo "| File | Build |"
+            echo "| --- | --- |"
+            for k in *.buildkind; do
+              base=${k%.buildkind}
+              file="$base.tar.gz"
+              if [ -f "$base.zip" ]; then file="$base.zip"; fi
+              case "$(cat "$k")" in
+                pgo) kind="profile-guided (PGO)" ;;
+                *) kind="plain release build (PGO failed on the build machine)" ;;
+              esac
+              echo "| \`$file\` | $kind |"
+            done
+            echo
+            echo "Each archive holds a single standalone \`esper\` binary with the network and the opening book embedded. The x86-64 builds need a CPU with SSE4.2 and POPCNT (x86-64-v2) and use AVX2 or AVX-512 when the CPU has them. The macOS binaries are not notarised: after downloading with a browser, run \`xattr -d com.apple.quarantine esper\` once."
+            echo
+            echo "SHA-256 checksums are in \`esper-$VERSION-SHA256SUMS.txt\`."
+          } > ../notes.md
+          rm -f -- *.buildkind
+          sha256sum -- * > "../esper-$VERSION-SHA256SUMS.txt"
+          mv "../esper-$VERSION-SHA256SUMS.txt" .
+          cat "esper-$VERSION-SHA256SUMS.txt"
+
+      # Creates the release for the tag, with the notes above followed by
+      # GitHub's generated list of changes. A tag with a hyphen (v0.2.0-rc1) is
+      # marked as a pre-release. Re-running the workflow for a tag that already
+      # has a release replaces that release's files instead.
+      - name: Create the GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if gh release view "$VERSION" > /dev/null 2>&1; then
+            gh release upload "$VERSION" dist/* --clobber
+          else
+            flags=()
+            case "$VERSION" in *-*) flags+=(--prerelease) ;; esac
+            gh release create "$VERSION" dist/* \
+              --verify-tag \
+              --title "Esper $VERSION" \
+              --notes-file notes.md \
+              --generate-notes \
+              "${flags[@]}"
+          fi
