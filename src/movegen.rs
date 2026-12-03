@@ -31,6 +31,13 @@ impl MoveList {
     }
 }
 
+/// Destination cursor for `generate_into`, allowing callers such as the search
+/// move picker to stream generated moves straight into scored-move buffers
+/// while keeping the write pointer in a register.
+pub trait MoveSink {
+    fn push(&mut self, m: Move);
+}
+
 /// Where `generate` writes next. A local of the generator, so the position
 /// stays in a register: pushing through the list itself reloaded and stored
 /// its length around every move, as the compiler cannot tell the two apart.
@@ -38,7 +45,7 @@ struct MoveCursor {
     p: *mut Move,
 }
 
-impl MoveCursor {
+impl MoveSink for MoveCursor {
     #[inline(always)]
     fn push(&mut self, m: Move) {
         // SAFETY: a position has fewer pseudo-legal moves than the list holds.
@@ -50,7 +57,7 @@ impl MoveCursor {
 }
 
 #[inline(always)]
-fn push_promos(list: &mut MoveCursor, from: usize, to: usize, capture: bool) {
+fn push_promos<S: MoveSink>(list: &mut S, from: usize, to: usize, capture: bool) {
     let base = FLAG_PROMO | if capture { FLAG_CAPTURE } else { 0 };
     list.push(Move::new(from, to, base | 3));
     list.push(Move::new(from, to, base));
@@ -71,7 +78,7 @@ pub fn generate(pos: &Position, list: &mut MoveList, noisy: bool, quiet: bool) {
 }
 
 #[inline(always)]
-fn generate_into(pos: &Position, list: &mut MoveCursor, noisy: bool, quiet: bool) {
+pub fn generate_into<S: MoveSink>(pos: &Position, list: &mut S, noisy: bool, quiet: bool) {
     let us = pos.stm;
     let them = us ^ 1;
     let occ = pos.occ();

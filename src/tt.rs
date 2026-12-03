@@ -166,13 +166,16 @@ impl TT {
     #[inline]
     pub fn probe(&self, key: u64) -> Option<TtData> {
         // Branch-free scan: which slot holds the key is unpredictable, so test all
-        // five and branch once on the result.
+        // five via conditional select and branch once on the result. (Bitwise OR
+        // would corrupt entries whenever racing threads place the same key in two
+        // slots of one bucket.)
         let b = self.bucket(key);
         let mut hit = 0u64;
         for i in 0..ENTRIES_PER_BUCKET {
             let data = b.data[i].load(Relaxed);
-            let m = (b.check[i].load(Relaxed) == check32(key, data)) as u64;
-            hit |= data & m.wrapping_neg();
+            if b.matches(i, key, data) {
+                hit = data;
+            }
         }
         if hit != 0 {
             Some(unpack(hit))
@@ -289,5 +292,12 @@ mod tests {
         let i = (0..ENTRIES_PER_BUCKET).find(|&i| b.matches(i, key, b.data[i].load(Relaxed))).unwrap();
         b.data[i].store(pack(Move(1), 7, 7, 3, BOUND_LOWER, false, 0), Relaxed);
         assert!(tt.probe(key).is_none());
+
+        // Duplicate entries for the same key in two slots (possible under racing
+        // SMP stores) must never be bitwise-ORed into a corrupt entry.
+        b.write(0, key, pack(Move(0x0111), -50, -20, 8, BOUND_UPPER, false, 0));
+        b.write(1, key, pack(Move(0x0222), 40, 15, 16, BOUND_LOWER, true, 0));
+        let dup = tt.probe(key).expect("duplicate-slot probe");
+        assert_eq!((dup.mv.0, dup.score, dup.eval, dup.depth, dup.bound, dup.pv), (0x0222, 40, 15, 16, BOUND_LOWER, true));
     }
 }

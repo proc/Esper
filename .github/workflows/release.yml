@@ -145,14 +145,23 @@ jobs:
           # the binaries require).
           - label: linux-x86_64
             os: ubuntu-22.04
+            cpu: x86-64-v2
+          - label: linux-x86_64-bmi2
+            os: ubuntu-22.04
+            cpu: x86-64-v3
           - label: linux-arm64
             os: ubuntu-22.04-arm
           - label: windows-x86_64
             os: windows-2025
+            cpu: x86-64-v2
+          - label: windows-x86_64-bmi2
+            os: windows-2025
+            cpu: x86-64-v3
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
       NET: ${{ needs.prepare.outputs.net }}
       LABEL: ${{ matrix.label }}
+      PGO_TARGET_CPU: ${{ matrix.cpu }}
       # Oldest macOS the binaries (and the C code of Fathom) should run on.
       # Ignored on Linux and Windows.
       MACOSX_DEPLOYMENT_TARGET: '11.0'
@@ -223,7 +232,11 @@ jobs:
             bin="target/release/esper-pgo$exe"
           else
             echo "::warning title=PGO failed on $LABEL::falling back to a plain cargo build --release; see the log of this step"
-            cargo build --release --locked
+            if [ -n "${PGO_TARGET_CPU:-}" ]; then
+              RUSTFLAGS="-C target-cpu=$PGO_TARGET_CPU" cargo build --release --locked
+            else
+              cargo build --release --locked
+            fi
             kind=plain
             bin="target/release/esper$exe"
           fi

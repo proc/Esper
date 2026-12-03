@@ -39,7 +39,7 @@ const BENCH_FENS: [&str; 12] = [
 ///
 /// Every `go` reports our clock. Comparing it with the previous report, less the
 /// time the last search took, plus the increment, gives what the move really
-/// cost. The estimate jumps up to a new high at once and decays slowly, and
+/// cost. The estimate adapts quickly to sustained lag and decays slowly, and
 /// replaces `Move Overhead` whenever it is the larger of the two.
 #[derive(Default)]
 struct LagMeter {
@@ -64,7 +64,8 @@ impl LagMeter {
             // that was not running (a server's first moves): no information.
             if s == side && (-20..=10_000).contains(&lag) {
                 let lag = lag.max(0) as f64;
-                self.estimate = lag.max(0.85 * self.estimate + 0.15 * lag);
+                let alpha = if lag > self.estimate { 0.30 } else { 0.10 };
+                self.estimate += alpha * (lag - self.estimate);
             }
         }
         self.pending = Some((time, inc, side, started));
@@ -389,7 +390,7 @@ impl Engine {
             default_threads: 1,
             multipv: 1,
             overhead: 10,
-            auto_overhead: true,
+            auto_overhead: false,
             lag: Arc::new(Mutex::new(LagMeter::default())),
             show_wdl: false,
             contempt: 0,
@@ -1120,7 +1121,7 @@ impl Engine {
                 println!("option name Threads type spin default {} min 1 max 512", self.default_threads);
                 println!("option name MultiPV type spin default 1 min 1 max 256");
                 println!("option name Move Overhead type spin default 10 min 0 max 5000");
-                println!("option name Auto Move Overhead type check default true");
+                println!("option name Auto Move Overhead type check default false");
                 println!("option name Ponder type check default false");
                 println!("option name UCI_ShowWDL type check default false");
                 println!("option name UCI_Chess960 type check default false");

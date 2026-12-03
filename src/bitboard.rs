@@ -1,4 +1,8 @@
-//! Bitboard primitives and attack tables (magic bitboards, found at startup).
+//! Bitboard primitives and attack tables (compile-time step/line tables, magic
+//! bitboards initialised once at startup).
+
+use std::cell::UnsafeCell;
+use std::sync::Once;
 
 pub const FILE_A: u64 = 0x0101_0101_0101_0101;
 pub const FILE_H: u64 = FILE_A << 7;
@@ -10,7 +14,7 @@ pub const RANK_7: u64 = RANK_1 << 48;
 pub const RANK_8: u64 = RANK_1 << 56;
 
 #[inline(always)]
-pub fn bit(sq: usize) -> u64 {
+pub const fn bit(sq: usize) -> u64 {
     1u64 << sq
 }
 #[inline(always)]
@@ -24,20 +28,12 @@ pub fn pop_lsb(b: &mut u64) -> usize {
     s
 }
 #[inline(always)]
-pub fn popcount(b: u64) -> u32 {
+pub const fn popcount(b: u64) -> u32 {
     b.count_ones()
 }
 #[inline(always)]
-pub fn more_than_one(b: u64) -> bool {
+pub const fn more_than_one(b: u64) -> bool {
     b & b.wrapping_sub(1) != 0
-}
-
-#[derive(Clone, Copy, Default)]
-struct Magic {
-    mask: u64,
-    magic: u64,
-    shift: u32,
-    offset: usize,
 }
 
 pub struct Tables {
@@ -48,27 +44,19 @@ pub struct Tables {
     pub bishop_empty: [u64; 64],
     pub between: [[u64; 64]; 64],
     pub line: [[u64; 64]; 64],
-    rook: [Magic; 64],
-    bishop: [Magic; 64],
-    attacks: Vec<u64>,
-}
-
-static mut TABLES: *const Tables = std::ptr::null();
-
-#[inline(always)]
-pub fn tables() -> &'static Tables {
-    // SAFETY: init() is called once at program start before any other use.
-    unsafe { &*TABLES }
 }
 
 const ROOK_DIRS: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
 const BISHOP_DIRS: [(i32, i32); 4] = [(1, 1), (1, -1), (-1, 1), (-1, -1)];
 
-fn slide(sq: usize, occ: u64, dirs: &[(i32, i32); 4]) -> u64 {
+const fn slide(sq: usize, occ: u64, dirs: &[(i32, i32); 4]) -> u64 {
     let mut a = 0u64;
-    for &(df, dr) in dirs {
-        let (mut f, mut r) = ((sq & 7) as i32 + df, (sq >> 3) as i32 + dr);
-        while (0..8).contains(&f) && (0..8).contains(&r) {
+    let mut d = 0;
+    while d < 4 {
+        let (df, dr) = dirs[d];
+        let mut f = (sq & 7) as i32 + df;
+        let mut r = (sq >> 3) as i32 + dr;
+        while f >= 0 && f < 8 && r >= 0 && r < 8 {
             let s = (r * 8 + f) as usize;
             a |= bit(s);
             if occ & bit(s) != 0 {
@@ -77,20 +65,107 @@ fn slide(sq: usize, occ: u64, dirs: &[(i32, i32); 4]) -> u64 {
             f += df;
             r += dr;
         }
+        d += 1;
     }
     a
 }
 
-fn step(sq: usize, deltas: &[(i32, i32)]) -> u64 {
-    let mut a = 0;
-    for &(df, dr) in deltas {
-        let (f, r) = ((sq & 7) as i32 + df, (sq >> 3) as i32 + dr);
-        if (0..8).contains(&f) && (0..8).contains(&r) {
+const fn step(sq: usize, deltas: &[(i32, i32)]) -> u64 {
+    let mut a = 0u64;
+    let mut i = 0;
+    while i < deltas.len() {
+        let (df, dr) = deltas[i];
+        let f = (sq & 7) as i32 + df;
+        let r = (sq >> 3) as i32 + dr;
+        if f >= 0 && f < 8 && r >= 0 && r < 8 {
             a |= bit((r * 8 + f) as usize);
         }
+        i += 1;
     }
     a
 }
+
+const fn make_static_tables() -> Tables {
+    let mut t = Tables {
+        pawn: [[0; 64]; 2],
+        knight: [0; 64],
+        king: [0; 64],
+        rook_empty: [0; 64],
+        bishop_empty: [0; 64],
+        between: [[0; 64]; 64],
+        line: [[0; 64]; 64],
+    };
+    const KNIGHT_DELTAS: [(i32, i32); 8] = [(1, 2), (2, 1), (2, -1), (1, -2), (-1, -2), (-2, -1), (-2, 1), (-1, 2)];
+    const KING_DELTAS: [(i32, i32); 8] = [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1)];
+    const WPAWN_DELTAS: [(i32, i32); 2] = [(-1, 1), (1, 1)];
+    const BPAWN_DELTAS: [(i32, i32); 2] = [(-1, -1), (1, -1)];
+
+    let mut sq = 0;
+    while sq < 64 {
+        t.pawn[0][sq] = step(sq, &WPAWN_DELTAS);
+        t.pawn[1][sq] = step(sq, &BPAWN_DELTAS);
+        t.knight[sq] = step(sq, &KNIGHT_DELTAS);
+        t.king[sq] = step(sq, &KING_DELTAS);
+        t.rook_empty[sq] = slide(sq, 0, &ROOK_DIRS);
+        t.bishop_empty[sq] = slide(sq, 0, &BISHOP_DIRS);
+        sq += 1;
+    }
+    let mut a = 0;
+    while a < 64 {
+        let mut b = 0;
+        while b < 64 {
+            if a != b {
+                if t.rook_empty[a] & bit(b) != 0 {
+                    t.between[a][b] = slide(a, bit(b), &ROOK_DIRS) & slide(b, bit(a), &ROOK_DIRS);
+                    t.line[a][b] = (t.rook_empty[a] & t.rook_empty[b]) | bit(a) | bit(b);
+                } else if t.bishop_empty[a] & bit(b) != 0 {
+                    t.between[a][b] = slide(a, bit(b), &BISHOP_DIRS) & slide(b, bit(a), &BISHOP_DIRS);
+                    t.line[a][b] = (t.bishop_empty[a] & t.bishop_empty[b]) | bit(a) | bit(b);
+                }
+            }
+            b += 1;
+        }
+        a += 1;
+    }
+    t
+}
+
+pub static STATIC_TABLES: Tables = make_static_tables();
+
+#[inline(always)]
+pub fn tables() -> &'static Tables {
+    &STATIC_TABLES
+}
+
+const ATTACK_TABLE_LEN: usize = 102_400 + 5_248;
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct Magic {
+    mask: u64,
+    magic: u64,
+    ptr: *const u64,
+    shift: u32,
+}
+
+impl Magic {
+    const EMPTY: Magic = Magic { mask: 0, magic: 0, ptr: std::ptr::null(), shift: 0 };
+}
+
+struct MagicStorage {
+    rook: [Magic; 64],
+    bishop: [Magic; 64],
+    attacks: [u64; ATTACK_TABLE_LEN],
+}
+
+struct SyncMagic(UnsafeCell<MagicStorage>);
+unsafe impl Sync for SyncMagic {}
+
+static MAGICS: SyncMagic = SyncMagic(UnsafeCell::new(MagicStorage {
+    rook: [Magic::EMPTY; 64],
+    bishop: [Magic::EMPTY; 64],
+    attacks: [0; ATTACK_TABLE_LEN],
+}));
 
 // Magic multipliers, found once by random search and verified again at startup.
 #[rustfmt::skip]
@@ -132,15 +207,23 @@ const BISHOP_MAGICS: [u64; 64] = [
     0x0104000012A02200, 0x0200881003300100, 0x0140400202840100, 0x0402020801010201,
 ];
 
-fn fill_magics(dirs: &[(i32, i32); 4], magics: &[u64; 64], out: &mut [Magic; 64], attacks: &mut Vec<u64>) {
+fn fill_magics(
+    dirs: &[(i32, i32); 4],
+    magics: &[u64; 64],
+    out: &mut [Magic; 64],
+    attacks: &mut [u64; ATTACK_TABLE_LEN],
+    cursor: &mut usize,
+) {
+    let base_ptr = attacks.as_ptr();
     for sq in 0..64 {
         let edges = ((RANK_1 | RANK_8) & !(RANK_1 << (8 * (sq >> 3)))) | ((FILE_A | FILE_H) & !(FILE_A << (sq & 7)));
         let mask = slide(sq, 0, dirs) & !edges;
         let bits = popcount(mask);
         let shift = 64 - bits;
         let magic = magics[sq];
-        let offset = attacks.len();
-        attacks.resize(offset + (1usize << bits), 0);
+        let offset = *cursor;
+        *cursor += 1usize << bits;
+        assert!(*cursor <= ATTACK_TABLE_LEN);
         // Enumerate all subsets of the mask (carry-rippler).
         let mut sub = 0u64;
         loop {
@@ -156,96 +239,73 @@ fn fill_magics(dirs: &[(i32, i32); 4], magics: &[u64; 64], out: &mut [Magic; 64]
                 break;
             }
         }
-        out[sq] = Magic { mask, magic, shift, offset };
+        // SAFETY: `offset < ATTACK_TABLE_LEN` lies inside the static `attacks` array.
+        let ptr = unsafe { base_ptr.add(offset) };
+        out[sq] = Magic { mask, magic, ptr, shift };
     }
 }
 
 pub fn init() {
-    let mut t = Box::new(Tables {
-        pawn: [[0; 64]; 2],
-        knight: [0; 64],
-        king: [0; 64],
-        rook_empty: [0; 64],
-        bishop_empty: [0; 64],
-        between: [[0; 64]; 64],
-        line: [[0; 64]; 64],
-        rook: [Magic::default(); 64],
-        bishop: [Magic::default(); 64],
-        attacks: Vec::new(),
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        // SAFETY: mutated only here inside `Once::call_once` before any concurrent reader.
+        let storage = unsafe { &mut *MAGICS.0.get() };
+        let mut cursor = 0;
+        fill_magics(&ROOK_DIRS, &ROOK_MAGICS, &mut storage.rook, &mut storage.attacks, &mut cursor);
+        fill_magics(&BISHOP_DIRS, &BISHOP_MAGICS, &mut storage.bishop, &mut storage.attacks, &mut cursor);
+        debug_assert_eq!(cursor, ATTACK_TABLE_LEN);
     });
-    for sq in 0..64 {
-        t.pawn[0][sq] = step(sq, &[(-1, 1), (1, 1)]);
-        t.pawn[1][sq] = step(sq, &[(-1, -1), (1, -1)]);
-        t.knight[sq] = step(sq, &[(1, 2), (2, 1), (2, -1), (1, -2), (-1, -2), (-2, -1), (-2, 1), (-1, 2)]);
-        t.king[sq] = step(sq, &[(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1)]);
-        t.rook_empty[sq] = slide(sq, 0, &ROOK_DIRS);
-        t.bishop_empty[sq] = slide(sq, 0, &BISHOP_DIRS);
-    }
-    for a in 0..64 {
-        for b in 0..64 {
-            if a == b {
-                continue;
-            }
-            for (tab, dirs) in [(&t.rook_empty, &ROOK_DIRS), (&t.bishop_empty, &BISHOP_DIRS)] {
-                if tab[a] & bit(b) != 0 {
-                    let between = slide(a, bit(b), dirs) & slide(b, bit(a), dirs);
-                    let line = (tab[a] & tab[b]) | bit(a) | bit(b);
-                    t.between[a][b] = between;
-                    t.line[a][b] = line;
-                }
-            }
-        }
-    }
-    let mut attacks = Vec::with_capacity(102_400 + 5_248);
-    let mut rook = [Magic::default(); 64];
-    let mut bishop = [Magic::default(); 64];
-    fill_magics(&ROOK_DIRS, &ROOK_MAGICS, &mut rook, &mut attacks);
-    fill_magics(&BISHOP_DIRS, &BISHOP_MAGICS, &mut bishop, &mut attacks);
-    t.rook = rook;
-    t.bishop = bishop;
-    t.attacks = attacks;
-    unsafe {
-        TABLES = Box::leak(t);
-    }
 }
 
 #[inline(always)]
 pub fn pawn_attacks(color: usize, sq: usize) -> u64 {
-    tables().pawn[color][sq]
+    debug_assert!(color < 2 && sq < 64);
+    unsafe { *STATIC_TABLES.pawn.get_unchecked(color & 1).get_unchecked(sq) }
 }
 #[inline(always)]
 pub fn knight_attacks(sq: usize) -> u64 {
-    tables().knight[sq]
+    debug_assert!(sq < 64);
+    unsafe { *STATIC_TABLES.knight.get_unchecked(sq) }
 }
 #[inline(always)]
 pub fn king_attacks(sq: usize) -> u64 {
-    tables().king[sq]
+    debug_assert!(sq < 64);
+    unsafe { *STATIC_TABLES.king.get_unchecked(sq) }
 }
 #[inline(always)]
 pub fn rook_attacks(sq: usize, occ: u64) -> u64 {
-    let t = tables();
-    let m = &t.rook[sq];
-    #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
-    let idx = m.offset + unsafe { std::arch::x86_64::_pext_u64(occ, m.mask) } as usize;
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "bmi2")))]
-    let idx = m.offset + ((occ & m.mask).wrapping_mul(m.magic) >> m.shift) as usize;
-    unsafe { *t.attacks.get_unchecked(idx) }
+    debug_assert!(sq < 64);
+    // SAFETY: `init()` populates `MAGICS` before any board/search operation, and
+    // `(occ & mask) * magic >> shift` (or `_pext_u64`) stays within the square's slice.
+    unsafe {
+        let m = (*MAGICS.0.get()).rook.get_unchecked(sq);
+        #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
+        let idx = std::arch::x86_64::_pext_u64(occ, m.mask) as usize;
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "bmi2")))]
+        let idx = ((occ & m.mask).wrapping_mul(m.magic) >> m.shift) as usize;
+        *m.ptr.add(idx)
+    }
 }
 #[inline(always)]
 pub fn bishop_attacks(sq: usize, occ: u64) -> u64 {
-    let t = tables();
-    let m = &t.bishop[sq];
-    #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
-    let idx = m.offset + unsafe { std::arch::x86_64::_pext_u64(occ, m.mask) } as usize;
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "bmi2")))]
-    let idx = m.offset + ((occ & m.mask).wrapping_mul(m.magic) >> m.shift) as usize;
-    unsafe { *t.attacks.get_unchecked(idx) }
+    debug_assert!(sq < 64);
+    // SAFETY: as for `rook_attacks`.
+    unsafe {
+        let m = (*MAGICS.0.get()).bishop.get_unchecked(sq);
+        #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
+        let idx = std::arch::x86_64::_pext_u64(occ, m.mask) as usize;
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "bmi2")))]
+        let idx = ((occ & m.mask).wrapping_mul(m.magic) >> m.shift) as usize;
+        *m.ptr.add(idx)
+    }
 }
 #[inline(always)]
 pub fn between(a: usize, b: usize) -> u64 {
-    tables().between[a][b]
+    debug_assert!(a < 64 && b < 64);
+    unsafe { *STATIC_TABLES.between.get_unchecked(a).get_unchecked(b) }
 }
 #[inline(always)]
 pub fn line(a: usize, b: usize) -> u64 {
-    tables().line[a][b]
+    debug_assert!(a < 64 && b < 64);
+    unsafe { *STATIC_TABLES.line.get_unchecked(a).get_unchecked(b) }
 }

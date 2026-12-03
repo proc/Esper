@@ -641,12 +641,43 @@ impl<const N: usize> IdxSink for IdxList16<N> {
 
 #[inline(always)]
 fn prefetch_row(row: &[u8; L1]) {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
     unsafe {
-        let p = row.as_ptr();
-        for k in 0..L1 / 128 {
-            std::arch::asm!("prfm pldl1keep, [{0}]", in(reg) p.add(k * 128), options(nostack, preserves_flags, readonly));
-        }
+        std::arch::asm!(
+            "prfm pldl1keep, [{p}]",
+            "prfm pldl1keep, [{p}, #128]",
+            "prfm pldl1keep, [{p}, #256]",
+            "prfm pldl1keep, [{p}, #384]",
+            "prfm pldl1keep, [{p}, #512]",
+            "prfm pldl1keep, [{p}, #640]",
+            "prfm pldl1keep, [{p}, #768]",
+            "prfm pldl1keep, [{p}, #896]",
+            p = in(reg) row.as_ptr(),
+            options(nostack, preserves_flags, readonly),
+        );
+    }
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    unsafe {
+        std::arch::asm!(
+            "prfm pldl1keep, [{p}]",
+            "prfm pldl1keep, [{p}, #64]",
+            "prfm pldl1keep, [{p}, #128]",
+            "prfm pldl1keep, [{p}, #192]",
+            "prfm pldl1keep, [{p}, #256]",
+            "prfm pldl1keep, [{p}, #320]",
+            "prfm pldl1keep, [{p}, #384]",
+            "prfm pldl1keep, [{p}, #448]",
+            "prfm pldl1keep, [{p}, #512]",
+            "prfm pldl1keep, [{p}, #576]",
+            "prfm pldl1keep, [{p}, #640]",
+            "prfm pldl1keep, [{p}, #704]",
+            "prfm pldl1keep, [{p}, #768]",
+            "prfm pldl1keep, [{p}, #832]",
+            "prfm pldl1keep, [{p}, #896]",
+            "prfm pldl1keep, [{p}, #960]",
+            p = in(reg) row.as_ptr(),
+            options(nostack, preserves_flags, readonly),
+        );
     }
     #[cfg(target_arch = "x86_64")]
     unsafe {
@@ -654,6 +685,61 @@ fn prefetch_row(row: &[u8; L1]) {
         let p = row.as_ptr() as *const i8;
         for k in 0..L1 / 64 {
             _mm_prefetch(p.add(k * 64), _MM_HINT_T0);
+        }
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    let _ = row;
+}
+
+/// L2 prefetch for bulk full refreshes (~60-90 rows = 60-90 KB), so streaming
+/// dozens of one-off threat rows does not evict the layer stack and accumulators
+/// from L1d.
+#[inline(always)]
+fn prefetch_row_l2(row: &[u8; L1]) {
+    #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
+    unsafe {
+        std::arch::asm!(
+            "prfm pldl2keep, [{p}]",
+            "prfm pldl2keep, [{p}, #128]",
+            "prfm pldl2keep, [{p}, #256]",
+            "prfm pldl2keep, [{p}, #384]",
+            "prfm pldl2keep, [{p}, #512]",
+            "prfm pldl2keep, [{p}, #640]",
+            "prfm pldl2keep, [{p}, #768]",
+            "prfm pldl2keep, [{p}, #896]",
+            p = in(reg) row.as_ptr(),
+            options(nostack, preserves_flags, readonly),
+        );
+    }
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    unsafe {
+        std::arch::asm!(
+            "prfm pldl2keep, [{p}]",
+            "prfm pldl2keep, [{p}, #64]",
+            "prfm pldl2keep, [{p}, #128]",
+            "prfm pldl2keep, [{p}, #192]",
+            "prfm pldl2keep, [{p}, #256]",
+            "prfm pldl2keep, [{p}, #320]",
+            "prfm pldl2keep, [{p}, #384]",
+            "prfm pldl2keep, [{p}, #448]",
+            "prfm pldl2keep, [{p}, #512]",
+            "prfm pldl2keep, [{p}, #576]",
+            "prfm pldl2keep, [{p}, #640]",
+            "prfm pldl2keep, [{p}, #704]",
+            "prfm pldl2keep, [{p}, #768]",
+            "prfm pldl2keep, [{p}, #832]",
+            "prfm pldl2keep, [{p}, #896]",
+            "prfm pldl2keep, [{p}, #960]",
+            p = in(reg) row.as_ptr(),
+            options(nostack, preserves_flags, readonly),
+        );
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use std::arch::x86_64::*;
+        let p = row.as_ptr() as *const i8;
+        for k in 0..L1 / 64 {
+            _mm_prefetch(p.add(k * 64), _MM_HINT_T1);
         }
     }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
@@ -881,13 +967,15 @@ fn piece_threats<V: ThreatView, const XRAY: bool>(
     }
     // Sliders whose line runs through `sq` see one piece further when it is
     // empty: the first piece past `sq` on that line, which `sq`'s own ray in the
-    // same direction already found.
+    // same direction already found. On a quiet move between `sq` and `other`,
+    // no piece jumps over an occupied slider, so any slider aligned with both
+    // squares sees no net change across the pair of endpoints.
     let mut sliders = diag_sliders | ortho_sliders;
+    if other < 64 {
+        sliders &= !line(sq, other);
+    }
     while sliders != 0 {
         let from = pop_lsb(&mut sliders);
-        if other < 64 && (between(from, sq) & bit(other) != 0 || between(from, other) & bit(sq) != 0) {
-            continue;
-        }
         let spc = tb.piece(from);
         let ray = if (diag_sliders >> from) & 1 != 0 { diag } else { ortho };
         let mut beyond = ray & line(from, sq) & !between(from, sq) & !bit(from) & tb.targets(piece_type(spc));
@@ -901,6 +989,8 @@ fn piece_threats<V: ThreatView, const XRAY: bool>(
 /// Threat changes from `p0` to `p1`, worked out from the pieces that left and
 /// arrived rather than by rescanning both boards. A threat can appear in both
 /// lists; the accumulator arithmetic is linear, so that is harmless.
+#[cold]
+#[inline(never)]
 fn threat_changes_inc<const N: usize>(p0: &Position, p1: &Position, added_list: &mut IdxList<N>, removed_list: &mut IdxList<N>) {
     let (mut added_cur, mut removed_cur) = (added_list.cur(), removed_list.cur());
     let (added, removed) = (&mut added_cur, &mut removed_cur);
@@ -1210,9 +1300,18 @@ fn tp_rows<const N: usize, S: IdxSink>(
     }
 }
 
-/// `dst = src + rows(adds) - rows(subs)` with the rows given as addresses.
+/// `dst = src (+ add_acc - sub_acc when DELTA) + rows(adds) - rows(subs)` with
+/// the rows given as addresses.
 #[cfg(target_arch = "aarch64")]
-fn apply_ptrs_neon(dst: &mut Acc, src: &Acc, adds: &[*const i8], subs: &[*const i8]) {
+#[inline(always)]
+fn apply_ptrs_neon_impl<const DELTA: bool>(
+    dst: &mut Acc,
+    src: &Acc,
+    sub_acc: &Acc,
+    add_acc: &Acc,
+    adds: &[*const i8],
+    subs: &[*const i8],
+) {
     use std::arch::aarch64::*;
     const TILE: usize = 128; // 16 registers of 8 lanes
     // SAFETY: every address points at a row of L1 weights.
@@ -1221,8 +1320,17 @@ fn apply_ptrs_neon(dst: &mut Acc, src: &Acc, adds: &[*const i8], subs: &[*const 
         while off < L1 {
             let mut regs = [vdupq_n_s16(0); TILE / 8];
             let s = src.0.as_ptr().add(off);
-            for (k, r) in regs.iter_mut().enumerate() {
-                *r = vld1q_s16(s.add(k * 8));
+            if DELTA {
+                let sa = sub_acc.0.as_ptr().add(off);
+                let aa = add_acc.0.as_ptr().add(off);
+                for (k, r) in regs.iter_mut().enumerate() {
+                    let base = vsubq_s16(vld1q_s16(s.add(k * 8)), vld1q_s16(sa.add(k * 8)));
+                    *r = vaddq_s16(base, vld1q_s16(aa.add(k * 8)));
+                }
+            } else {
+                for (k, r) in regs.iter_mut().enumerate() {
+                    *r = vld1q_s16(s.add(k * 8));
+                }
             }
             for &p in adds {
                 let w = p.add(off);
@@ -1249,9 +1357,26 @@ fn apply_ptrs_neon(dst: &mut Acc, src: &Acc, adds: &[*const i8], subs: &[*const 
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+fn apply_ptrs_neon(dst: &mut Acc, src: &Acc, adds: &[*const i8], subs: &[*const i8]) {
+    apply_ptrs_neon_impl::<false>(dst, src, src, src, adds, subs)
+}
+
+#[cfg(target_arch = "aarch64")]
+fn apply_ptrs_delta_neon(dst: &mut Acc, src: &Acc, sub_acc: &Acc, add_acc: &Acc, adds: &[*const i8], subs: &[*const i8]) {
+    apply_ptrs_neon_impl::<true>(dst, src, sub_acc, add_acc, adds, subs)
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn apply_ptrs_avx2(dst: &mut Acc, src: &Acc, adds: &[*const i8], subs: &[*const i8]) {
+unsafe fn apply_ptrs_avx2_impl<const DELTA: bool>(
+    dst: &mut Acc,
+    src: &Acc,
+    sub_acc: &Acc,
+    add_acc: &Acc,
+    adds: &[*const i8],
+    subs: &[*const i8],
+) {
     use std::arch::x86_64::*;
     const REGS: usize = 8; // 128 lanes
     const TILE: usize = REGS * 16;
@@ -1260,8 +1385,20 @@ unsafe fn apply_ptrs_avx2(dst: &mut Acc, src: &Acc, adds: &[*const i8], subs: &[
         while off < L1 {
             let mut regs = [_mm256_setzero_si256(); REGS];
             let s = src.0.as_ptr().add(off);
-            for (k, r) in regs.iter_mut().enumerate() {
-                *r = _mm256_loadu_si256(s.add(k * 16) as *const __m256i);
+            if DELTA {
+                let sa = sub_acc.0.as_ptr().add(off);
+                let aa = add_acc.0.as_ptr().add(off);
+                for (k, r) in regs.iter_mut().enumerate() {
+                    let base = _mm256_sub_epi16(
+                        _mm256_loadu_si256(s.add(k * 16) as *const __m256i),
+                        _mm256_loadu_si256(sa.add(k * 16) as *const __m256i),
+                    );
+                    *r = _mm256_add_epi16(base, _mm256_loadu_si256(aa.add(k * 16) as *const __m256i));
+                }
+            } else {
+                for (k, r) in regs.iter_mut().enumerate() {
+                    *r = _mm256_loadu_si256(s.add(k * 16) as *const __m256i);
+                }
             }
             for &p in adds {
                 let w = p.add(off);
@@ -1287,8 +1424,27 @@ unsafe fn apply_ptrs_avx2(dst: &mut Acc, src: &Acc, adds: &[*const i8], subs: &[
 }
 
 #[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn apply_ptrs_avx2(dst: &mut Acc, src: &Acc, adds: &[*const i8], subs: &[*const i8]) {
+    unsafe { apply_ptrs_avx2_impl::<false>(dst, src, src, src, adds, subs) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn apply_ptrs_delta_avx2(dst: &mut Acc, src: &Acc, sub_acc: &Acc, add_acc: &Acc, adds: &[*const i8], subs: &[*const i8]) {
+    unsafe { apply_ptrs_avx2_impl::<true>(dst, src, sub_acc, add_acc, adds, subs) }
+}
+
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,avx512f,avx512bw")]
-unsafe fn apply_ptrs_avx512(dst: &mut Acc, src: &Acc, adds: &[*const i8], subs: &[*const i8]) {
+unsafe fn apply_ptrs_avx512_impl<const DELTA: bool>(
+    dst: &mut Acc,
+    src: &Acc,
+    sub_acc: &Acc,
+    add_acc: &Acc,
+    adds: &[*const i8],
+    subs: &[*const i8],
+) {
     use std::arch::x86_64::*;
     const REGS: usize = 16; // 512 lanes
     const TILE: usize = REGS * 32;
@@ -1297,8 +1453,20 @@ unsafe fn apply_ptrs_avx512(dst: &mut Acc, src: &Acc, adds: &[*const i8], subs: 
         while off < L1 {
             let mut regs = [_mm512_setzero_si512(); REGS];
             let s = src.0.as_ptr().add(off);
-            for (k, r) in regs.iter_mut().enumerate() {
-                *r = _mm512_loadu_si512(s.add(k * 32) as *const _);
+            if DELTA {
+                let sa = sub_acc.0.as_ptr().add(off);
+                let aa = add_acc.0.as_ptr().add(off);
+                for (k, r) in regs.iter_mut().enumerate() {
+                    let base = _mm512_sub_epi16(
+                        _mm512_loadu_si512(s.add(k * 32) as *const _),
+                        _mm512_loadu_si512(sa.add(k * 32) as *const _),
+                    );
+                    *r = _mm512_add_epi16(base, _mm512_loadu_si512(aa.add(k * 32) as *const _));
+                }
+            } else {
+                for (k, r) in regs.iter_mut().enumerate() {
+                    *r = _mm512_loadu_si512(s.add(k * 32) as *const _);
+                }
             }
             for &p in adds {
                 let w = p.add(off);
@@ -1323,13 +1491,38 @@ unsafe fn apply_ptrs_avx512(dst: &mut Acc, src: &Acc, adds: &[*const i8], subs: 
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avx512f,avx512bw")]
+unsafe fn apply_ptrs_avx512(dst: &mut Acc, src: &Acc, adds: &[*const i8], subs: &[*const i8]) {
+    unsafe { apply_ptrs_avx512_impl::<false>(dst, src, src, src, adds, subs) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avx512f,avx512bw")]
+unsafe fn apply_ptrs_delta_avx512(dst: &mut Acc, src: &Acc, sub_acc: &Acc, add_acc: &Acc, adds: &[*const i8], subs: &[*const i8]) {
+    unsafe { apply_ptrs_avx512_impl::<true>(dst, src, sub_acc, add_acc, adds, subs) }
+}
+
 /// Portable version: tiles of plain lanes, which the compiler vectorises.
-fn apply_ptrs_scalar(dst: &mut Acc, src: &Acc, adds: &[*const i8], subs: &[*const i8]) {
+fn apply_ptrs_scalar_impl<const DELTA: bool>(
+    dst: &mut Acc,
+    src: &Acc,
+    sub_acc: &Acc,
+    add_acc: &Acc,
+    adds: &[*const i8],
+    subs: &[*const i8],
+) {
     const TILE: usize = 256;
     let mut off = 0;
     while off < L1 {
         let mut regs = [0i16; TILE];
-        regs.copy_from_slice(&src.0[off..off + TILE]);
+        if DELTA {
+            for k in 0..TILE {
+                regs[k] = src.0[off + k].wrapping_sub(sub_acc.0[off + k]).wrapping_add(add_acc.0[off + k]);
+            }
+        } else {
+            regs.copy_from_slice(&src.0[off..off + TILE]);
+        }
         for &p in adds {
             // SAFETY: every address points at a row of L1 weights.
             let w = unsafe { std::slice::from_raw_parts(p.add(off), TILE) };
@@ -1368,17 +1561,35 @@ fn apply_ptrs(dst: &mut Acc, src: &Acc, adds: &[*const i8], subs: &[*const i8]) 
         }
     }
     let _ = level;
-    apply_ptrs_scalar(dst, src, adds, subs)
+    apply_ptrs_scalar_impl::<false>(dst, src, src, src, adds, subs)
+}
+
+/// One-pass `dst = src - sub_acc + add_acc + rows(adds) - rows(subs)` for hybrid
+/// king/material-block updates.
+#[inline(always)]
+fn apply_ptrs_delta(dst: &mut Acc, src: &Acc, sub_acc: &Acc, add_acc: &Acc, adds: &[*const i8], subs: &[*const i8]) {
+    let level = simd::level();
+    #[cfg(target_arch = "aarch64")]
+    if level >= Level::Neon {
+        return apply_ptrs_delta_neon(dst, src, sub_acc, add_acc, adds, subs);
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        if level >= Level::Avx512 {
+            return apply_ptrs_delta_avx512(dst, src, sub_acc, add_acc, adds, subs);
+        }
+        if level >= Level::Avx2 {
+            return apply_ptrs_delta_avx2(dst, src, sub_acc, add_acc, adds, subs);
+        }
+    }
+    let _ = level;
+    apply_ptrs_scalar_impl::<true>(dst, src, sub_acc, add_acc, adds, subs)
 }
 
 /// Row addresses for an incremental step: threat rows then piece-square rows.
-/// Every row is prefetched whole here (`prefetch_row`), so the NEON kernels need
-/// no per-tile prefetching of their own: on M1 Max the per-tile `prfm` calls
-/// measured ~1.5-2.5% worse in eval throughput with no cycle gain.
-/// The x86 kernels' per-tile prefetches were removed on the same reasoning
-/// (not measured on x86).
+/// When `PREFETCH` is set, every row is prefetched whole here (`prefetch_row`).
 #[inline(always)]
-fn row_ptrs<'a>(
+fn row_ptrs_opt<'a, const PREFETCH: bool>(
     net: &Network,
     tp: &[u16],
     psq: &[u32],
@@ -1388,16 +1599,30 @@ fn row_ptrs<'a>(
     debug_assert!(n <= TP_DIFF_LIST + 8);
     for (d, &i) in buf.iter_mut().zip(tp) {
         let r = net.tp_row(i as u32);
-        prefetch_row(r);
+        if PREFETCH {
+            prefetch_row(r);
+        }
         d.write(r.as_ptr() as *const i8);
     }
     for (d, &i) in buf[tp.len()..].iter_mut().zip(psq) {
         let r = net.psq_row(i);
-        prefetch_row(r);
+        if PREFETCH {
+            prefetch_row(r);
+        }
         d.write(r.as_ptr() as *const i8);
     }
     // SAFETY: the first `n` slots were just written.
     unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const *const i8, n) }
+}
+
+#[inline(always)]
+fn row_ptrs<'a>(
+    net: &Network,
+    tp: &[u16],
+    psq: &[u32],
+    buf: &'a mut [std::mem::MaybeUninit<*const i8>; TP_DIFF_LIST + 8],
+) -> &'a [*const i8] {
+    row_ptrs_opt::<true>(net, tp, psq, buf)
 }
 
 /// One-pass refresh (Stockfish's update_accumulator_refresh_cache): per tile,
@@ -1619,9 +1844,10 @@ const FAST_PATH_CANCEL: bool = false;
 const EAGER_DIFF: bool = false;
 
 /// Threat-feature rows that change from `p0` to `p1`, for both perspectives
-/// (those not due a refresh).
-#[inline]
-fn compute_tp_diff(net: &Network, cur: &mut Entry, p0: &Position, p1: &Position) {
+/// (those not due a refresh). When `prefetch` is set, each perspective's rows
+/// are prefetched as soon as its indices are produced so `p = 0`'s DRAM fetches
+/// overlap `p = 1`'s index work and the subsequent `psq_diff` calls.
+fn compute_tp_diff_opt(net: &Network, cur: &mut Entry, p0: &Position, p1: &Position, prefetch: bool) {
     let mv = cur.mv;
     if mv.is_none() {
         for p in 0..2 {
@@ -1670,9 +1896,22 @@ fn compute_tp_diff(net: &Network, cur: &mut Entry, p0: &Position, p1: &Position)
             tp_rows(net, p, orient, &added, &removed, (w0, b0), (w1, b1), &mut a, &mut s);
             adds.commit(a);
             subs.commit(s);
+            if prefetch {
+                for &i in adds.as_slice() {
+                    prefetch_row(net.tp_row(i as u32));
+                }
+                for &i in subs.as_slice() {
+                    prefetch_row(net.tp_row(i as u32));
+                }
+            }
         }
     }
     cur.tp_diff_ok = true;
+}
+
+#[inline(always)]
+fn compute_tp_diff(net: &Network, cur: &mut Entry, p0: &Position, p1: &Position) {
+    compute_tp_diff_opt(net, cur, p0, p1, false);
 }
 
 /// Piece-square rows that change from `p0` to `p1` for perspective `persp`.
@@ -1867,17 +2106,17 @@ impl NnueState {
         for (d, &i) in pa.iter_mut().zip(padds.as_slice()) {
             let r = net.psq_row(i);
             *d = r.as_ptr() as *const i8;
-            prefetch_row(r);
+            prefetch_row_l2(r);
         }
         for (d, &i) in ps.iter_mut().zip(psubs.as_slice()) {
             let r = net.psq_row(i);
             *d = r.as_ptr() as *const i8;
-            prefetch_row(r);
+            prefetch_row_l2(r);
         }
         for (d, &i) in ta.iter_mut().zip(tidx.as_slice()) {
             let r = net.tp_row(i);
             d.write(r.as_ptr() as *const i8);
-            prefetch_row(r);
+            prefetch_row_l2(r);
         }
         // SAFETY: the first `tidx.n` slots were just written.
         let ta = unsafe { std::slice::from_raw_parts(ta.as_ptr() as *const *const i8, tidx.n) };
@@ -1979,6 +2218,7 @@ impl NnueState {
         for t in (boundary + 1..=ply).rev() {
             let (lo, hi) = self.entries.split_at_mut(t);
             let (prev, cur) = (&mut lo[t - 1], &mut hi[0]);
+            debug_assert!(!cur.psq_refresh[persp] && !cur.tp_refresh[persp]);
             if !cur.psq_diff_ok[persp] {
                 compute_psq_diff(cur, &stack[t - 1], &stack[t], persp);
             }
@@ -2019,74 +2259,112 @@ impl NnueState {
         idx
     }
 
-    /// Stockfish's hybrid update for a king move that stays on the same side of
-    /// the board: the threat part changes incrementally as usual, and the
-    /// piece-square part is swapped wholesale (old king square's sum out, new
-    /// one's in, both from the cache), avoiding a threat refresh.
-    fn hybrid(&mut self, stack: &[Position], ply: usize, persp: usize) {
+    /// Stockfish's hybrid update for a king move (that stays on the same side
+    /// of the board) or a material-block transition: the threat part changes
+    /// incrementally as usual, and the piece-square part is swapped wholesale
+    /// (`cache[new] - cache[old]`) fused into the same SIMD pass, avoiding a
+    /// full-board threat refresh.
+    fn hybrid_step(&mut self, stack: &[Position], ply: usize, persp: usize) {
         let old = self.sync_psq_cache(&stack[ply - 1], persp);
         let new = self.sync_psq_cache(&stack[ply], persp);
+        debug_assert_ne!(old, new);
         let net = &*self.net;
         let (lo, hi) = self.entries.split_at_mut(ply);
         let (prev, cur) = (&lo[ply - 1], &mut hi[0]);
-        if !cur.tp_diff_ok {
-            compute_tp_diff(net, cur, &stack[ply - 1], &stack[ply]);
+        let already_had_tp = cur.tp_diff_ok;
+        if !already_had_tp {
+            compute_tp_diff_opt(net, cur, &stack[ply - 1], &stack[ply], true);
         }
         let mut abuf = [std::mem::MaybeUninit::uninit(); TP_DIFF_LIST + 8];
         let mut sbuf = [std::mem::MaybeUninit::uninit(); TP_DIFF_LIST + 8];
-        let adds = row_ptrs(net, cur.tp_adds[persp].as_slice(), &[], &mut abuf);
-        let subs = row_ptrs(net, cur.tp_subs[persp].as_slice(), &[], &mut sbuf);
-        apply_ptrs(&mut cur.acc[persp], &prev.acc[persp], adds, subs);
-        let (a, b) = (&self.cache[old].acc.0, &self.cache[new].acc.0);
-        for ((d, &o), &n) in cur.acc[persp].0.iter_mut().zip(a.iter()).zip(b.iter()) {
-            *d = d.wrapping_sub(o).wrapping_add(n);
-        }
+        let adds = if already_had_tp {
+            row_ptrs_opt::<true>(net, cur.tp_adds[persp].as_slice(), &[], &mut abuf)
+        } else {
+            row_ptrs_opt::<false>(net, cur.tp_adds[persp].as_slice(), &[], &mut abuf)
+        };
+        let subs = if already_had_tp {
+            row_ptrs_opt::<true>(net, cur.tp_subs[persp].as_slice(), &[], &mut sbuf)
+        } else {
+            row_ptrs_opt::<false>(net, cur.tp_subs[persp].as_slice(), &[], &mut sbuf)
+        };
+        apply_ptrs_delta(
+            &mut cur.acc[persp],
+            &prev.acc[persp],
+            &self.cache[old].acc,
+            &self.cache[new].acc,
+            adds,
+            subs,
+        );
         cur.acc_ok[persp] = true;
     }
 
     #[inline(never)]
     fn ensure(&mut self, stack: &[Position], ply: usize, persp: usize) {
-        // A king move on the same side of the board, straight after a computed ply.
-        if HYBRID && ply > 0 {
-            let e = &self.entries[ply];
-            if !e.acc_ok[persp]
-                && e.psq_refresh[persp]
-                && !e.tp_refresh[persp]
-                && self.entries[ply - 1].acc_ok[persp]
-                && stack[ply - 1].king_sq(persp) != stack[ply].king_sq(persp)
-                && popcount(stack[ply].occ()) >= HYBRID_MIN_PIECES
-            {
-                return self.hybrid(stack, ply, persp);
-            }
+        if self.entries[ply].acc_ok[persp] {
+            return;
         }
+        let can_hybrid = HYBRID && popcount(stack[ply].occ()) >= HYBRID_MIN_PIECES;
+        let mut psq_swaps = 0u32;
+        // Highest ply <= `ply` that changed the PSQ king/block; `fill_back`
+        // cannot step backwards across it because `compute_psq_diff` assumes
+        // the same king square and PSQ block.
+        let mut fill_boundary = 0usize;
         let mut k = ply;
         while !self.entries[k].acc_ok[persp] {
             let e = &self.entries[k];
-            if k == 0 || e.psq_refresh[persp] || e.tp_refresh[persp] {
+            if k == 0 || e.tp_refresh[persp] {
                 self.refresh(&stack[ply], ply, persp);
                 if BACKWARD_FILL {
-                    self.fill_back(stack, ply, k, persp);
+                    self.fill_back(stack, ply, if fill_boundary != 0 { fill_boundary } else { k }, persp);
                 }
                 return;
             }
+            if e.psq_refresh[persp] {
+                if fill_boundary == 0 {
+                    fill_boundary = k;
+                }
+                psq_swaps += 1;
+                if !can_hybrid || psq_swaps > 1 || ply - k >= 3 {
+                    self.refresh(&stack[ply], ply, persp);
+                    if BACKWARD_FILL {
+                        self.fill_back(stack, ply, fill_boundary, persp);
+                    }
+                    return;
+                }
+            }
             k -= 1;
         }
-        let net = &*self.net;
         for j in k + 1..=ply {
+            if self.entries[j].psq_refresh[persp] {
+                self.hybrid_step(stack, j, persp);
+                continue;
+            }
+            let net = &*self.net;
             let (lo, hi) = self.entries.split_at_mut(j);
             let (prev, cur) = (&lo[j - 1], &mut hi[0]);
+            let already_had_tp = cur.tp_diff_ok;
+            if !already_had_tp {
+                compute_tp_diff_opt(net, cur, &stack[j - 1], &stack[j], true);
+            }
             if !cur.psq_diff_ok[persp] {
                 compute_psq_diff(cur, &stack[j - 1], &stack[j], persp);
             }
-            if !cur.tp_diff_ok {
-                compute_tp_diff(net, cur, &stack[j - 1], &stack[j]);
-            }
-            // Threat and piece-square rows go straight to address lists and are
-            // applied in one pass.
             let mut abuf = [std::mem::MaybeUninit::uninit(); TP_DIFF_LIST + 8];
             let mut sbuf = [std::mem::MaybeUninit::uninit(); TP_DIFF_LIST + 8];
-            let adds = row_ptrs(net, cur.tp_adds[persp].as_slice(), cur.psq_adds[persp].as_slice(), &mut abuf);
-            let subs = row_ptrs(net, cur.tp_subs[persp].as_slice(), cur.psq_subs[persp].as_slice(), &mut sbuf);
+            let (adds, subs) = if already_had_tp {
+                (
+                    row_ptrs_opt::<true>(net, cur.tp_adds[persp].as_slice(), cur.psq_adds[persp].as_slice(), &mut abuf),
+                    row_ptrs_opt::<true>(net, cur.tp_subs[persp].as_slice(), cur.psq_subs[persp].as_slice(), &mut sbuf),
+                )
+            } else {
+                for &i in cur.psq_adds[persp].as_slice().iter().chain(cur.psq_subs[persp].as_slice()) {
+                    prefetch_row(net.psq_row(i));
+                }
+                (
+                    row_ptrs_opt::<false>(net, cur.tp_adds[persp].as_slice(), cur.psq_adds[persp].as_slice(), &mut abuf),
+                    row_ptrs_opt::<false>(net, cur.tp_subs[persp].as_slice(), cur.psq_subs[persp].as_slice(), &mut sbuf),
+                )
+            };
             apply_ptrs(&mut cur.acc[persp], &prev.acc[persp], adds, subs);
             cur.acc_ok[persp] = true;
         }
@@ -2100,8 +2378,9 @@ impl NnueState {
             return s.evaluate(self.net.small.as_ref().unwrap(), stack, ply);
         }
         // Fast path: both perspectives need a 1-ply incremental update from ply - 1.
-        // Prefetch both perspectives' rows before applying persp 0 so persp 1's
-        // DRAM/L3 latency overlaps persp 0's SIMD compute.
+        // Threat rows of persp 0 are prefetched inside `compute_tp_diff_opt` as soon
+        // as persp 0's indices are ready, overlapping DRAM latency with persp 1's
+        // indexing and both perspectives' PSQ diffs.
         if ply > 0 {
             let (lo, hi) = self.entries.split_at_mut(ply);
             let (prev, cur) = (&lo[ply - 1], &mut hi[0]);
@@ -2120,25 +2399,37 @@ impl NnueState {
                 } else {
                     let net = &*self.net;
                     let (p0, p1) = (&stack[ply - 1], &stack[ply]);
-                    if !cur.psq_diff_ok[0] {
-                        compute_psq_diff(cur, p0, p1, 0);
+                    let already_had_tp = cur.tp_diff_ok;
+                    if !already_had_tp {
+                        compute_tp_diff_opt(net, cur, p0, p1, true);
                     }
-                    if !cur.psq_diff_ok[1] {
-                        compute_psq_diff(cur, p0, p1, 1);
+                    for persp in 0..2 {
+                        if !cur.psq_diff_ok[persp] {
+                            compute_psq_diff(cur, p0, p1, persp);
+                        }
+                        if !already_had_tp {
+                            for &i in cur.psq_adds[persp].as_slice().iter().chain(cur.psq_subs[persp].as_slice()) {
+                                prefetch_row(net.psq_row(i));
+                            }
+                        }
                     }
-                    if !cur.tp_diff_ok {
-                        compute_tp_diff(net, cur, p0, p1);
+                    let mut abuf = [std::mem::MaybeUninit::uninit(); TP_DIFF_LIST + 8];
+                    let mut sbuf = [std::mem::MaybeUninit::uninit(); TP_DIFF_LIST + 8];
+                    if already_had_tp {
+                        for persp in 0..2 {
+                            for &i in cur.tp_adds[persp].as_slice().iter().chain(cur.tp_subs[persp].as_slice()) {
+                                prefetch_row(net.tp_row(i as u32));
+                            }
+                            for &i in cur.psq_adds[persp].as_slice().iter().chain(cur.psq_subs[persp].as_slice()) {
+                                prefetch_row(net.psq_row(i));
+                            }
+                        }
                     }
-                    let mut abuf0 = [std::mem::MaybeUninit::uninit(); TP_DIFF_LIST + 8];
-                    let mut sbuf0 = [std::mem::MaybeUninit::uninit(); TP_DIFF_LIST + 8];
-                    let mut abuf1 = [std::mem::MaybeUninit::uninit(); TP_DIFF_LIST + 8];
-                    let mut sbuf1 = [std::mem::MaybeUninit::uninit(); TP_DIFF_LIST + 8];
-                    let adds0 = row_ptrs(net, cur.tp_adds[0].as_slice(), cur.psq_adds[0].as_slice(), &mut abuf0);
-                    let subs0 = row_ptrs(net, cur.tp_subs[0].as_slice(), cur.psq_subs[0].as_slice(), &mut sbuf0);
-                    let adds1 = row_ptrs(net, cur.tp_adds[1].as_slice(), cur.psq_adds[1].as_slice(), &mut abuf1);
-                    let subs1 = row_ptrs(net, cur.tp_subs[1].as_slice(), cur.psq_subs[1].as_slice(), &mut sbuf1);
-                    apply_ptrs(&mut cur.acc[0], &prev.acc[0], adds0, subs0);
-                    apply_ptrs(&mut cur.acc[1], &prev.acc[1], adds1, subs1);
+                    for persp in 0..2 {
+                        let adds = row_ptrs_opt::<false>(net, cur.tp_adds[persp].as_slice(), cur.psq_adds[persp].as_slice(), &mut abuf);
+                        let subs = row_ptrs_opt::<false>(net, cur.tp_subs[persp].as_slice(), cur.psq_subs[persp].as_slice(), &mut sbuf);
+                        apply_ptrs(&mut cur.acc[persp], &prev.acc[persp], adds, subs);
+                    }
                     cur.acc_ok = [true, true];
                 }
             } else {
@@ -2537,6 +2828,32 @@ unsafe fn activate_neon<const SQ: i32, const LIN: i32>(h: &[i32; L2], out: &mut 
 }
 
 #[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn activate_avx2<const SQ: i32, const LIN: i32>(h: &[i32; L2], out: &mut [u8]) {
+    use std::arch::x86_64::*;
+    debug_assert!(out.len() >= 2 * L2);
+    let (lo, hi) = (_mm256_set1_epi32(-16384), _mm256_set1_epi32(16384));
+    let (top, zero) = (_mm256_set1_epi32(127), _mm256_setzero_si256());
+    let pack16 = |v0: __m256i, v1: __m256i| -> __m128i {
+        let p16 = _mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_packs_epi32(v0, v1));
+        _mm_packus_epi16(_mm256_castsi256_si128(p16), _mm256_extracti128_si256::<1>(p16))
+    };
+    for k in (0..L2).step_by(16) {
+        let a0 = _mm256_loadu_si256(h.as_ptr().add(k) as *const __m256i);
+        let a1 = _mm256_loadu_si256(h.as_ptr().add(k + 8) as *const __m256i);
+        let c0 = _mm256_max_epi32(_mm256_min_epi32(a0, hi), lo);
+        let c1 = _mm256_max_epi32(_mm256_min_epi32(a1, hi), lo);
+        let s0 = _mm256_min_epi32(_mm256_srai_epi32::<SQ>(_mm256_mullo_epi32(c0, c0)), top);
+        let s1 = _mm256_min_epi32(_mm256_srai_epi32::<SQ>(_mm256_mullo_epi32(c1, c1)), top);
+        let l0 = _mm256_max_epi32(_mm256_min_epi32(_mm256_srai_epi32::<LIN>(a0), top), zero);
+        let l1 = _mm256_max_epi32(_mm256_min_epi32(_mm256_srai_epi32::<LIN>(a1), top), zero);
+        _mm_storeu_si128(out.as_mut_ptr().add(k) as *mut __m128i, pack16(s0, s1));
+        _mm_storeu_si128(out.as_mut_ptr().add(L2 + k) as *mut __m128i, pack16(l0, l1));
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,avx512f,avx512bw")]
 #[inline]
 unsafe fn activate_avx512<const SQ: i32, const LIN: i32>(h: &[i32; L2], out: &mut [u8]) {
@@ -2606,9 +2923,31 @@ unsafe fn layer1_neon_dot(s: &LayerStack, act: &[u8; 2 * L2]) -> [i32; L3] {
 #[target_feature(enable = "avx2")]
 #[inline]
 unsafe fn layer1_avx2(s: &LayerStack, act: &[u8; 2 * L2]) -> [i32; L3] {
-    let mut h = s.b1;
-    for o in 0..L3 {
-        h[o] += dot_avx2(act, &s.w1[o]);
+    use std::arch::x86_64::*;
+    // Input-group-major weights (`w1c`), unrolled 2x into two accumulator banks:
+    // broadcasts each 4-byte activation group once and accumulates all 32 outputs
+    // in registers with zero horizontal reductions.
+    let ones = _mm256_set1_epi16(1);
+    let mut acc0 = [_mm256_setzero_si256(); L3 / 8];
+    let mut acc1 = [_mm256_setzero_si256(); L3 / 8];
+    for (k, a) in acc0.iter_mut().enumerate() {
+        *a = _mm256_loadu_si256(s.b1.as_ptr().add(k * 8) as *const __m256i);
+    }
+    for c in (0..2 * L2 / 4).step_by(2) {
+        let in0 = _mm256_set1_epi32(std::ptr::read_unaligned(act.as_ptr().add(c * 4) as *const i32));
+        let in1 = _mm256_set1_epi32(std::ptr::read_unaligned(act.as_ptr().add((c + 1) * 4) as *const i32));
+        let w0 = s.w1c.get_unchecked(c).as_ptr();
+        let w1 = s.w1c.get_unchecked(c + 1).as_ptr();
+        for k in 0..L3 / 8 {
+            let wv0 = _mm256_loadu_si256(w0.add(k * 32) as *const __m256i);
+            let wv1 = _mm256_loadu_si256(w1.add(k * 32) as *const __m256i);
+            acc0[k] = _mm256_add_epi32(acc0[k], _mm256_madd_epi16(_mm256_maddubs_epi16(in0, wv0), ones));
+            acc1[k] = _mm256_add_epi32(acc1[k], _mm256_madd_epi16(_mm256_maddubs_epi16(in1, wv1), ones));
+        }
+    }
+    let mut h = [0i32; L3];
+    for k in 0..L3 / 8 {
+        _mm256_storeu_si256(h.as_mut_ptr().add(k * 8) as *mut __m256i, _mm256_add_epi32(acc0[k], acc1[k]));
     }
     h
 }
@@ -2678,22 +3017,37 @@ unsafe fn layer0_neon_dot(s: &LayerStack, ft: &[u8; L1], _nnz: &[u16], bits: &Bi
 unsafe fn layer0_avx2(s: &LayerStack, ft: &[u8; L1], nnz: &[u16], _bits: &Bits) -> [i32; L2] {
     use std::arch::x86_64::*;
     let ones = _mm256_set1_epi16(1);
-    let mut acc = [_mm256_setzero_si256(); L2 / 8];
-    for (k, a) in acc.iter_mut().enumerate() {
+    let mut acc0 = [_mm256_setzero_si256(); L2 / 8];
+    let mut acc1 = [_mm256_setzero_si256(); L2 / 8];
+    for (k, a) in acc0.iter_mut().enumerate() {
         *a = _mm256_loadu_si256(s.b0.as_ptr().add(k * 8) as *const __m256i);
     }
-    for &c in nnz {
+    let mut chunks = nnz.chunks_exact(2);
+    for pair in &mut chunks {
+        let (c0, c1) = (pair[0] as usize, pair[1] as usize);
+        let in0 = _mm256_set1_epi32(std::ptr::read_unaligned(ft.as_ptr().add(c0 * 4) as *const i32));
+        let in1 = _mm256_set1_epi32(std::ptr::read_unaligned(ft.as_ptr().add(c1 * 4) as *const i32));
+        let w0 = s.w0.get_unchecked(c0).as_ptr();
+        let w1 = s.w0.get_unchecked(c1).as_ptr();
+        for k in 0..L2 / 8 {
+            let wv0 = _mm256_loadu_si256(w0.add(k * 32) as *const __m256i);
+            let wv1 = _mm256_loadu_si256(w1.add(k * 32) as *const __m256i);
+            acc0[k] = _mm256_add_epi32(acc0[k], _mm256_madd_epi16(_mm256_maddubs_epi16(in0, wv0), ones));
+            acc1[k] = _mm256_add_epi32(acc1[k], _mm256_madd_epi16(_mm256_maddubs_epi16(in1, wv1), ones));
+        }
+    }
+    for &c in chunks.remainder() {
         let c = c as usize;
-        let input = _mm256_set1_epi32(std::ptr::read_unaligned(ft.as_ptr().add(c * 4) as *const i32));
-        let w = s.w0.get_unchecked(c).as_ptr();
-        for (k, a) in acc.iter_mut().enumerate() {
-            let wv = _mm256_loadu_si256(w.add(k * 32) as *const __m256i);
-            *a = _mm256_add_epi32(*a, _mm256_madd_epi16(_mm256_maddubs_epi16(input, wv), ones));
+        let in0 = _mm256_set1_epi32(std::ptr::read_unaligned(ft.as_ptr().add(c * 4) as *const i32));
+        let w0 = s.w0.get_unchecked(c).as_ptr();
+        for (k, a) in acc0.iter_mut().enumerate() {
+            let wv0 = _mm256_loadu_si256(w0.add(k * 32) as *const __m256i);
+            *a = _mm256_add_epi32(*a, _mm256_madd_epi16(_mm256_maddubs_epi16(in0, wv0), ones));
         }
     }
     let mut h0 = [0i32; L2];
-    for (k, a) in acc.iter().enumerate() {
-        _mm256_storeu_si256(h0.as_mut_ptr().add(k * 8) as *mut __m256i, *a);
+    for k in 0..L2 / 8 {
+        _mm256_storeu_si256(h0.as_mut_ptr().add(k * 8) as *mut __m256i, _mm256_add_epi32(acc0[k], acc1[k]));
     }
     h0
 }
@@ -2706,16 +3060,36 @@ macro_rules! layer0_avx512_fn {
         #[inline]
         unsafe fn $name(s: &LayerStack, ft: &[u8; L1], nnz: &[u16], _bits: &Bits) -> [i32; L2] {
             use std::arch::x86_64::*;
-            let mut acc = [_mm512_setzero_si512(); L2 / 16];
-            for (k, a) in acc.iter_mut().enumerate() {
+            let mut acc0 = [_mm512_setzero_si512(); L2 / 16];
+            let mut acc1 = [_mm512_setzero_si512(); L2 / 16];
+            for (k, a) in acc0.iter_mut().enumerate() {
                 *a = _mm512_loadu_si512(s.b0.as_ptr().add(k * 16) as *const _);
             }
             let ones = _mm512_set1_epi16(1);
-            for &c in nnz {
+            let mut chunks = nnz.chunks_exact(2);
+            for pair in &mut chunks {
+                let (c0, c1) = (pair[0] as usize, pair[1] as usize);
+                let in0 = _mm512_set1_epi32(std::ptr::read_unaligned(ft.as_ptr().add(c0 * 4) as *const i32));
+                let in1 = _mm512_set1_epi32(std::ptr::read_unaligned(ft.as_ptr().add(c1 * 4) as *const i32));
+                let w0 = s.w0.get_unchecked(c0).as_ptr();
+                let w1 = s.w0.get_unchecked(c1).as_ptr();
+                for k in 0..L2 / 16 {
+                    let wv0 = _mm512_loadu_si512(w0.add(k * 64) as *const _);
+                    let wv1 = _mm512_loadu_si512(w1.add(k * 64) as *const _);
+                    if $vnni {
+                        acc0[k] = _mm512_dpbusd_epi32(acc0[k], in0, wv0);
+                        acc1[k] = _mm512_dpbusd_epi32(acc1[k], in1, wv1);
+                    } else {
+                        acc0[k] = _mm512_add_epi32(acc0[k], _mm512_madd_epi16(_mm512_maddubs_epi16(in0, wv0), ones));
+                        acc1[k] = _mm512_add_epi32(acc1[k], _mm512_madd_epi16(_mm512_maddubs_epi16(in1, wv1), ones));
+                    }
+                }
+            }
+            for &c in chunks.remainder() {
                 let c = c as usize;
                 let input = _mm512_set1_epi32(std::ptr::read_unaligned(ft.as_ptr().add(c * 4) as *const i32));
                 let w = s.w0.get_unchecked(c).as_ptr();
-                for (k, a) in acc.iter_mut().enumerate() {
+                for (k, a) in acc0.iter_mut().enumerate() {
                     let wv = _mm512_loadu_si512(w.add(k * 64) as *const _);
                     if $vnni {
                         *a = _mm512_dpbusd_epi32(*a, input, wv);
@@ -2725,8 +3099,8 @@ macro_rules! layer0_avx512_fn {
                 }
             }
             let mut h0 = [0i32; L2];
-            for (k, a) in acc.iter().enumerate() {
-                _mm512_storeu_si512(h0.as_mut_ptr().add(k * 16) as *mut _, *a);
+            for k in 0..L2 / 16 {
+                _mm512_storeu_si512(h0.as_mut_ptr().add(k * 16) as *mut _, _mm512_add_epi32(acc0[k], acc1[k]));
             }
             h0
         }
@@ -2815,7 +3189,7 @@ forward_fn!(
 forward_fn!(
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
-    forward_avx2: transform_avx2, layer0_avx2, activate_scalar, layer1_avx2, dot_avx2
+    forward_avx2: transform_avx2, layer0_avx2, activate_avx2, layer1_avx2, dot_avx2
 );
 forward_fn!(forward_scalar: transform_scalar, layer0_scalar, activate_scalar, layer1_scalar, dot_scalar);
 
@@ -2873,6 +3247,56 @@ mod avx512_tests {
         *state ^= *state >> 7;
         *state ^= *state << 17;
         *state
+    }
+
+    /// The AVX2 dot product, first/second layers and activation give exactly the
+    /// portable code's results.
+    #[test]
+    fn avx2_kernels_match_scalar() {
+        if !is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut st = 0x1234_5678_9ABC_DEF1u64;
+        let mut s: Box<LayerStack> = unsafe { Box::new(std::mem::zeroed()) };
+        for round in 0..200 {
+            for o in 0..L2 {
+                s.b0[o] = (rng(&mut st) % 20001) as i32 - 10000;
+                for i in 0..L1 {
+                    s.w0[i / 4][o * 4 + i % 4] = rng(&mut st) as i8;
+                }
+            }
+            for o in 0..L3 {
+                s.b1[o] = (rng(&mut st) % 20001) as i32 - 10000;
+                for i in 0..2 * L2 {
+                    s.w1[o][i] = if round == 0 { if (o + i) % 2 == 0 { -128 } else { 127 } } else { rng(&mut st) as i8 };
+                    s.w1c[i / 4][o * 4 + i % 4] = s.w1[o][i];
+                }
+            }
+            s.b2 = (rng(&mut st) % 20001) as i32 - 10000;
+            for w in s.w2.iter_mut() {
+                *w = rng(&mut st) as i8;
+            }
+            let mut us = Acc([0; L1]);
+            let mut them = Acc([0; L1]);
+            for i in 0..L1 {
+                us.0[i] = (rng(&mut st) % 600) as i16 - 100;
+                them.0[i] = (rng(&mut st) % 600) as i16 - 100;
+            }
+            let mut h = [0i32; L2];
+            for v in h.iter_mut() {
+                *v = (rng(&mut st) % 2_000_001) as i32 - 1_000_000;
+            }
+            unsafe {
+                assert_eq!(forward_avx2(&us, &them, &s), forward_scalar(&us, &them, &s));
+                let (mut a, mut b) = ([0u8; 2 * L2], [0u8; 2 * L2]);
+                activate_scalar::<21, 7>(&h, &mut a);
+                activate_avx2::<21, 7>(&h, &mut b);
+                assert_eq!(a, b);
+                activate_scalar::<19, 6>(&h, &mut a);
+                activate_avx2::<19, 6>(&h, &mut b);
+                assert_eq!(a, b);
+            }
+        }
     }
 
     /// The AVX-512 dot product, second layer and activation give exactly the

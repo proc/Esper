@@ -35,12 +35,12 @@ pub fn piece_type(pc: u8) -> usize {
 }
 #[inline(always)]
 pub fn piece_color(pc: u8) -> usize {
-    (pc >> 3) as usize
+    ((pc >> 3) & 1) as usize
 }
 
-/// Piece values for static exchange evaluation, in centipawns: Stockfish's
-/// PieceValue (208, 781, 825, 1276, 2538) rescaled to 100 per pawn.
-pub const SEE_VALUE: [i32; 8] = [0, 100, 375, 397, 613, 1220, 20000, 0];
+/// Piece values for static exchange evaluation, in Stockfish's internal units
+/// (208 per pawn), matching `search::PIECE_VALUE` directly without rescaling.
+pub const SEE_VALUE: [i32; 8] = [0, 208, 781, 825, 1276, 2538, 20000, 0];
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub struct Move(pub u16);
@@ -177,9 +177,10 @@ pub static ZOBRIST: Zobrist = make_zobrist();
 /// Per-node data for fast check detection; see `Position::check_info`.
 #[derive(Clone, Copy)]
 pub struct CheckInfo {
-    squares: [u64; 7],
-    blockers: u64,
-    ksq: usize,
+    pub key: u64,
+    pub squares: [u64; 7],
+    pub blockers: u64,
+    pub ksq: usize,
 }
 
 /// See `Position::threat_info`. `key` is the position it was computed for.
@@ -207,15 +208,17 @@ pub struct Position {
     pub minor_key: u64,
     /// Pieces giving check to the side to move.
     pub checkers: u64,
-    /// Side-to-move pieces that are pinned to their own king.
-    pub pinned: u64,
-    pub stm: usize,
-    /// Castling rights: 1 white kingside, 2 white queenside, 4 and 8 black.
-    pub castling: u8,
+    /// Pieces (of either colour) that alone block an enemy slider's line to `[color]`'s king.
+    pub blockers_for_king: [u64; 2],
+    /// Enemy sliders pinning one of `[color]`'s pieces to `[color]`'s king.
+    pub pinners: [u64; 2],
     /// The rooks the castling rights were granted for, as set up from the FEN
     /// (fixed for the game; Chess960 puts them on any file). Bits of lost
     /// rights are left in place: only `castling` says which rights remain.
     pub castle_rooks: u64,
+    pub stm: usize,
+    /// Castling rights: 1 white kingside, 2 white queenside, 4 and 8 black.
+    pub castling: u8,
     pub ep: u8,
     pub rule50: u8,
     pub plies_from_null: u16,
@@ -242,10 +245,11 @@ impl Position {
             nonpawn_key: [0; 2],
             minor_key: 0,
             checkers: 0,
-            pinned: 0,
+            blockers_for_king: [0; 2],
+            pinners: [0; 2],
+            castle_rooks: 0,
             stm: WHITE,
             castling: 0,
-            castle_rooks: 0,
             ep: NO_SQ,
             rule50: 0,
             plies_from_null: 0,
@@ -372,22 +376,29 @@ impl Position {
     fn update_check_info(&mut self) {
         let us = self.stm;
         let them = us ^ 1;
-        let ksq = self.king_sq(us);
         let occ = self.occ();
-        self.checkers = self.attackers_to(ksq, occ) & self.by_color[them];
+        self.checkers = self.attackers_to(self.king_sq(us), occ) & self.by_color[them];
         let t = tables();
-        let mut snipers = ((t.rook_empty[ksq] & (self.by_type[ROOK] | self.by_type[QUEEN]))
-            | (t.bishop_empty[ksq] & (self.by_type[BISHOP] | self.by_type[QUEEN])))
-            & self.by_color[them];
-        let mut pinned = 0;
-        while snipers != 0 {
-            let s = pop_lsb(&mut snipers);
-            let b = between(ksq, s) & occ;
-            if b != 0 && !more_than_one(b) {
-                pinned |= b & self.by_color[us];
+        let orth = self.by_type[ROOK] | self.by_type[QUEEN];
+        let diag = self.by_type[BISHOP] | self.by_type[QUEEN];
+        for color in [WHITE, BLACK] {
+            let ksq = self.king_sq(color);
+            let mut snipers = ((t.rook_empty[ksq] & orth) | (t.bishop_empty[ksq] & diag)) & self.by_color[color ^ 1];
+            let occ_no_snipers = occ ^ snipers;
+            let (mut blockers, mut pinners) = (0u64, 0u64);
+            while snipers != 0 {
+                let s = pop_lsb(&mut snipers);
+                let b = between(ksq, s) & occ_no_snipers;
+                if b != 0 && !more_than_one(b) {
+                    blockers |= b;
+                    if b & self.by_color[color] != 0 {
+                        pinners |= bit(s);
+                    }
+                }
             }
+            self.blockers_for_king[color] = blockers;
+            self.pinners[color] = pinners;
         }
-        self.pinned = pinned;
     }
 
     /// Play a (legal) move and return the resulting position.
@@ -751,7 +762,7 @@ impl Position {
             return rook_attacks(ksq, o) & self.by_color[them] & (self.by_type[ROOK] | self.by_type[QUEEN]) == 0
                 && bishop_attacks(ksq, o) & self.by_color[them] & (self.by_type[BISHOP] | self.by_type[QUEEN]) == 0;
         }
-        self.pinned & bit(from) == 0 || line(from, to) & bit(ksq) != 0
+        self.blockers_for_king[us] & bit(from) == 0 || line(from, to) & bit(ksq) != 0
     }
 
     /// Does the pseudo-legal move `m` give check?
@@ -760,7 +771,8 @@ impl Position {
             return self.make(m).checkers != 0;
         }
         let us = self.stm;
-        let ksq = self.king_sq(us ^ 1);
+        let them = us ^ 1;
+        let ksq = self.king_sq(them);
         let (from, to) = (m.from(), m.to());
         let pt = if m.is_promo() { m.promo_type() } else { piece_type(self.board[from]) };
         let occ = (self.occ() ^ bit(from)) | bit(to);
@@ -779,44 +791,26 @@ impl Position {
         if direct != 0 {
             return true;
         }
-        // Discovered check: one of our sliders now sees the king through `from`.
-        // A slider standing on `to` would be a captured enemy piece, hence the
-        // colour mask.
-        if line(from, ksq) == 0 {
-            return false;
-        }
-        let ours = self.by_color[us] & !bit(from);
-        (rook_attacks(ksq, occ) & ours & (self.by_type[ROOK] | self.by_type[QUEEN])) != 0
-            || (bishop_attacks(ksq, occ) & ours & (self.by_type[BISHOP] | self.by_type[QUEEN])) != 0
+        // Discovered check: `from` was the sole blocker on a sniper line to `ksq`,
+        // and the move steps off that line.
+        self.blockers_for_king[them] & bit(from) != 0 && line(from, ksq) & bit(to) == 0
     }
 
     /// What `gives_check` needs, worked out once per node (Stockfish's check
-    /// squares and discovered-check blockers).
+    /// squares and precomputed discovered-check blockers).
     #[inline]
     pub fn check_info(&self) -> CheckInfo {
         let us = self.stm;
-        let ksq = self.king_sq(us ^ 1);
+        let them = us ^ 1;
+        let ksq = self.king_sq(them);
         let occ = self.occ();
-        let ours = self.by_color[us];
         let mut squares = [0u64; 7];
-        squares[PAWN] = pawn_attacks(us ^ 1, ksq);
+        squares[PAWN] = pawn_attacks(them, ksq);
         squares[KNIGHT] = knight_attacks(ksq);
         squares[BISHOP] = bishop_attacks(ksq, occ);
         squares[ROOK] = rook_attacks(ksq, occ);
         squares[QUEEN] = squares[BISHOP] | squares[ROOK];
-        // Our pieces that alone stand between one of our sliders and their king.
-        let t = tables();
-        let mut snipers = (t.rook_empty[ksq] & ours & (self.by_type[ROOK] | self.by_type[QUEEN]))
-            | (t.bishop_empty[ksq] & ours & (self.by_type[BISHOP] | self.by_type[QUEEN]));
-        let mut blockers = 0u64;
-        while snipers != 0 {
-            let sq = pop_lsb(&mut snipers);
-            let b = between(sq, ksq) & occ;
-            if b != 0 && b & (b - 1) == 0 {
-                blockers |= b & ours;
-            }
-        }
-        CheckInfo { squares, blockers, ksq }
+        CheckInfo { key: self.key, squares, blockers: self.blockers_for_king[them] & self.by_color[us], ksq }
     }
 
     /// `gives_check` using precomputed `ci`.
@@ -831,31 +825,6 @@ impl Position {
         ci.squares[pt] & bit(to) != 0 || (ci.blockers & bit(from) != 0 && line(from, ci.ksq) & bit(to) == 0)
     }
 
-    /// For the king of `color`: the pieces (of either colour) that alone block an
-    /// enemy slider's line to it, and the enemy sliders pinning a piece of
-    /// `color` that way (Stockfish's blockersForKing and the opponent's pinners).
-    pub fn slider_blockers(&self, color: usize) -> (u64, u64) {
-        let ksq = self.king_sq(color);
-        let t = tables();
-        let them = self.by_color[color ^ 1];
-        let occ = self.occ();
-        let mut snipers = ((t.rook_empty[ksq] & (self.by_type[ROOK] | self.by_type[QUEEN]))
-            | (t.bishop_empty[ksq] & (self.by_type[BISHOP] | self.by_type[QUEEN])))
-            & them;
-        let (mut blockers, mut pinners) = (0u64, 0u64);
-        while snipers != 0 {
-            let sq = pop_lsb(&mut snipers);
-            let b = between(sq, ksq) & occ;
-            if b != 0 && b & (b - 1) == 0 {
-                blockers |= b;
-                if b & self.by_color[color] != 0 {
-                    pinners |= bit(sq);
-                }
-            }
-        }
-        (blockers, pinners)
-    }
-
     /// Static exchange evaluation: is the exchange started by `m` worth at least `threshold`?
     pub fn see_ge(&self, m: Move, threshold: i32) -> bool {
         // Like Stockfish, special moves (castling, en passant, promotions) count as
@@ -863,18 +832,9 @@ impl Position {
         if m.is_castle() || m.is_promo() || m.flag() == FLAG_EP {
             return threshold <= 0;
         }
-        let (from, to, flag) = (m.from(), m.to(), m.flag());
-        let mut victim = piece_type(self.board[from]);
-        let mut balance = -threshold;
-        if flag == FLAG_EP {
-            balance += SEE_VALUE[PAWN];
-        } else {
-            balance += SEE_VALUE[piece_type(self.board[to])];
-        }
-        if m.is_promo() {
-            victim = m.promo_type();
-            balance += SEE_VALUE[victim] - SEE_VALUE[PAWN];
-        }
+        let (from, to) = (m.from(), m.to());
+        let victim = piece_type(self.board[from]);
+        let mut balance = SEE_VALUE[piece_type(self.board[to])] - threshold;
         if balance < 0 {
             return false;
         }
@@ -884,26 +844,19 @@ impl Position {
         }
         // Clearing `to` matters for pins: a captured pinner no longer pins.
         let mut occ = self.occ() ^ bit(from) ^ bit(to);
-        if flag == FLAG_EP {
-            occ ^= bit(to ^ 8);
-        }
         let diag = self.by_type[BISHOP] | self.by_type[QUEEN];
         let orth = self.by_type[ROOK] | self.by_type[QUEEN];
         let mut attackers = self.attackers_to(to, occ) & occ;
         let mut stm = self.stm ^ 1;
         // Stockfish's pin rule: a piece pinned to its king may not recapture
-        // while the pinner is still on the board.
-        // Worked out per side only when that side has a capture to make: most
-        // exchanges end after a move or two.
-        let mut pins: [Option<(u64, u64)>; 2] = [None, None];
+        // while any pinner for that side is still on the board.
         loop {
             let mut mine = attackers & self.by_color[stm];
             if mine == 0 {
                 break;
             }
-            let (blockers, pinners) = *pins[stm].get_or_insert_with(|| self.slider_blockers(stm));
-            if pinners & occ != 0 {
-                mine &= !blockers;
+            if self.pinners[stm] & occ != 0 {
+                mine &= !self.blockers_for_king[stm];
             }
             if mine == 0 {
                 break;
