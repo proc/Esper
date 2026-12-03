@@ -1381,9 +1381,11 @@ impl Searcher {
                     let tight = hard.min(MAX_OVER_PLAN * soft).min((MAX_CLOCK_SHARE * t + inc).max(soft));
                     hard = tight + self.tm_relax * (hard - tight);
                 }
-                // The engine, GUI and OS can all stall for a few milliseconds:
-                // always leave the reserve on the clock.
-                let hard = hard.min(t - reserve as f64).max(1.0);
+                // Stockfish lets one move use up to 81% of the clock. Low on time
+                // that leaves a few hundred milliseconds, which network lag can
+                // take: keep half the clock, up to a second plus the overhead.
+                let keep = (0.5 * t).min(1000.0 + 2.0 * overhead).max(reserve as f64);
+                let hard = hard.min(t - keep).max(1.0);
                 if limits.ponder_option {
                     soft += soft / 4.0;
                 }
