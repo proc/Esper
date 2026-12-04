@@ -1136,6 +1136,28 @@ impl Picker {
         out
     }
 
+    /// Pick the highest-scored entry in `self.cur..self.end_cur`, swapping it into `self.cur`.
+    #[inline(always)]
+    fn pop_best(&mut self) -> Ext {
+        let cur = self.cur;
+        let end = self.end_cur;
+        let mut best_i = cur;
+        let mut best = self.get(cur);
+        for i in cur + 1..end {
+            let e = self.get(i);
+            if e.v > best.v {
+                best = e;
+                best_i = i;
+            }
+        }
+        if best_i != cur {
+            self.put(best_i, self.get(cur));
+            self.put(cur, best);
+        }
+        self.cur = cur + 1;
+        best
+    }
+
     fn next(&mut self, s: &Searcher, ply: usize, skip_quiets: bool) -> Move {
         let pos = &s.pos[ply];
         loop {
@@ -1164,13 +1186,10 @@ impl Picker {
                         self.end_cur = self.score_captures(s, ply, pos, 0);
                         self.stage = if self.noisy_only { Stage::All } else { Stage::GoodCapture };
                     }
-                    let end = self.end_cur;
-                    partial_insertion_sort(self.slice_mut(0, end), i32::MIN);
                 }
                 Stage::GoodCapture => {
                     while self.cur < self.end_cur {
-                        let e = self.get(self.cur);
-                        self.cur += 1;
+                        let e = self.pop_best();
                         if e.m == self.tt_move {
                             continue;
                         }
@@ -1280,8 +1299,7 @@ impl Picker {
                 }
                 Stage::All => {
                     while self.cur < self.end_cur {
-                        let e = self.get(self.cur);
-                        self.cur += 1;
+                        let e = self.pop_best();
                         if e.m != self.tt_move {
                             return e.m;
                         }
@@ -1885,7 +1903,8 @@ impl Searcher {
         self.ss[ply].mv = m;
         self.ss[ply].cont = pc * 64 + m.to();
         self.ss[ply].cont_block = 2 * self.pos[ply].in_check() as usize + m.is_capture_stage() as usize;
-        self.pos[ply + 1] = self.pos[ply].make(m);
+        let (lo, hi) = self.pos.split_at_mut(ply + 1);
+        lo[ply].make_into(m, &mut hi[0]);
         let key = self.pos[ply + 1].key;
         let f = m.flag();
         if !EARLY_TT_PREFETCH || f == FLAG_EP || f == FLAG_KCASTLE || f == FLAG_QCASTLE || m.is_promo() {
@@ -2313,10 +2332,13 @@ impl Searcher {
         unsafe { &mut *ssp }.stat_score = 0;
         unsafe { &mut *ssp }.move_count = 0;
         unsafe { &mut *ssp.wrapping_add(1) }.prior_nmp_fail_high = 0;
-        unsafe { &mut *ssp }.follow_pv = root
-            || (unsafe { &mut *ssp.wrapping_sub(1) }.follow_pv
+        unsafe { &mut *ssp }.follow_pv = if PV {
+            root || (unsafe { &mut *ssp.wrapping_sub(1) }.follow_pv
                 && ply - 1 < self.best_pv.len()
-                && unsafe { &mut *ssp.wrapping_sub(1) }.mv == self.best_pv[ply - 1]);
+                && unsafe { &mut *ssp.wrapping_sub(1) }.mv == self.best_pv[ply - 1])
+        } else {
+            false
+        };
 
         let excluded = unsafe { &mut *ssp }.excluded;
         // Esper's old check extension; Stockfish has none.

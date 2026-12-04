@@ -307,6 +307,31 @@ impl Position {
         }
     }
 
+    /// Move `pc` from `from` to `to` (same piece type & color), halving bitboard
+    /// and Zobrist key updates compared to `remove(from)` + `put(pc, to)`.
+    #[inline(always)]
+    fn move_piece(&mut self, pc: u8, from: usize, to: usize) {
+        let (c, pt) = (piece_color(pc), piece_type(pc));
+        let bb = bit(from) | bit(to);
+        self.by_type[pt] ^= bb;
+        self.by_color[c] ^= bb;
+        self.board[from] = 0;
+        self.board[to] = pc;
+        let k = ZOBRIST.psq[pc as usize][from] ^ ZOBRIST.psq[pc as usize][to];
+        self.key ^= k;
+        if pt == PAWN {
+            self.pawn_key ^= k;
+        } else {
+            self.nonpawn_key[c] ^= k;
+            if pt == KNIGHT || pt == BISHOP || pt == KING {
+                self.minor_key ^= k;
+            }
+            if pt >= ROOK {
+                self.major_key ^= k;
+            }
+        }
+    }
+
     #[inline(always)]
     fn remove(&mut self, sq: usize) {
         let pc = self.board[sq];
@@ -411,45 +436,48 @@ impl Position {
     }
 
     /// Play a (legal) move and return the resulting position.
-    pub fn make(&self, m: Move) -> Position {
+    /// Apply a legal move directly into `dst`, avoiding a return-by-value copy.
+    #[inline(always)]
+    pub fn make_into(&self, m: Move, dst: &mut Position) {
         if m.is_castle() {
-            return self.make_castle(m);
+            *dst = self.make_castle(m);
+            return;
         }
-        let mut p = *self;
+        *dst = *self;
         let us = self.stm;
         let them = us ^ 1;
         let (from, to, flag) = (m.from(), m.to(), m.flag());
         let pc = self.board[from];
         let pt = piece_type(pc);
 
-        p.rule50 = self.rule50.saturating_add(1);
-        p.plies_from_null = self.plies_from_null.saturating_add(1);
-        p.key ^= ZOBRIST.side;
+        dst.rule50 = self.rule50.saturating_add(1);
+        dst.plies_from_null = self.plies_from_null.saturating_add(1);
+        dst.key ^= ZOBRIST.side;
         if self.ep != NO_SQ {
-            p.key ^= ZOBRIST.ep[(self.ep & 7) as usize];
-            p.ep = NO_SQ;
+            dst.key ^= ZOBRIST.ep[(self.ep & 7) as usize];
+            dst.ep = NO_SQ;
         }
 
         if m.is_capture() {
             let capsq = if flag == FLAG_EP { to ^ 8 } else { to };
-            p.remove(capsq);
-            p.rule50 = 0;
+            dst.remove(capsq);
+            dst.rule50 = 0;
         }
 
-        p.remove(from);
         if m.is_promo() {
-            p.put(make_piece(us, m.promo_type()), to);
+            dst.remove(from);
+            dst.put(make_piece(us, m.promo_type()), to);
         } else {
-            p.put(pc, to);
+            dst.move_piece(pc, from, to);
         }
 
         if pt == PAWN {
-            p.rule50 = 0;
+            dst.rule50 = 0;
             if flag == FLAG_DOUBLE {
                 let epsq = (from + to) / 2;
                 if pawn_attacks(us, epsq) & self.pieces(them, PAWN) != 0 {
-                    p.ep = epsq as u8;
-                    p.key ^= ZOBRIST.ep[epsq & 7];
+                    dst.ep = epsq as u8;
+                    dst.key ^= ZOBRIST.ep[epsq & 7];
                 }
             }
         }
@@ -457,16 +485,21 @@ impl Position {
         if self.castling != 0 {
             let rights = self.rights_after(pt, from, to);
             if rights != self.castling {
-                p.key ^= ZOBRIST.castling[self.castling as usize] ^ ZOBRIST.castling[rights as usize];
-                p.castling = rights;
+                dst.key ^= ZOBRIST.castling[self.castling as usize] ^ ZOBRIST.castling[rights as usize];
+                dst.castling = rights;
             }
         }
 
-        p.stm = them;
+        dst.stm = them;
         if us == BLACK {
-            p.fullmove = p.fullmove.saturating_add(1);
+            dst.fullmove = dst.fullmove.saturating_add(1);
         }
-        p.update_check_info();
+        dst.update_check_info();
+    }
+
+    pub fn make(&self, m: Move) -> Position {
+        let mut p = *self;
+        self.make_into(m, &mut p);
         p
     }
 

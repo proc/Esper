@@ -2972,41 +2972,61 @@ unsafe fn layer0_neon_dot(s: &LayerStack, ft: &[u8; L1], _nnz: &[u16], bits: &Bi
     use std::arch::aarch64::*;
     let mut acc0 = [vdupq_n_s32(0); L2 / 4];
     let mut acc1 = [vdupq_n_s32(0); L2 / 4];
+    let mut acc2 = [vdupq_n_s32(0); L2 / 4];
     for (k, a) in acc0.iter_mut().enumerate() {
         *a = vld1q_s32(s.b0.as_ptr().add(k * 4));
     }
     let ft_ptr = ft.as_ptr() as *const u32;
-    // Walk non-zero groups from the bitset, unrolled 2x into 16 accumulators
-    // to hide the 3-cycle sdot latency and saturate NEON pipes.
+    // Walk non-zero groups from the bitset, unrolled 3x into 24 accumulators
+    // (matching Stockfish's `3 * NumAccums`) to hide the 3-cycle sdot latency
+    // and saturate 4-wide Apple Silicon NEON pipes.
     for word in 0..L1 / 4 / 64 {
         let mut b = u64::from_le_bytes(*(bits.as_ptr().add(word * 8) as *const [u8; 8]));
         let base = word * 64;
+        let ft_base = ft_ptr.add(base);
+        let w_base = s.w0.as_ptr().add(base);
         while b != 0 {
-            let c0 = base + b.trailing_zeros() as usize;
+            let i0 = b.trailing_zeros() as usize;
             b &= b - 1;
-            if b != 0 {
-                let c1 = base + b.trailing_zeros() as usize;
-                b &= b - 1;
-                let in0 = vreinterpretq_s8_u32(vld1q_dup_u32(ft_ptr.add(c0)));
-                let in1 = vreinterpretq_s8_u32(vld1q_dup_u32(ft_ptr.add(c1)));
-                let w0 = s.w0.get_unchecked(c0).as_ptr();
-                let w1 = s.w0.get_unchecked(c1).as_ptr();
+            if b == 0 {
+                let in0 = vreinterpretq_s8_u32(vld1q_dup_u32(ft_base.add(i0)));
+                let w0 = (*w_base.add(i0)).as_ptr();
+                for k in 0..L2 / 4 {
+                    acc0[k] = vdotq_s32(acc0[k], vld1q_s8(w0.add(k * 16)), in0);
+                }
+                break;
+            }
+            let i1 = b.trailing_zeros() as usize;
+            b &= b - 1;
+            if b == 0 {
+                let in0 = vreinterpretq_s8_u32(vld1q_dup_u32(ft_base.add(i0)));
+                let in1 = vreinterpretq_s8_u32(vld1q_dup_u32(ft_base.add(i1)));
+                let w0 = (*w_base.add(i0)).as_ptr();
+                let w1 = (*w_base.add(i1)).as_ptr();
                 for k in 0..L2 / 4 {
                     acc0[k] = vdotq_s32(acc0[k], vld1q_s8(w0.add(k * 16)), in0);
                     acc1[k] = vdotq_s32(acc1[k], vld1q_s8(w1.add(k * 16)), in1);
                 }
-            } else {
-                let in0 = vreinterpretq_s8_u32(vld1q_dup_u32(ft_ptr.add(c0)));
-                let w0 = s.w0.get_unchecked(c0).as_ptr();
-                for k in 0..L2 / 4 {
-                    acc0[k] = vdotq_s32(acc0[k], vld1q_s8(w0.add(k * 16)), in0);
-                }
+                break;
+            }
+            let i2 = b.trailing_zeros() as usize;
+            b &= b - 1;
+            let in0 = vreinterpretq_s8_u32(vld1q_dup_u32(ft_base.add(i0)));
+            let in1 = vreinterpretq_s8_u32(vld1q_dup_u32(ft_base.add(i1)));
+            let in2 = vreinterpretq_s8_u32(vld1q_dup_u32(ft_base.add(i2)));
+            let w0 = (*w_base.add(i0)).as_ptr();
+            let w1 = (*w_base.add(i1)).as_ptr();
+            let w2 = (*w_base.add(i2)).as_ptr();
+            for k in 0..L2 / 4 {
+                acc0[k] = vdotq_s32(acc0[k], vld1q_s8(w0.add(k * 16)), in0);
+                acc1[k] = vdotq_s32(acc1[k], vld1q_s8(w1.add(k * 16)), in1);
+                acc2[k] = vdotq_s32(acc2[k], vld1q_s8(w2.add(k * 16)), in2);
             }
         }
     }
     let mut h0 = [0i32; L2];
     for k in 0..L2 / 4 {
-        vst1q_s32(h0.as_mut_ptr().add(k * 4), vaddq_s32(acc0[k], acc1[k]));
+        vst1q_s32(h0.as_mut_ptr().add(k * 4), vaddq_s32(vaddq_s32(acc0[k], acc1[k]), acc2[k]));
     }
     h0
 }
@@ -3062,26 +3082,32 @@ macro_rules! layer0_avx512_fn {
             use std::arch::x86_64::*;
             let mut acc0 = [_mm512_setzero_si512(); L2 / 16];
             let mut acc1 = [_mm512_setzero_si512(); L2 / 16];
+            let mut acc2 = [_mm512_setzero_si512(); L2 / 16];
             for (k, a) in acc0.iter_mut().enumerate() {
                 *a = _mm512_loadu_si512(s.b0.as_ptr().add(k * 16) as *const _);
             }
             let ones = _mm512_set1_epi16(1);
-            let mut chunks = nnz.chunks_exact(2);
-            for pair in &mut chunks {
-                let (c0, c1) = (pair[0] as usize, pair[1] as usize);
+            let mut chunks = nnz.chunks_exact(3);
+            for triple in &mut chunks {
+                let (c0, c1, c2) = (triple[0] as usize, triple[1] as usize, triple[2] as usize);
                 let in0 = _mm512_set1_epi32(std::ptr::read_unaligned(ft.as_ptr().add(c0 * 4) as *const i32));
                 let in1 = _mm512_set1_epi32(std::ptr::read_unaligned(ft.as_ptr().add(c1 * 4) as *const i32));
+                let in2 = _mm512_set1_epi32(std::ptr::read_unaligned(ft.as_ptr().add(c2 * 4) as *const i32));
                 let w0 = s.w0.get_unchecked(c0).as_ptr();
                 let w1 = s.w0.get_unchecked(c1).as_ptr();
+                let w2 = s.w0.get_unchecked(c2).as_ptr();
                 for k in 0..L2 / 16 {
                     let wv0 = _mm512_loadu_si512(w0.add(k * 64) as *const _);
                     let wv1 = _mm512_loadu_si512(w1.add(k * 64) as *const _);
+                    let wv2 = _mm512_loadu_si512(w2.add(k * 64) as *const _);
                     if $vnni {
                         acc0[k] = _mm512_dpbusd_epi32(acc0[k], in0, wv0);
                         acc1[k] = _mm512_dpbusd_epi32(acc1[k], in1, wv1);
+                        acc2[k] = _mm512_dpbusd_epi32(acc2[k], in2, wv2);
                     } else {
                         acc0[k] = _mm512_add_epi32(acc0[k], _mm512_madd_epi16(_mm512_maddubs_epi16(in0, wv0), ones));
                         acc1[k] = _mm512_add_epi32(acc1[k], _mm512_madd_epi16(_mm512_maddubs_epi16(in1, wv1), ones));
+                        acc2[k] = _mm512_add_epi32(acc2[k], _mm512_madd_epi16(_mm512_maddubs_epi16(in2, wv2), ones));
                     }
                 }
             }
@@ -3100,7 +3126,10 @@ macro_rules! layer0_avx512_fn {
             }
             let mut h0 = [0i32; L2];
             for k in 0..L2 / 16 {
-                _mm512_storeu_si512(h0.as_mut_ptr().add(k * 16) as *mut _, _mm512_add_epi32(acc0[k], acc1[k]));
+                _mm512_storeu_si512(
+                    h0.as_mut_ptr().add(k * 16) as *mut _,
+                    _mm512_add_epi32(_mm512_add_epi32(acc0[k], acc1[k]), acc2[k]),
+                );
             }
             h0
         }
@@ -3156,7 +3185,8 @@ macro_rules! forward_fn {
 
             // Squared and linear clipped activations. Clamping first keeps the
             // square inside i32 without changing the (saturated) result.
-            let mut act = Act([0; 2 * L2 + 2 * L3]);
+            let mut act_uninit = std::mem::MaybeUninit::<Act>::uninit();
+            let act = &mut *act_uninit.as_mut_ptr();
             $activate::<21, 7>(&h0, &mut act.0[..2 * L2]);
             let h1 = $layer1(s, (&act.0[..2 * L2]).try_into().unwrap());
             $activate::<19, 6>(&h1, &mut act.0[2 * L2..]);
