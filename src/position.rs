@@ -287,28 +287,28 @@ impl Position {
 
     #[inline(always)]
     fn put(&mut self, pc: u8, sq: usize) {
-        const PAWN_MASK: [u64; 8] = [0, !0, 0, 0, 0, 0, 0, 0];
-        const MINOR_MASK: [u64; 8] = [0, 0, !0, !0, 0, 0, !0, 0];
-        const MAJOR_MASK: [u64; 8] = [0, 0, 0, 0, !0, !0, !0, 0];
         let (c, pt) = (piece_color(pc), piece_type(pc));
         let b = bit(sq);
         self.by_type[pt] |= b;
         self.by_color[c] |= b;
         self.board[sq] = pc;
         let k = ZOBRIST.psq[pc as usize][sq];
-        let pm = PAWN_MASK[pt];
         self.key ^= k;
-        self.pawn_key ^= k & pm;
-        self.nonpawn_key[c] ^= k & !pm;
-        self.minor_key ^= k & MINOR_MASK[pt];
-        self.major_key ^= k & MAJOR_MASK[pt];
+        if pt == PAWN {
+            self.pawn_key ^= k;
+        } else {
+            self.nonpawn_key[c] ^= k;
+            if pt == KNIGHT || pt == BISHOP || pt == KING {
+                self.minor_key ^= k;
+            }
+            if pt >= ROOK {
+                self.major_key ^= k;
+            }
+        }
     }
 
     #[inline(always)]
     fn remove(&mut self, sq: usize) {
-        const PAWN_MASK: [u64; 8] = [0, !0, 0, 0, 0, 0, 0, 0];
-        const MINOR_MASK: [u64; 8] = [0, 0, !0, !0, 0, 0, !0, 0];
-        const MAJOR_MASK: [u64; 8] = [0, 0, 0, 0, !0, !0, !0, 0];
         let pc = self.board[sq];
         let (c, pt) = (piece_color(pc), piece_type(pc));
         let b = bit(sq);
@@ -316,12 +316,18 @@ impl Position {
         self.by_color[c] ^= b;
         self.board[sq] = 0;
         let k = ZOBRIST.psq[pc as usize][sq];
-        let pm = PAWN_MASK[pt];
         self.key ^= k;
-        self.pawn_key ^= k & pm;
-        self.nonpawn_key[c] ^= k & !pm;
-        self.minor_key ^= k & MINOR_MASK[pt];
-        self.major_key ^= k & MAJOR_MASK[pt];
+        if pt == PAWN {
+            self.pawn_key ^= k;
+        } else {
+            self.nonpawn_key[c] ^= k;
+            if pt == KNIGHT || pt == BISHOP || pt == KING {
+                self.minor_key ^= k;
+            }
+            if pt >= ROOK {
+                self.major_key ^= k;
+            }
+        }
     }
 
     /// All pieces (of both colours) attacking `sq` given occupancy `occ`.

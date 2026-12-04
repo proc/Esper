@@ -102,8 +102,9 @@ const SEARCHED_CAP: usize = 32;
 const NMP_EVAL_PLIES: i32 = 3;
 /// Piece values in internal evaluation units, used to weigh moves for ordering.
 const PIECE_VALUE: [i32; 8] = [0, 208, 781, 825, 1276, 2538, 0, 0];
-/// Correction-history entries per thread (Stockfish's CORRHIST_BASE_SIZE = 2 * 65536).
-const CORR_SIZE: usize = 131072;
+/// Correction-history entries per side-to-move per thread-power-of-2
+/// (`2 * 65536 = 131,072` total bundles, matching Stockfish's `CORRHIST_BASE_SIZE`).
+const CORR_SIZE: usize = 65536;
 #[allow(dead_code)]
 const CORR_LIMIT: i32 = 96 * 256;
 const NO_CONT: usize = usize::MAX;
@@ -651,8 +652,6 @@ impl SharedHist {
         let stm = pos.stm;
         Self::prefetch_line(self.pawn_corr(pos.by_type[QUEEN] != 0, stm, pos.pawn_key));
         Self::prefetch_line(self.minor_corr(stm, pos.minor_key));
-        Self::prefetch_line(self.major_corr(stm, pos.major_key));
-        Self::prefetch_line(self.kp_corr(stm, kp_key(pos)));
         Self::prefetch_line(self.nonpawn_corr(WHITE, stm, pos.nonpawn_key[WHITE]));
         Self::prefetch_line(self.nonpawn_corr(BLACK, stm, pos.nonpawn_key[BLACK]));
     }
@@ -1831,16 +1830,8 @@ impl Searcher {
     #[inline(always)]
     fn make(&mut self, ply: usize, m: Move) {
         let pc = self.pos[ply].board[m.from()] as usize;
-        let cont_idx = pc * 64 + m.to();
-        if SF_CORRECTION {
-            let to_cont = cont_idx & 1023;
-            for back in [1usize, 3, 5] {
-                let r = self.cont_corr_row(ply, back) & 1023;
-                SharedHist::prefetch_i16(&self.cont_corr[r][to_cont]);
-            }
-        }
         self.ss[ply].mv = m;
-        self.ss[ply].cont = cont_idx;
+        self.ss[ply].cont = pc * 64 + m.to();
         self.ss[ply].cont_block = 2 * self.pos[ply].in_check() as usize + m.is_capture_stage() as usize;
         self.pos[ply + 1] = self.pos[ply].make(m);
         let key = self.pos[ply + 1].key;
