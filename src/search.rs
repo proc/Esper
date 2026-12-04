@@ -10,7 +10,7 @@ use crate::position::*;
 use crate::tb::{self, TbConfig};
 use crate::tune;
 use crate::tt::*;
-use std::sync::atomic::{AtomicBool, AtomicI16, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI16, AtomicU16, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -139,6 +139,30 @@ pub struct PaddedAtomicU64(pub AtomicU64);
 #[repr(align(128))]
 pub struct PaddedAtomicBool(pub AtomicBool);
 
+/// Plies of a thread's current line kept for telemetry.
+pub const ACT_PATH: usize = 8;
+
+/// What a thread is doing, for telemetry: written by the thread every 1024
+/// nodes while the `Telemetry` option is on, read by the main thread. The
+/// fields are read one by one, so a line may mix two moments: readers check
+/// its moves.
+#[repr(align(128))]
+pub struct ThreadActivity {
+    /// The moves from the root to the node it is at (`Move.0`, 0 for a null
+    /// move), the first `ACT_PATH` of them.
+    pub path: [AtomicU16; ACT_PATH],
+    /// Packed: its ply (bits 0-7), how many moves of `path` count (8-15),
+    /// the depth of its iteration (16-23), its selective depth (24-31), the
+    /// root move's number (32-39), in quiescence (bit 40).
+    pub state: AtomicU64,
+}
+
+impl ThreadActivity {
+    fn new() -> ThreadActivity {
+        ThreadActivity { path: std::array::from_fn(|_| AtomicU16::new(0)), state: AtomicU64::new(0) }
+    }
+}
+
 pub struct Shared {
     pub stop: PaddedAtomicBool,
     pub pondering: PaddedAtomicBool,
@@ -154,6 +178,8 @@ pub struct Shared {
     pub telemetry: PaddedAtomicBool,
     /// Each thread's completed depth (for telemetry).
     pub depths: Vec<PaddedAtomicU64>,
+    /// What each thread is doing (for telemetry).
+    pub activity: Vec<ThreadActivity>,
 }
 
 impl Shared {
@@ -168,6 +194,7 @@ impl Shared {
             stop_on_ponderhit: PaddedAtomicBool(AtomicBool::new(false)),
             telemetry: PaddedAtomicBool(AtomicBool::new(false)),
             depths: (0..1024).map(|_| PaddedAtomicU64(AtomicU64::new(0))).collect(),
+            activity: (0..1024).map(|_| ThreadActivity::new()).collect(),
         }
     }
     pub fn total_tb_hits(&self, threads: usize) -> u64 {
@@ -352,6 +379,10 @@ pub struct Searcher {
     /// instability, effort, best-move changes).
     telem_last: u64,
     telem_tm: Option<[f64; 6]>,
+    /// The `Telemetry` option as the search began: this thread publishes
+    /// what it is doing. `root_move_no`: the root move it is under, by number.
+    telem: bool,
+    root_move_no: usize,
     pub silent: bool,
     pub show_wdl: bool,
     pub contempt: i32,
@@ -1355,6 +1386,8 @@ impl Searcher {
             tm_relax: 0.0,
             telem_last: 0,
             telem_tm: None,
+            telem: false,
+            root_move_no: 0,
             silent: false,
             show_wdl: false,
             contempt: 0,
@@ -1439,7 +1472,10 @@ impl Searcher {
         self.tm_relax = 0.0;
         self.telem_last = 0;
         self.telem_tm = None;
+        self.telem = self.shared.telemetry.0.load(Relaxed);
+        self.root_move_no = 0;
         self.shared.depths[self.id].0.store(0, Relaxed);
+        self.shared.activity[self.id].state.store(0, Relaxed);
         self.time_managed = false;
         self.soft_deadline = u64::MAX;
         self.movetime = limits.movetime.map(|mt| mt.saturating_sub(overhead).max(1));
@@ -2045,6 +2081,9 @@ impl Searcher {
         let pv_node = PV;
         self.pv_len[ply] = 0;
         if self.nodes & 1023 == 0 {
+            if self.telem {
+                self.publish_activity(ply, true);
+            }
             self.check_time();
         }
         if self.stopped {
@@ -2230,6 +2269,9 @@ impl Searcher {
         let root = PV && ply == 0;
         self.pv_len[ply] = 0;
         if self.nodes & 1023 == 0 {
+            if self.telem {
+                self.publish_activity(ply, false);
+            }
             self.check_time();
         }
         if self.stopped {
@@ -2694,6 +2736,9 @@ impl Searcher {
                 continue;
             }
             move_count += 1;
+            if root {
+                self.root_move_no = move_count as usize + self.pv_idx;
+            }
             // As Stockfish: after 3 s, report the root move being searched.
             if root && self.id == 0 && !self.silent && self.start.elapsed().as_millis() > 3000 {
                 println!(
@@ -3161,6 +3206,24 @@ impl Searcher {
         );
     }
 
+    /// Telemetry: what this thread is doing, where the main thread reads it.
+    #[cold]
+    #[inline(never)]
+    fn publish_activity(&self, ply: usize, qsearch: bool) {
+        let a = &self.shared.activity[self.id];
+        let len = ply.min(ACT_PATH);
+        for i in 0..len {
+            a.path[i].store(self.ss[i].mv.0, Relaxed);
+        }
+        let state = ply.min(255) as u64
+            | (len as u64) << 8
+            | (self.root_depth.clamp(0, 255) as u64) << 16
+            | (self.seldepth.min(255) as u64) << 24
+            | (self.root_move_no.min(255) as u64) << 32
+            | (qsearch as u64) << 40;
+        a.state.store(state, Relaxed);
+    }
+
     /// One `info string esper telemetry {json}` line (the `Telemetry` option).
     /// `kind` is "tick" for the periodic report, "iter" after an iteration.
     fn print_telemetry(&mut self, kind: &str, ms: u64) {
@@ -3170,7 +3233,7 @@ impl Searcher {
         let mut s = String::with_capacity(1024);
         let _ = write!(
             s,
-            "info string esper telemetry {{\"v\":1,\"kind\":\"{kind}\",\"t\":{ms},\"nodes\":{nodes},\"nps\":{},\"depth\":{},\"seldepth\":{},\"hashfull\":{},\"pondering\":{}",
+            "info string esper telemetry {{\"v\":2,\"kind\":\"{kind}\",\"t\":{ms},\"nodes\":{nodes},\"nps\":{},\"depth\":{},\"seldepth\":{},\"hashfull\":{},\"pondering\":{}",
             nodes * 1000 / ms.max(1),
             self.completed_depth,
             self.seldepth,
@@ -3184,6 +3247,41 @@ impl Searcher {
             }
             let d = if i == self.id { self.completed_depth as u64 } else { self.shared.depths[i].0.load(Relaxed) };
             let _ = write!(s, "{d}");
+        }
+        s.push(']');
+        // What each thread is doing: the line it is down (its first plies),
+        // its ply, iteration depth, selective depth, root move number,
+        // whether it is in quiescence, and its nodes.
+        s.push_str(",\"act\":[");
+        for i in 0..self.threads {
+            if i > 0 {
+                s.push(',');
+            }
+            let a = &self.shared.activity[i];
+            let st = a.state.load(Relaxed);
+            let len = ((st >> 8) & 0xff) as usize;
+            s.push_str("{\"p\":[");
+            for k in 0..len.min(ACT_PATH) {
+                if k > 0 {
+                    s.push(',');
+                }
+                let m = Move(a.path[k].load(Relaxed));
+                if m.is_none() {
+                    s.push_str("\"0000\"");
+                } else {
+                    let _ = write!(s, "\"{}\"", self.pos[0].move_to_uci(m));
+                }
+            }
+            let nodes = if i == self.id { self.nodes } else { self.shared.nodes[i].0.load(Relaxed) };
+            let _ = write!(
+                s,
+                "],\"ply\":{},\"d\":{},\"sd\":{},\"mn\":{},\"qs\":{},\"n\":{nodes}}}",
+                st & 0xff,
+                (st >> 16) & 0xff,
+                (st >> 24) & 0xff,
+                (st >> 32) & 0xff,
+                (st >> 40) & 1 == 1,
+            );
         }
         s.push(']');
         if self.best_move.is_none() {
