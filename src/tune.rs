@@ -45,29 +45,44 @@ macro_rules! params {
 
 params! {
     // Quiet move futility (move loop)
-    T_FutBase = 170, 50, 300;
-    T_FutMult = 109, 50, 200;
-    T_FutAboveAlpha = 98, 0, 200;
+    T_FutBase = 152, 50, 300;
+    T_FutMult = 112, 50, 200;
+    T_FutAboveAlpha = 86, 0, 200;
     // Reverse futility
-    T_RfpImproving = 2719, 1000, 4000;
+    T_RfpImproving = 2790, 1000, 4000;
     // Razoring
-    T_RazorMargin = 340, 150, 600;
+    T_RazorMargin = 339, 150, 600;
     // Quiescence futility
-    T_QsFutBase = 319, 100, 500;
+    T_QsFutBase = 316, 100, 500;
     // Capture futility and exchange pruning (move loop)
-    T_CapFutBase = 229, 100, 400;
-    T_CapFutMult = 270, 100, 400;
-    T_CapSeeMult = 177, 80, 300;
+    T_CapFutBase = 234, 100, 400;
+    T_CapFutMult = 238, 100, 400;
+    T_CapSeeMult = 173, 80, 300;
     // Hash-entry ProbCut
-    T_SmallProbCut = 425, 200, 700;
+    T_SmallProbCut = 404, 200, 700;
     // Singular extensions
-    T_SingularMargin = 57, 20, 120;
-    T_DoubleExtMargin = -10, -100, 100;
-    T_TripleExtMargin = 83, 0, 200;
-    // LMR / LMP / Fortress / Time management
-    T_LmrCutNode = 3712, 2000, 6000;
+    T_SingularMargin = 947, 500, 1400;
+    T_DoubleExtMargin = -2, -100, 100;
+    T_TripleExtMargin = 70, 0, 200;
+    // LMR / LMP / NMP / ProbCut / Quiet pruning
+    T_LmrBase = 696, 250, 1200;
+    T_LmrImproving = 193, 80, 360;
+    T_LmrTtPv = 3188, 1800, 4600;
+    T_LmrCutNode = 4267, 2000, 6000;
+    T_LmrStatMult = 429, 200, 750;
     T_LmpScale = 1027, 600, 1600;
+    T_NmpBase = 368, 180, 650;
+    T_ProbCutMargin = 242, 120, 400;
+    T_HistPruneMult = 4346, 2000, 7000;
+    T_QuietSeeMult = 25, 12, 45;
+    // Evaluation / Correction history / Fortress / Time management
     T_FortressRule50 = 31, 16, 60;
+    T_CorrPawn = 13785, 6000, 24000;
+    T_CorrMinor = 10197, 3000, 18000;
+    T_CorrMajor = 8759, 0, 20000;
+    T_CorrKp = 7488, 0, 18000;
+    T_CorrNonPawn = 12650, 5000, 22000;
+    T_CorrCont2 = 8875, 2000, 16000;
     T_TimeFalling = 230, 100, 400;
     T_TimeInstability = 2229, 1000, 3500;
 }

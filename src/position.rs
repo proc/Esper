@@ -204,8 +204,10 @@ pub struct Position {
     pub key: u64,
     pub pawn_key: u64,
     pub nonpawn_key: [u64; 2],
-    /// Key of the knights and bishops (both colours).
+    /// Key of the knights, bishops, and kings (both colours).
     pub minor_key: u64,
+    /// Key of the rooks, queens, and kings (both colours).
+    pub major_key: u64,
     /// Pieces giving check to the side to move.
     pub checkers: u64,
     /// Pieces (of either colour) that alone block an enemy slider's line to `[color]`'s king.
@@ -244,6 +246,7 @@ impl Position {
             pawn_key: 0,
             nonpawn_key: [0; 2],
             minor_key: 0,
+            major_key: 0,
             checkers: 0,
             blockers_for_king: [0; 2],
             pinners: [0; 2],
@@ -284,25 +287,28 @@ impl Position {
 
     #[inline(always)]
     fn put(&mut self, pc: u8, sq: usize) {
+        const PAWN_MASK: [u64; 8] = [0, !0, 0, 0, 0, 0, 0, 0];
+        const MINOR_MASK: [u64; 8] = [0, 0, !0, !0, 0, 0, !0, 0];
+        const MAJOR_MASK: [u64; 8] = [0, 0, 0, 0, !0, !0, !0, 0];
         let (c, pt) = (piece_color(pc), piece_type(pc));
         let b = bit(sq);
         self.by_type[pt] |= b;
         self.by_color[c] |= b;
         self.board[sq] = pc;
         let k = ZOBRIST.psq[pc as usize][sq];
+        let pm = PAWN_MASK[pt];
         self.key ^= k;
-        if pt == PAWN {
-            self.pawn_key ^= k;
-        } else {
-            self.nonpawn_key[c] ^= k;
-            if pt == KNIGHT || pt == BISHOP {
-                self.minor_key ^= k;
-            }
-        }
+        self.pawn_key ^= k & pm;
+        self.nonpawn_key[c] ^= k & !pm;
+        self.minor_key ^= k & MINOR_MASK[pt];
+        self.major_key ^= k & MAJOR_MASK[pt];
     }
 
     #[inline(always)]
     fn remove(&mut self, sq: usize) {
+        const PAWN_MASK: [u64; 8] = [0, !0, 0, 0, 0, 0, 0, 0];
+        const MINOR_MASK: [u64; 8] = [0, 0, !0, !0, 0, 0, !0, 0];
+        const MAJOR_MASK: [u64; 8] = [0, 0, 0, 0, !0, !0, !0, 0];
         let pc = self.board[sq];
         let (c, pt) = (piece_color(pc), piece_type(pc));
         let b = bit(sq);
@@ -310,15 +316,12 @@ impl Position {
         self.by_color[c] ^= b;
         self.board[sq] = 0;
         let k = ZOBRIST.psq[pc as usize][sq];
+        let pm = PAWN_MASK[pt];
         self.key ^= k;
-        if pt == PAWN {
-            self.pawn_key ^= k;
-        } else {
-            self.nonpawn_key[c] ^= k;
-            if pt == KNIGHT || pt == BISHOP {
-                self.minor_key ^= k;
-            }
-        }
+        self.pawn_key ^= k & pm;
+        self.nonpawn_key[c] ^= k & !pm;
+        self.minor_key ^= k & MINOR_MASK[pt];
+        self.major_key ^= k & MAJOR_MASK[pt];
     }
 
     /// All pieces (of both colours) attacking `sq` given occupancy `occ`.
@@ -747,22 +750,32 @@ impl Position {
     }
 
     /// Full legality test for a pseudo-legal move.
+    /// Fast path for normal (non-king, non-EP) moves is inlined so >85% of calls
+    /// avoid function call overhead and occupancy computation.
+    #[inline(always)]
     pub fn is_legal(&self, m: Move) -> bool {
         let us = self.stm;
-        let them = us ^ 1;
-        let (from, to) = (m.from(), m.to());
+        let from = m.from();
         let ksq = self.king_sq(us);
+        if from != ksq && m.flag() != FLAG_EP {
+            return self.blockers_for_king[us] & bit(from) == 0 || line(from, m.to()) & bit(ksq) != 0;
+        }
+        self.is_legal_slow(m, us, from, ksq)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn is_legal_slow(&self, m: Move, us: usize, from: usize, ksq: usize) -> bool {
+        let them = us ^ 1;
+        let to = m.to();
         let occ = self.occ();
         if from == ksq {
             return m.is_castle() || !self.is_attacked_by(to, them, occ ^ bit(from));
         }
-        if m.flag() == FLAG_EP {
-            let capsq = to ^ 8;
-            let o = (occ ^ bit(from) ^ bit(capsq)) | bit(to);
-            return rook_attacks(ksq, o) & self.by_color[them] & (self.by_type[ROOK] | self.by_type[QUEEN]) == 0
-                && bishop_attacks(ksq, o) & self.by_color[them] & (self.by_type[BISHOP] | self.by_type[QUEEN]) == 0;
-        }
-        self.blockers_for_king[us] & bit(from) == 0 || line(from, to) & bit(ksq) != 0
+        let capsq = to ^ 8;
+        let o = (occ ^ bit(from) ^ bit(capsq)) | bit(to);
+        rook_attacks(ksq, o) & self.by_color[them] & (self.by_type[ROOK] | self.by_type[QUEEN]) == 0
+            && bishop_attacks(ksq, o) & self.by_color[them] & (self.by_type[BISHOP] | self.by_type[QUEEN]) == 0
     }
 
     /// Does the pseudo-legal move `m` give check?

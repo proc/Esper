@@ -102,8 +102,8 @@ const SEARCHED_CAP: usize = 32;
 const NMP_EVAL_PLIES: i32 = 3;
 /// Piece values in internal evaluation units, used to weigh moves for ordering.
 const PIECE_VALUE: [i32; 8] = [0, 208, 781, 825, 1276, 2538, 0, 0];
-/// Correction-history entries per thread (Stockfish's CORRHIST_BASE_SIZE).
-const CORR_SIZE: usize = 65536;
+/// Correction-history entries per thread (Stockfish's CORRHIST_BASE_SIZE = 2 * 65536).
+const CORR_SIZE: usize = 131072;
 #[allow(dead_code)]
 const CORR_LIMIT: i32 = 96 * 256;
 const NO_CONT: usize = usize::MAX;
@@ -192,6 +192,8 @@ struct Stack {
     reduction: i32,
     /// History score of this ply's current move (Stockfish's statScore).
     stat_score: i32,
+    /// This node lies on the previous iteration's principal variation.
+    follow_pv: bool,
     /// Stockfish's ss->ttPv: this position is or was on a principal variation.
     tt_pv: bool,
     /// Stockfish's priorNMPFailHigh.
@@ -226,7 +228,7 @@ static SF_REDUCTIONS: [i32; 256] = [
 #[inline(always)]
 fn sf_reduction(improving: bool, depth: i32, move_count: i32) -> i32 {
     let scale = SF_REDUCTIONS[depth.clamp(0, 255) as usize] * SF_REDUCTIONS[move_count.clamp(0, 255) as usize];
-    scale + !improving as i32 * scale * 193 / 512 + 961
+    scale + !improving as i32 * scale * tune::T_LmrImproving.get() / 512 + 961
 }
 
 /// Divisor turning history into plies of pruning depth.
@@ -290,7 +292,6 @@ pub struct Searcher {
     cont_corr: Box<[[i16; 1024]; 1024]>,
     /// How often the hash move turned out best at non-PV nodes.
     tt_move_hist: i16,
-    /// Optimism of each side, from the root move's running average score.
     /// Depth of the current iteration.
     root_depth: i32,
     /// Look harder for a mate: the root score already suggests one.
@@ -483,6 +484,88 @@ impl<T> std::ops::DerefMut for PlyVec<T> {
     }
 }
 
+#[inline(always)]
+fn kp_key(pos: &Position) -> u64 {
+    pos.pawn_key
+        ^ ZOBRIST.psq[make_piece(WHITE, KING) as usize][pos.king_sq(WHITE)]
+        ^ ZOBRIST.psq[make_piece(BLACK, KING) as usize][pos.king_sq(BLACK)]
+}
+
+/// Unified AoS correction-history bundle (Stockfish's `CorrectionBundle` + `major` + `kp`):
+/// 16 bytes aligned so every bundle sits inside one cache line with a single shift.
+#[repr(C, align(16))]
+struct CorrBundle {
+    pawn: [AtomicI16; 2],
+    minor: AtomicI16,
+    major: AtomicI16,
+    nonpawn: [AtomicI16; 2],
+    kp: AtomicI16,
+    _pad: u16,
+}
+
+const _: () = assert!(std::mem::size_of::<CorrBundle>() == 16);
+
+struct CorrTable {
+    ptr: *mut CorrBundle,
+    len: usize,
+    large: Option<crate::mem::LargeAlloc>,
+}
+
+unsafe impl Send for CorrTable {}
+unsafe impl Sync for CorrTable {}
+
+impl CorrTable {
+    fn new(len: usize, fill: i16) -> CorrTable {
+        let bytes = len * std::mem::size_of::<CorrBundle>();
+        if crate::mem::ENABLED && bytes >= 1024 * 1024 {
+            if let Some(large) = crate::mem::LargeAlloc::new(bytes) {
+                let ptr = large.as_ptr() as *mut CorrBundle;
+                let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+                for b in slice {
+                    b.pawn[0].store(fill, Relaxed);
+                    b.pawn[1].store(fill, Relaxed);
+                    b.minor.store(fill, Relaxed);
+                    b.major.store(fill, Relaxed);
+                    b.nonpawn[0].store(fill, Relaxed);
+                    b.nonpawn[1].store(fill, Relaxed);
+                    b.kp.store(fill, Relaxed);
+                }
+                return CorrTable { ptr, len, large: Some(large) };
+            }
+        }
+        let boxed: Box<[CorrBundle]> = (0..len)
+            .map(|_| CorrBundle {
+                pawn: [AtomicI16::new(fill), AtomicI16::new(fill)],
+                minor: AtomicI16::new(fill),
+                major: AtomicI16::new(fill),
+                nonpawn: [AtomicI16::new(fill), AtomicI16::new(fill)],
+                kp: AtomicI16::new(fill),
+                _pad: 0,
+            })
+            .collect();
+        let ptr = Box::into_raw(boxed) as *mut CorrBundle;
+        CorrTable { ptr, len, large: None }
+    }
+}
+
+impl std::ops::Deref for CorrTable {
+    type Target = [CorrBundle];
+    #[inline(always)]
+    fn deref(&self) -> &[CorrBundle] {
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+impl Drop for CorrTable {
+    fn drop(&mut self) {
+        if self.large.is_none() {
+            unsafe {
+                drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.ptr, self.len)));
+            }
+        }
+    }
+}
+
 /// With `SHARED_HISTORY` off each thread gets its own copy.
 pub struct SharedHist {
     /// Continuation history, `[in check][capture][piece-to of the earlier move][piece-to]`.
@@ -493,12 +576,8 @@ pub struct SharedHist {
     /// Indexed by pawn structure, piece and destination.
     pawn_hist: AtomicTable,
     pawn_mask: usize,
-    /// `[any queen on the board][stm][key]`
-    pawn_corr: AtomicTable,
-    /// Correction by knight and bishop placement, `[stm][key]`.
-    minor_corr: AtomicTable,
-    /// `[color][stm][key]`
-    nonpawn_corr: AtomicTable,
+    /// Unified correction history, `[stm * corr_size + (key & (corr_size - 1))]`.
+    corr: CorrTable,
     corr_size: usize,
 }
 
@@ -518,9 +597,7 @@ impl SharedHist {
             cont_sentinel: AtomicTable::new(1024, CONT_HIST_FILL),
             pawn_hist: AtomicTable::new(pawn_entries * 1024, PAWN_HIST_FILL),
             pawn_mask: pawn_entries - 1,
-            pawn_corr: AtomicTable::new(4 * corr_size, CORR_FILL),
-            minor_corr: AtomicTable::new(2 * corr_size, CORR_FILL),
-            nonpawn_corr: AtomicTable::new(4 * corr_size, CORR_FILL),
+            corr: CorrTable::new(2 * corr_size, CORR_FILL),
             corr_size,
         }
     }
@@ -535,13 +612,27 @@ impl SharedHist {
         };
         fill(&self.cont_hist, CONT_HIST_FILL);
         fill(&self.pawn_hist, PAWN_HIST_FILL);
-        fill(&self.pawn_corr, CORR_FILL);
-        fill(&self.minor_corr, CORR_FILL);
-        fill(&self.nonpawn_corr, CORR_FILL);
+        let len = self.corr.len();
+        let start = id * len / threads;
+        let end = (id + 1) * len / threads;
+        for b in &self.corr[start..end] {
+            b.pawn[0].store(CORR_FILL, Relaxed);
+            b.pawn[1].store(CORR_FILL, Relaxed);
+            b.minor.store(CORR_FILL, Relaxed);
+            b.major.store(CORR_FILL, Relaxed);
+            b.nonpawn[0].store(CORR_FILL, Relaxed);
+            b.nonpawn[1].store(CORR_FILL, Relaxed);
+            b.kp.store(CORR_FILL, Relaxed);
+        }
     }
 
     #[inline(always)]
     fn prefetch_line(p: *const AtomicI16) {
+        Self::prefetch_i16(p as *const i16);
+    }
+
+    #[inline(always)]
+    fn prefetch_i16(p: *const i16) {
         #[cfg(target_arch = "x86_64")]
         unsafe {
             use std::arch::x86_64::*;
@@ -560,23 +651,39 @@ impl SharedHist {
         let stm = pos.stm;
         Self::prefetch_line(self.pawn_corr(pos.by_type[QUEEN] != 0, stm, pos.pawn_key));
         Self::prefetch_line(self.minor_corr(stm, pos.minor_key));
+        Self::prefetch_line(self.major_corr(stm, pos.major_key));
+        Self::prefetch_line(self.kp_corr(stm, kp_key(pos)));
         Self::prefetch_line(self.nonpawn_corr(WHITE, stm, pos.nonpawn_key[WHITE]));
         Self::prefetch_line(self.nonpawn_corr(BLACK, stm, pos.nonpawn_key[BLACK]));
     }
 
     #[inline(always)]
+    fn bundle(&self, stm: usize, key: u64) -> &CorrBundle {
+        let idx = stm * self.corr_size + (key as usize & (self.corr_size - 1));
+        debug_assert!(idx < self.corr.len());
+        // SAFETY: `stm < 2` and `self.corr.len() == 2 * self.corr_size`.
+        unsafe { self.corr.get_unchecked(idx) }
+    }
+
+    #[inline(always)]
     fn pawn_corr(&self, queens: bool, stm: usize, key: u64) -> &AtomicI16 {
-        // Split by whether any queen is on the board (Stockfish): a pawn
-        // structure is worth something different with and without queens.
-        &self.pawn_corr[(2 * queens as usize + stm) * self.corr_size + (key as usize & (self.corr_size - 1))]
+        &self.bundle(stm, key).pawn[queens as usize]
     }
     #[inline(always)]
     fn minor_corr(&self, stm: usize, key: u64) -> &AtomicI16 {
-        &self.minor_corr[stm * self.corr_size + (key as usize & (self.corr_size - 1))]
+        &self.bundle(stm, key).minor
+    }
+    #[inline(always)]
+    fn major_corr(&self, stm: usize, key: u64) -> &AtomicI16 {
+        &self.bundle(stm, key).major
+    }
+    #[inline(always)]
+    fn kp_corr(&self, stm: usize, key: u64) -> &AtomicI16 {
+        &self.bundle(stm, key).kp
     }
     #[inline(always)]
     fn nonpawn_corr(&self, color: usize, stm: usize, key: u64) -> &AtomicI16 {
-        &self.nonpawn_corr[(color * 2 + stm) * self.corr_size + (key as usize & (self.corr_size - 1))]
+        &self.bundle(stm, key).nonpawn[color]
     }
 }
 
@@ -1184,6 +1291,7 @@ impl Searcher {
                     cutoff_cnt: 0,
                     reduction: 0,
                     stat_score: 0,
+                    follow_pv: false,
                     tt_pv: false,
                     prior_nmp_fail_high: 0,
                     cont_block: 0,
@@ -1507,6 +1615,8 @@ impl Searcher {
         let h = &*self.hist;
         let pcv = ld(h.pawn_corr(pos.by_type[QUEEN] != 0, stm, pos.pawn_key));
         let micv = ld(h.minor_corr(stm, pos.minor_key));
+        let macv = ld(h.major_corr(stm, pos.major_key));
+        let kpcv = ld(h.kp_corr(stm, kp_key(pos)));
         let wnp = ld(h.nonpawn_corr(WHITE, stm, pos.nonpawn_key[WHITE]));
         let bnp = ld(h.nonpawn_corr(BLACK, stm, pos.nonpawn_key[BLACK]));
         // A null move or a ply before the root reads Stockfish's sentinel row
@@ -1515,11 +1625,16 @@ impl Searcher {
         let cntcv = if ply >= 1 && self.ss[ply - 1].cont != NO_CONT {
             let to = self.ss[ply - 1].cont & 1023;
             let cont = |back: usize| -> i32 { self.cont_corr[self.cont_corr_row(ply, back) & 1023][to] as i32 };
-            8335 * cont(2) + 8337 * cont(4) + 6237 * cont(6)
+            tune::T_CorrCont2.get() * cont(2) + 8337 * cont(4) + 6237 * cont(6)
         } else {
             76511
         };
-        14120 * pcv + 9650 * micv + 12401 * (wnp + bnp) + cntcv
+        tune::T_CorrPawn.get() * pcv
+            + tune::T_CorrMinor.get() * micv
+            + tune::T_CorrMajor.get() * macv
+            + tune::T_CorrKp.get() * kpcv
+            + tune::T_CorrNonPawn.get() * (wnp + bnp)
+            + cntcv
     }
 
     /// Stockfish-style correction update with `bonus` in [-256, 256].
@@ -1529,6 +1644,8 @@ impl Searcher {
         let h = &*self.hist;
         hist_update_at(h.pawn_corr(pos.by_type[QUEEN] != 0, stm, pos.pawn_key), bonus, SF_CORR_LIMIT);
         hist_update_at(h.minor_corr(stm, pos.minor_key), bonus * 144 / 128, SF_CORR_LIMIT);
+        hist_update_at(h.major_corr(stm, pos.major_key), bonus * 144 / 128, SF_CORR_LIMIT);
+        hist_update_at(h.kp_corr(stm, kp_key(pos)), bonus, SF_CORR_LIMIT);
         hist_update_at(h.nonpawn_corr(WHITE, stm, pos.nonpawn_key[WHITE]), bonus * 179 / 128, SF_CORR_LIMIT);
         hist_update_at(h.nonpawn_corr(BLACK, stm, pos.nonpawn_key[BLACK]), bonus * 179 / 128, SF_CORR_LIMIT);
         if ply >= 1 && self.ss[ply - 1].cont != NO_CONT {
@@ -1714,8 +1831,16 @@ impl Searcher {
     #[inline(always)]
     fn make(&mut self, ply: usize, m: Move) {
         let pc = self.pos[ply].board[m.from()] as usize;
+        let cont_idx = pc * 64 + m.to();
+        if SF_CORRECTION {
+            let to_cont = cont_idx & 1023;
+            for back in [1usize, 3, 5] {
+                let r = self.cont_corr_row(ply, back) & 1023;
+                SharedHist::prefetch_i16(&self.cont_corr[r][to_cont]);
+            }
+        }
         self.ss[ply].mv = m;
-        self.ss[ply].cont = pc * 64 + m.to();
+        self.ss[ply].cont = cont_idx;
         self.ss[ply].cont_block = 2 * self.pos[ply].in_check() as usize + m.is_capture_stage() as usize;
         self.pos[ply + 1] = self.pos[ply].make(m);
         let key = self.pos[ply + 1].key;
@@ -2130,6 +2255,10 @@ impl Searcher {
         unsafe { &mut *ssp }.stat_score = 0;
         unsafe { &mut *ssp }.move_count = 0;
         unsafe { &mut *ssp.wrapping_add(1) }.prior_nmp_fail_high = 0;
+        unsafe { &mut *ssp }.follow_pv = root
+            || (unsafe { &mut *ssp.wrapping_sub(1) }.follow_pv
+                && ply - 1 < self.best_pv.len()
+                && unsafe { &mut *ssp.wrapping_sub(1) }.mv == self.best_pv[ply - 1]);
 
         let excluded = unsafe { &mut *ssp }.excluded;
         // Esper's old check extension; Stockfish has none.
@@ -2364,7 +2493,8 @@ impl Searcher {
             // Null move pruning
             let nmp_ok = if SF_NMP {
                 cut_node
-                    && static_eval + 50 * unsafe { &mut *ssp }.prior_nmp_fail_high >= beta - 13 * depth - 46 * improving as i32 + 390
+                    && static_eval + 50 * unsafe { &mut *ssp }.prior_nmp_fail_high
+                        >= beta - 14 * depth - 46 * improving as i32 + tune::T_NmpBase.get()
                     && beta >= -2028
             } else {
                 !pv_node && depth >= 3 && eval >= beta && beta > -MATE_BOUND
@@ -2407,18 +2537,21 @@ impl Searcher {
                         unsafe { &mut *ssp }.prior_nmp_fail_high += 1;
                         return v;
                     }
+                } else if v < beta && v >= beta - 57 && depth >= 2 {
+                    // Near-miss null move: a real move is likely to hold beta (Stockfish 96b1f64).
+                    depth -= 1;
                 }
             }
 
             improving |= static_eval >= beta;
 
             // Internal iterative reduction
-            if !all_node && depth >= 6 && tt_move.is_none() && prior_reduction <= 3 {
+            if !unsafe { &mut *ssp }.follow_pv && !all_node && depth >= 6 && tt_move.is_none() {
                 depth -= 1;
             }
 
             // ProbCut: a capture that beats beta by a margin at reduced depth
-            let pc_beta = beta + 242 - 66 * improving as i32;
+            let pc_beta = beta + tune::T_ProbCutMargin.get() - 66 * improving as i32;
             if depth >= 3 && beta.abs() < MATE_BOUND && !(tt_score != NONE && tt_score < pc_beta) {
                 // Stockfish's threshold is in its units of 208 per pawn.
                 let see_margin = pc_beta - static_eval;
@@ -2600,14 +2733,14 @@ impl Searcher {
                     if !self.stalemate_sac(&pos, m, alpha) && !pos.see_ge(m, -margin) {
                         continue;
                     }
-                } else {
+                } else if !unsafe { &mut *ssp }.follow_pv || !pv_node {
                     let pawn_idx = self.pawn_hist_base(&pos) + idx;
                     let mut history = (961 * ld(unsafe { &(&*c1)[idx & 1023] })
                         + 923 * ld(unsafe { &(&*c2)[idx & 1023] })
                         + 1012 * ld(&self.hist.pawn_hist[pawn_idx]))
                         / 1024;
                     // Continuation-history pruning
-                    if history < -4346 * depth {
+                    if history < -tune::T_HistPruneMult.get() * depth {
                         continue;
                     }
                     history += 69 * self.butterfly[pos.stm][m.from_to()] as i32 / 32;
@@ -2624,7 +2757,7 @@ impl Searcher {
                         continue;
                     }
                     lmr_depth = lmr_depth.max(0);
-                    if !pos.see_ge(m, -25 * lmr_depth * lmr_depth) {
+                    if !pos.see_ge(m, -tune::T_QuietSeeMult.get() * lmr_depth * lmr_depth) {
                         continue;
                     }
                 }
@@ -2654,7 +2787,7 @@ impl Searcher {
                 && !(SF_SHUFFLING && self.is_shuffling(ply, m))
                 && !self.seek_mate
             {
-                let margin = (tune::T_SingularMargin.get() + 66 * (tt_pv && !pv_node) as i32) * depth / 63;
+                let margin = (tune::T_SingularMargin.get() * depth + 970 * (tt_pv && !pv_node) as i32 * depth) / 1024;
                 let s_beta = tt_score - margin;
                 unsafe { &mut *ssp }.excluded = m;
                 let v = self.search::<false>(ply, s_beta - 1, s_beta, (depth - 1) / 2, cut_node);
@@ -2687,10 +2820,8 @@ impl Searcher {
                         self.update_correction_sf(ply, 1098 * bonus / 1024);
                     }
                     return v;
-                } else if tt_score >= beta {
+                } else if tt_score >= beta || cut_node {
                     ext = -3;
-                } else if cut_node {
-                    ext = -2;
                 }
             }
 
@@ -2723,12 +2854,12 @@ impl Searcher {
             // Late move reductions
             if lmr_adjust {
                 if tt_pv {
-                    r -= 3188
+                    r -= tune::T_LmrTtPv.get()
                         + pv_node as i32 * 986
                         + (tt_score != NONE && tt_score > alpha) as i32 * 889
                         + (tt_depth >= depth) as i32 * (834 + cut_node as i32 * 933);
                 }
-                r += 696;
+                r += tune::T_LmrBase.get();
                 r -= move_count * 70;
                 r -= corr_raw.abs() / 25622;
                 if cut_node {
@@ -2743,7 +2874,7 @@ impl Searcher {
                 } else if m == tt_move {
                     r -= 1909;
                 }
-                r -= stat_score * 429 / 4096;
+                r -= stat_score * tune::T_LmrStatMult.get() / 4096;
                 if !capture && alpha.abs() < MATE_BOUND {
                     r += 3 * (alpha - eval).clamp(-64, 96);
                 }
@@ -3164,6 +3295,14 @@ impl Searcher {
                 break;
             }
             lines.sort_by_key(|l| -l.score);
+            // Do not forget a previously found shorter mate (Stockfish search.cpp:520-562).
+            let forgotten_mate = self.completed_depth > 0
+                && self.best_score.abs() >= MATE_IN_MAX
+                && lines[0].score.abs() < self.best_score.abs();
+            if forgotten_mate && !self.best_pv.is_empty() {
+                lines[0].score = self.best_score;
+                lines[0].pv = self.best_pv.clone();
+            }
             prev_lines = lines.iter().map(|l| l.pv[0]).collect();
             for (i, l) in lines.iter().enumerate() {
                 prev_scores[i] = l.score;
@@ -3232,7 +3371,10 @@ impl Searcher {
                 // begun late overruns the budget: start it only with room to finish.
                 let stop_limit = if SF_TIME_MANAGEMENT { total * (NEXT_PASS_ROOM + (1.0 - NEXT_PASS_ROOM) * self.tm_relax) } else if self.iter_unstable { total } else { total * 0.65 };
                 let forced_done = root_moves.len() == 1 && !pondering && (!self.limits.ponder_option || depth >= 6);
+                let proven_mate = lines[multipv - 1].score >= MATE_IN_MAX
+                    && depth >= (MATE - lines[multipv - 1].score) + 4;
                 if forced_done
+                    || proven_mate
                     || elapsed > stop_limit.min(self.hard_ms as f64)
                     || lines[multipv - 1].score >= MATE - 3
                     || lines[0].score == -(MATE - 2)

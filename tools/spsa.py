@@ -70,7 +70,7 @@ def random_opening(rng, plies=8):
             return b.fen()
 
 
-def play_game(engine_path, fen, white_opts, black_opts, movetime):
+def play_game(engine_path, fen, white_opts, black_opts, movetime, tc=None, nodes=None):
     es = []
     try:
         for opts in (white_opts, black_opts):
@@ -80,9 +80,50 @@ def play_game(engine_path, fen, white_opts, black_opts, movetime):
             cfg.update(opts)
             e.configure(cfg)
         b = chess.Board(fen)
+        clocks = [tc[0], tc[0]] if tc else None
+        inc = tc[1] if tc else 0.0
+        win_streak = [0, 0]
+        draw_streak = 0
         while not b.is_game_over(claim_draw=True) and ply_of(b) < 300:
-            r = es[0 if b.turn else 1].play(b, chess.engine.Limit(time=movetime))
+            side = 0 if b.turn else 1
+            if nodes:
+                lim = chess.engine.Limit(nodes=nodes)
+            elif clocks is not None:
+                lim = chess.engine.Limit(
+                    white_clock=max(0.01, clocks[0]),
+                    black_clock=max(0.01, clocks[1]),
+                    white_inc=inc,
+                    black_inc=inc,
+                )
+            else:
+                lim = chess.engine.Limit(time=movetime)
+            t0 = time.monotonic()
+            r = es[side].play(b, lim, info=chess.engine.INFO_SCORE)
+            dt = time.monotonic() - t0
+            if clocks is not None:
+                clocks[side] -= dt
+                if clocks[side] < -0.1:
+                    return 0.0 if side == 0 else 1.0
+                clocks[side] += inc
             b.push(r.move)
+            sc = r.info.get("score")
+            if sc is not None:
+                cp = sc.white().score(mate_score=10000)
+                if cp is not None:
+                    if abs(cp) >= 600:
+                        winner = 0 if cp > 0 else 1
+                        win_streak[winner] += 1
+                        win_streak[1 - winner] = 0
+                        if win_streak[winner] >= 6:
+                            return 1.0 if winner == 0 else 0.0
+                    else:
+                        win_streak = [0, 0]
+                    if ply_of(b) >= 80 and abs(cp) <= 10:
+                        draw_streak += 1
+                        if draw_streak >= 10:
+                            return 0.5
+                    else:
+                        draw_streak = 0
         return {"1-0": 1.0, "0-1": 0.0}.get(b.result(claim_draw=True), 0.5)
     finally:
         for e in es:
@@ -92,11 +133,20 @@ def play_game(engine_path, fen, white_opts, black_opts, movetime):
                 pass
 
 
-def play_pair(engine_path, fen, plus, minus, movetime):
+def play_pair(engine_path, fen, plus, minus, movetime, tc=None, nodes=None):
     """Returns theta+'s score over the pair, in [0, 2]."""
-    s1 = play_game(engine_path, fen, plus, minus, movetime)
-    s2 = 1 - play_game(engine_path, fen, minus, plus, movetime)
+    s1 = play_game(engine_path, fen, plus, minus, movetime, tc=tc, nodes=nodes)
+    s2 = 1 - play_game(engine_path, fen, minus, plus, movetime, tc=tc, nodes=nodes)
     return s1 + s2
+
+
+def parse_tc(spec):
+    if not spec:
+        return None
+    parts = spec.split("+")
+    base = float(parts[0])
+    inc = float(parts[1]) if len(parts) > 1 else 0.0
+    return (base, inc)
 
 
 def main():
@@ -107,6 +157,9 @@ def main():
     ap.add_argument("--pairs", type=int, default=8, help="game pairs per iteration")
     ap.add_argument("--concurrency", type=int, default=8)
     ap.add_argument("--movetime", type=float, default=0.1)
+    ap.add_argument("--tc", default="", help="base+increment in seconds (overrides --movetime)")
+    ap.add_argument("--nodes", type=int, default=0, help="fixed nodes per move (overrides --movetime/--tc)")
+    ap.add_argument("--openings", default="", help="file with one FEN per line")
     ap.add_argument("--params", default="", help="comma-separated subset of tunables")
     ap.add_argument("--c-frac", type=float, default=0.10,
                     help="final perturbation as a fraction of each parameter's range")
@@ -114,6 +167,9 @@ def main():
                     help="final step per unit result, as a fraction of c_end")
     ap.add_argument("--seed", type=int, default=1)
     args = ap.parse_args()
+    tc = parse_tc(args.tc)
+    nodes = args.nodes or None
+    opening_book = [l.strip() for l in open(args.openings) if l.strip()] if args.openings else None
 
     tun = uci_tunables(args.engine)
     names = [n for n in args.params.split(",") if n] or list(tun)
@@ -151,10 +207,10 @@ def main():
         plus = {n: int(round(clamp(n, theta[n] + ck[n] * delta[n]))) for n in names}
         minus = {n: int(round(clamp(n, theta[n] - ck[n] * delta[n]))) for n in names}
 
-        fens = [random_opening(rng) for _ in range(args.pairs)]
+        fens = [rng.choice(opening_book) if opening_book else random_opening(rng) for _ in range(args.pairs)]
         t0 = time.time()
         with ThreadPoolExecutor(args.concurrency) as ex:
-            scores = list(ex.map(lambda f: play_pair(args.engine, f, plus, minus, args.movetime), fens))
+            scores = list(ex.map(lambda f: play_pair(args.engine, f, plus, minus, args.movetime, tc=tc, nodes=nodes), fens))
         games = 2 * args.pairs
         # result in [-1, 1]: +1 means theta+ won every game
         result = (sum(scores) - args.pairs) / args.pairs
