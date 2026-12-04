@@ -150,6 +150,10 @@ pub struct Shared {
     pub increase_depth: PaddedAtomicBool,
     /// Time is up but the engine is pondering: stop as soon as the ponder hits.
     pub stop_on_ponderhit: PaddedAtomicBool,
+    /// The `Telemetry` option: the main thread reports search internals.
+    pub telemetry: PaddedAtomicBool,
+    /// Each thread's completed depth (for telemetry).
+    pub depths: Vec<PaddedAtomicU64>,
 }
 
 impl Shared {
@@ -162,6 +166,8 @@ impl Shared {
             best_move_changes: PaddedAtomicU64(AtomicU64::new(0)),
             increase_depth: PaddedAtomicBool(AtomicBool::new(true)),
             stop_on_ponderhit: PaddedAtomicBool(AtomicBool::new(false)),
+            telemetry: PaddedAtomicBool(AtomicBool::new(false)),
+            depths: (0..1024).map(|_| PaddedAtomicU64(AtomicU64::new(0))).collect(),
         }
     }
     pub fn total_tb_hits(&self, threads: usize) -> u64 {
@@ -341,6 +347,11 @@ pub struct Searcher {
     hard_ms: u64,
     /// 0 when the tight per-move limits apply in full, 1 when Stockfish's own do.
     tm_relax: f64,
+    /// Telemetry: when the last line went out (ms into the search), and the
+    /// time manager's latest target and factors (target, falling, reduction,
+    /// instability, effort, best-move changes).
+    telem_last: u64,
+    telem_tm: Option<[f64; 6]>,
     pub silent: bool,
     pub show_wdl: bool,
     pub contempt: i32,
@@ -1342,6 +1353,8 @@ impl Searcher {
             soft_ms: u64::MAX,
             hard_ms: u64::MAX,
             tm_relax: 0.0,
+            telem_last: 0,
+            telem_tm: None,
             silent: false,
             show_wdl: false,
             contempt: 0,
@@ -1424,6 +1437,9 @@ impl Searcher {
         self.soft_ms = u64::MAX;
         self.hard_ms = u64::MAX;
         self.tm_relax = 0.0;
+        self.telem_last = 0;
+        self.telem_tm = None;
+        self.shared.depths[self.id].0.store(0, Relaxed);
         self.time_managed = false;
         self.soft_deadline = u64::MAX;
         self.movetime = limits.movetime.map(|mt| mt.saturating_sub(overhead).max(1));
@@ -1994,7 +2010,16 @@ impl Searcher {
             self.stopped = true;
             return;
         }
-        if self.id != 0 || self.shared.pondering.0.load(Relaxed) {
+        if self.id != 0 {
+            return;
+        }
+        if self.shared.telemetry.0.load(Relaxed) && !self.silent {
+            let ms = self.start.elapsed().as_millis() as u64;
+            if ms >= self.telem_last + 100 {
+                self.print_telemetry("tick", ms);
+            }
+        }
+        if self.shared.pondering.0.load(Relaxed) {
             return;
         }
         let elapsed = self.start.elapsed().as_millis() as u64;
@@ -2669,6 +2694,15 @@ impl Searcher {
                 continue;
             }
             move_count += 1;
+            // As Stockfish: after 3 s, report the root move being searched.
+            if root && self.id == 0 && !self.silent && self.start.elapsed().as_millis() > 3000 {
+                println!(
+                    "info depth {} currmove {} currmovenumber {}",
+                    self.root_depth,
+                    pos.move_to_uci(m),
+                    move_count as usize + self.pv_idx
+                );
+            }
             // Set before the singular search, which overwrites it (as in Stockfish).
             unsafe { &mut *ssp }.move_count = move_count;
             let capture = m.is_capture_stage();
@@ -3127,6 +3161,72 @@ impl Searcher {
         );
     }
 
+    /// One `info string esper telemetry {json}` line (the `Telemetry` option).
+    /// `kind` is "tick" for the periodic report, "iter" after an iteration.
+    fn print_telemetry(&mut self, kind: &str, ms: u64) {
+        use std::fmt::Write;
+        self.telem_last = ms;
+        let nodes = self.shared.total_nodes(self.threads).max(self.nodes);
+        let mut s = String::with_capacity(1024);
+        let _ = write!(
+            s,
+            "info string esper telemetry {{\"v\":1,\"kind\":\"{kind}\",\"t\":{ms},\"nodes\":{nodes},\"nps\":{},\"depth\":{},\"seldepth\":{},\"hashfull\":{},\"pondering\":{}",
+            nodes * 1000 / ms.max(1),
+            self.completed_depth,
+            self.seldepth,
+            self.tt.hashfull(),
+            self.shared.pondering.0.load(Relaxed),
+        );
+        s.push_str(",\"threads\":[");
+        for i in 0..self.threads {
+            if i > 0 {
+                s.push(',');
+            }
+            let d = if i == self.id { self.completed_depth as u64 } else { self.shared.depths[i].0.load(Relaxed) };
+            let _ = write!(s, "{d}");
+        }
+        s.push(']');
+        if self.best_move.is_none() {
+            s.push_str(",\"best\":null");
+        } else {
+            let _ = write!(s, ",\"best\":\"{}\"", self.pos[0].move_to_uci(self.best_move));
+        }
+        let mut order: Vec<usize> = (0..self.root_stats.len()).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(self.root_stats[i].effort));
+        let total = self.nodes.max(1) as f64;
+        s.push_str(",\"root\":[");
+        for (k, &i) in order.iter().take(12).enumerate() {
+            let r = &self.root_stats[i];
+            if k > 0 {
+                s.push(',');
+            }
+            let score = if r.score > -INF { r.score } else { r.prev_score };
+            let _ = write!(s, "{{\"m\":\"{}\",\"e\":{:.4},\"s\":", self.pos[0].move_to_uci(r.mv), r.effort as f64 / total);
+            if score > -INF {
+                let _ = write!(s, "\"{}\"}}", score_to_uci(score));
+            } else {
+                s.push_str("null}");
+            }
+        }
+        s.push(']');
+        if self.time_managed {
+            let _ = write!(s, ",\"tm\":{{\"soft\":{},\"hard\":{}", self.soft_ms, self.hard_ms);
+            match self.telem_tm {
+                Some([target, falling, reduction, instability, effort, bmc]) => {
+                    let _ = write!(
+                        s,
+                        ",\"target\":{target:.0},\"falling\":{falling:.3},\"reduction\":{reduction:.3},\"instability\":{instability:.3},\"effort\":{effort:.3},\"bmc\":{bmc:.2}}}"
+                    );
+                }
+                None => s.push_str(",\"target\":null,\"falling\":null,\"reduction\":null,\"instability\":null,\"effort\":null,\"bmc\":null}"),
+            }
+        } else {
+            s.push_str(",\"tm\":null");
+        }
+        s.push('}');
+        println!("{s}");
+    }
+
     fn root_stat(&self, m: Move) -> (i32, i64, u64) {
         self.root_stats.iter().find(|r| r.mv == m).map_or((-INF, MSS_NONE, 0), |r| (r.avg, r.mss, r.effort))
     }
@@ -3299,6 +3399,7 @@ impl Searcher {
                 prev_scores[i] = l.score;
             }
             self.completed_depth = depth;
+            self.shared.depths[self.id].0.store(depth as u64, Relaxed);
             self.best_move = lines[0].pv[0];
             self.ponder_move = lines[0].pv.get(1).copied().unwrap_or(Move::NONE);
             self.best_score = lines[0].score;
@@ -3357,6 +3458,7 @@ impl Searcher {
                     "depth {depth} falling {falling:.2} reduction {reduction:.2} instability {instability:.2} effort {:.0}k/{high_effort:.2} total {total:.0}",
                     effort / 1000.0
                 );
+                self.telem_tm = Some([total, falling, reduction, instability, high_effort, tot_changes]);
                 let elapsed = self.start.elapsed().as_millis() as f64;
                 // The next pass costs about as much as everything so far, so one
                 // begun late overruns the budget: start it only with room to finish.
@@ -3378,6 +3480,10 @@ impl Searcher {
                 } else {
                     self.shared.increase_depth.0.store(pondering || elapsed <= total * 0.5, Relaxed);
                 }
+            }
+            if self.shared.telemetry.0.load(Relaxed) && !self.silent {
+                let ms = self.start.elapsed().as_millis() as u64;
+                self.print_telemetry("iter", ms);
             }
             iter_values[iter_idx] = best;
             iter_idx = (iter_idx + 1) & 3;

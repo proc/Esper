@@ -697,6 +697,7 @@ impl Engine {
             }
             "auto move overhead" => self.auto_overhead = value.trim().eq_ignore_ascii_case("true"),
             "uci_showwdl" => self.show_wdl = value.trim().eq_ignore_ascii_case("true"),
+            "telemetry" => self.shared.telemetry.0.store(value.trim().eq_ignore_ascii_case("true"), Relaxed),
             "uci_chess960" => CHESS960.store(value.trim().eq_ignore_ascii_case("true"), Relaxed),
             "contempt" => {
                 if let Ok(n) = value.parse::<i32>() {
@@ -1124,6 +1125,7 @@ impl Engine {
                 println!("option name Auto Move Overhead type check default true");
                 println!("option name Ponder type check default false");
                 println!("option name UCI_ShowWDL type check default false");
+                println!("option name Telemetry type check default false");
                 println!("option name UCI_Chess960 type check default false");
                 println!("option name Contempt type spin default 0 min -100 max 100");
                 println!("option name ExperienceFile type string default esper.exp");
