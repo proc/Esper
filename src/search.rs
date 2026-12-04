@@ -394,6 +394,41 @@ pub struct Searcher {
     best_seldepth: usize,
 }
 
+/// Dynamic contempt (in internal eval units) for practical bullet/blitz play.
+/// Scales a base contempt (default 20 cp when `base_cp == 0`) by:
+/// - remaining non-pawn material (tapers to 0 in stripped endgames),
+/// - previous search score (fades to 0 when worse than -150 cp so we take draws),
+/// - clock advantage (boosts when ahead vs a low opponent clock; drops to 0 in
+///   zero-increment sub-5s scrambles to avoid flagging).
+pub fn dynamic_contempt(pos: &Position, limits: &Limits, prev_score: i32, base_cp: i32) -> i32 {
+    let base = if base_cp == 0 { 20.0 } else { base_cp as f64 };
+    let nonpawn = 3 * popcount(pos.by_type[KNIGHT] | pos.by_type[BISHOP])
+        + 5 * popcount(pos.by_type[ROOK])
+        + 9 * popcount(pos.by_type[QUEEN]);
+    let phase = (nonpawn as f64 / 62.0).clamp(0.0, 1.0);
+    let score_scale = if prev_score == NONE || prev_score.abs() >= MATE_BOUND {
+        1.0
+    } else {
+        let score_cp = prev_score * 100 / NORMALIZE_PAWN;
+        ((score_cp + 150) as f64 / 100.0).clamp(0.0, 1.0)
+    };
+    let us = pos.stm;
+    let (mut clock_bonus_cp, mut clock_mult) = (0.0, 1.0);
+    if let (Some(my_t), Some(op_t)) = (limits.time[us], limits.time[us ^ 1]) {
+        let my_inc = limits.inc[us];
+        if my_inc == 0 && my_t < 5_000 {
+            clock_mult = 0.0;
+        } else if my_t * 10 < op_t * 6 {
+            clock_mult = 0.35;
+        } else if my_t * 10 > op_t * 13 && op_t < 30_000 {
+            let ratio = ((my_t as f64 / op_t.max(1) as f64) - 1.3).clamp(0.0, 1.5);
+            clock_bonus_cp = 10.0 * ratio;
+        }
+    }
+    let cp = ((base + clock_bonus_cp) * phase * score_scale * clock_mult).round() as i32;
+    cp.clamp(-100, 100) * NORMALIZE_PAWN / 100
+}
+
 /// Linear interpolation of `x` from [x0, x1] to [y0, y1] (not clamped).
 #[inline]
 fn interpolate(x: f64, x0: f64, x1: f64, y0: f64, y1: f64) -> f64 {
@@ -1541,8 +1576,22 @@ impl Searcher {
                     let advantage = (t - theirs) / (1.0 + t + theirs);
                     opt_scale *= 1.0 + 0.9 * advantage.min(0.0);
                 }
+                opt_scale *= tune::T_TimeOptScale.get() as f64 / 1000.0;
+                // Zero-increment bullet/blitz guard: Stockfish's curve assumes
+                // increment, so trim planned time slightly and cap single-move
+                // spikes when inc == 0 to avoid sub-5s scrambles and flag losses.
+                let zero_inc = inc == 0.0 && limits.movestogo.is_none();
+                if zero_inc && t < 180_000.0 {
+                    let z_scale = interpolate(t, 5_000.0, 180_000.0, 0.78, 0.94).clamp(0.75, 0.94);
+                    opt_scale *= z_scale;
+                }
                 let mut soft = (opt_scale * time_left).max(1.0);
+                let max_scale = max_scale * (tune::T_TimeMaxScale.get() as f64 / 1000.0);
                 let mut hard = soft.max((0.8097 * t - overhead).min(max_scale * soft));
+                if zero_inc && t < 60_000.0 {
+                    let cap_share = if t < 5_000.0 { 0.08 } else { 0.15 };
+                    hard = hard.min((cap_share * t).max(soft));
+                }
                 // Stockfish lets one move run to almost seven times its planned
                 // time, which can be a quarter of the clock. Short of time and
                 // without a move count to reach, no single move is worth that:
@@ -3565,7 +3614,13 @@ impl Searcher {
                 let instab_w = tune::T_TimeInstability.get() as f64 / 1000.0;
                 let instability = (1.077 + instab_w * tot_changes / self.threads as f64).min(2.5);
                 let effort = (self.root_stat(self.best_move).2 * 100000 / self.nodes.max(1)) as f64;
-                let high_effort = interpolate(effort, 75800.0, 104510.0, 0.969, 0.714).clamp(0.693, 0.838);
+                let mut high_effort = interpolate(effort, 75800.0, 104510.0, 0.969, 0.714).clamp(0.693, 0.838);
+                // Obvious-move fast exit for bullet/blitz: when one move takes >=92%
+                // of root nodes and has been completely stable with non-falling eval,
+                // bank the extra clock for critical middlegame positions.
+                if effort >= 92000.0 && depth - last_best_depth >= 6 && tot_changes < 0.05 && falling <= 1.05 {
+                    high_effort = high_effort.min(0.55);
+                }
                 let mut total = self.soft_ms as f64 * falling * reduction * instability * high_effort;
                 if root_moves.len() == 1 {
                     // A forced move needs no thought, only a reply to ponder on.

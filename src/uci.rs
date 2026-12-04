@@ -163,6 +163,7 @@ pub struct Engine {
     lag: Arc<Mutex<LagMeter>>,
     show_wdl: bool,
     contempt: i32,
+    dynamic_contempt: bool,
     exp: Arc<Mutex<Experience>>,
     exp_file: String,
     exp_write: bool,
@@ -394,6 +395,7 @@ impl Engine {
             lag: Arc::new(Mutex::new(LagMeter::default())),
             show_wdl: false,
             contempt: 0,
+            dynamic_contempt: false,
             exp: Arc::new(Mutex::new(Experience::empty())),
             exp_file: "esper.exp".to_string(),
             exp_write: false,
@@ -624,8 +626,15 @@ impl Engine {
         self.cancel.store(false, Relaxed);
         self.shared.stop.0.store(false, Relaxed);
         self.shared.pondering.0.store(limits.ponder, Relaxed);
+        let pool = self.pool.take().unwrap();
+        let contempt = if self.dynamic_contempt {
+            let prev = if pool.main.completed_depth > 0 { pool.main.avg_score } else { 0 };
+            search::dynamic_contempt(&self.pos, &limits, prev, self.contempt)
+        } else {
+            self.contempt * search::NORMALIZE_PAWN / 100
+        };
         let task = Box::new(SearchTask {
-            pool: self.pool.take().unwrap(),
+            pool,
             pos: self.pos,
             keys: self.keys.clone(),
             limits,
@@ -634,7 +643,7 @@ impl Engine {
             lag: self.lag.clone(),
             tb_cfg: self.tb,
             show_wdl: self.show_wdl,
-            contempt: self.contempt * search::NORMALIZE_PAWN / 100,
+            contempt,
             exp: self.exp.clone(),
             exp_file: self.exp_file.clone(),
             exp_write: self.exp_write,
@@ -704,6 +713,7 @@ impl Engine {
                     self.contempt = n.clamp(-100, 100);
                 }
             }
+            "dynamic contempt" => self.dynamic_contempt = value.trim().eq_ignore_ascii_case("true"),
             "experiencefile" => {
                 let v = value.trim();
                 self.exp_file = if v.is_empty() || v == "<empty>" { String::new() } else { v.to_string() };
@@ -1128,6 +1138,7 @@ impl Engine {
                 println!("option name Telemetry type check default false");
                 println!("option name UCI_Chess960 type check default false");
                 println!("option name Contempt type spin default 0 min -100 max 100");
+                println!("option name Dynamic Contempt type check default false");
                 println!("option name ExperienceFile type string default esper.exp");
                 println!("option name ExperienceWrite type check default false");
                 println!("option name EvalFile type string default <embedded>");

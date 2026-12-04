@@ -85,6 +85,8 @@ params! {
     T_CorrCont2 = 8936, 2000, 16000;
     T_TimeFalling = 229, 100, 400;
     T_TimeInstability = 2160, 1000, 3500;
+    T_TimeOptScale = 1000, 700, 1300;
+    T_TimeMaxScale = 1000, 700, 1300;
 }
 
 /// Set a parameter by its UCI name; returns false if there is none of that name.
