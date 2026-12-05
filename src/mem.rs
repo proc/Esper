@@ -10,6 +10,7 @@
 /// Whether large-page allocations are worth using on this platform.
 pub const ENABLED: bool = cfg!(target_os = "linux");
 
+#[cfg(unix)]
 const HUGE: usize = 2 * 1024 * 1024;
 
 /// A zero-filled, 2 MB-aligned anonymous mapping. Unmapped on drop.

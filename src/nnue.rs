@@ -66,6 +66,9 @@ struct ThreatLuts {
     pair_bb: [u64; 64],
 }
 
+/// A memory-mapped network file, unmapped on drop. Only Unix maps the file;
+/// elsewhere the network is read into memory and this is never built.
+#[cfg_attr(not(unix), allow(dead_code))]
 struct MmapBacking(*const u8, usize);
 unsafe impl Send for MmapBacking {}
 unsafe impl Sync for MmapBacking {}
