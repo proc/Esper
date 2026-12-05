@@ -13,7 +13,7 @@ use crate::tt::*;
 use std::sync::atomic::{AtomicBool, AtomicI16, AtomicU16, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use crate::clock::Instant;
 
 pub const MAX_PLY: usize = 246;
 pub const MATE: i32 = 32000;
@@ -392,6 +392,9 @@ pub struct Searcher {
     pub best_score: i32,
     best_pv: Vec<Move>,
     best_seldepth: usize,
+    /// Every MultiPV line of the last completed iteration, best first: move,
+    /// score and reply (main thread; read when playing at limited strength).
+    pub root_lines: Vec<(Move, i32, Move)>,
 }
 
 /// Dynamic contempt (in internal eval units) for practical bullet/blitz play.
@@ -1449,6 +1452,7 @@ impl Searcher {
             best_score: 0,
             best_pv: Vec::new(),
             best_seldepth: 0,
+            root_lines: Vec::new(),
         })
     }
 
@@ -1503,6 +1507,7 @@ impl Searcher {
         self.ponder_move = Move::NONE;
         self.best_score = 0;
         self.best_pv.clear();
+        self.root_lines.clear();
         self.root_nodes.fill(0);
         self.low_ply_hist.iter_mut().for_each(|a| a.fill(105));
         // Stockfish decays the move history at the start of every search.
@@ -3583,6 +3588,8 @@ impl Searcher {
             if !main {
                 continue;
             }
+            self.root_lines.clear();
+            self.root_lines.extend(lines.iter().map(|l| (l.pv[0], l.score, l.pv.get(1).copied().unwrap_or(Move::NONE))));
             for (i, l) in lines.iter().enumerate() {
                 self.print_info(depth, i, l, "");
             }

@@ -165,11 +165,8 @@ fn decode(pos: &Position, raw: u16, legal: &[Move]) -> Option<Move> {
 /// Small xorshift generator seeded from the clock; book choice only.
 fn random() -> u64 {
     use std::cell::Cell;
-    use std::time::{SystemTime, UNIX_EPOCH};
     thread_local! {
-        static STATE: Cell<u64> = Cell::new(
-            SystemTime::now().duration_since(UNIX_EPOCH).map_or(0x9E37_79B9_7F4A_7C15, |d| d.as_nanos() as u64) | 1
-        );
+        static STATE: Cell<u64> = Cell::new(crate::clock::seed());
     }
     STATE.with(|s| {
         let mut x = s.get();

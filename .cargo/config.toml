@@ -4,3 +4,10 @@
 # 2009), which the board code needs for a fast population count.
 [target.'cfg(target_arch = "x86_64")']
 rustflags = ["-C", "target-cpu=x86-64-v2"]
+
+# The WebAssembly module (see src/wasm.rs) is entered through its exported
+# functions, not a `main`. The search recurses deeply and needs more than the
+# default 1 MB stack. SIMD lets the compiler vectorise the evaluation; every
+# current browser and runtime has it.
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "link-arg=--no-entry", "-C", "link-arg=-zstack-size=16777216", "-C", "target-feature=+simd128"]

@@ -7,6 +7,7 @@ use std::ffi::CString;
 use std::os::raw::{c_char, c_uint};
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
+#[cfg(not(target_arch = "wasm32"))]
 extern "C" {
     fn tb_init(path: *const c_char) -> bool;
     #[allow(clippy::too_many_arguments)]
@@ -39,6 +40,40 @@ extern "C" {
     ) -> c_uint;
     static TB_LARGEST: c_uint;
 }
+
+/// The WebAssembly build has no tablebases: Fathom reads its files through the
+/// C library, which that target does not have. Nothing is ever found.
+#[cfg(target_arch = "wasm32")]
+mod absent {
+    use std::os::raw::{c_char, c_uint};
+    pub unsafe fn tb_init(_: *const c_char) -> bool {
+        false
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn tb_probe_wdl_impl(_: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: c_uint, _: bool) -> c_uint {
+        super::RESULT_FAILED
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn tb_probe_root_impl(
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: c_uint,
+        _: c_uint,
+        _: bool,
+        _: *mut c_uint,
+    ) -> c_uint {
+        super::RESULT_FAILED
+    }
+    pub static mut TB_LARGEST: c_uint = 0;
+}
+#[cfg(target_arch = "wasm32")]
+use absent::*;
 
 const RESULT_FAILED: u32 = 0xFFFF_FFFF;
 /// Largest piece count covered by the loaded tables (0 = none loaded).

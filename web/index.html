@@ -1,0 +1,39 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>Esper in WebAssembly</title>
+<style>
+  body { font: 14px/1.4 system-ui, sans-serif; max-width: 60rem; margin: 2rem auto; padding: 0 1rem; }
+  form { display: flex; gap: 0.5rem; }
+  input { flex: 1; font: inherit; padding: 0.4rem; }
+  button { font: inherit; padding: 0.4rem 0.8rem; }
+  pre { background: #f4f4f4; padding: 0.8rem; height: 28rem; overflow: auto; white-space: pre-wrap; }
+</style>
+<h1>Esper in WebAssembly</h1>
+<p>
+  A UCI console for the engine running in this page. It expects <code>esper.wasm</code> and a network,
+  <code>esper.esprnet</code>, next to this file. Try <code>go movetime 1000</code>.
+</p>
+<form id="form">
+  <input id="line" value="go movetime 1000" autocomplete="off" aria-label="UCI command" />
+  <button>Send</button>
+</form>
+<pre id="log" aria-live="polite"></pre>
+<script type="module">
+  const log = document.getElementById("log");
+  const show = (text) => {
+    log.textContent += text + "\n";
+    log.scrollTop = log.scrollHeight;
+  };
+  const esper = new Worker("worker.mjs", { type: "module" });
+  esper.onmessage = ({ data }) => show(data);
+  esper.postMessage({ wasm: "esper.wasm", network: "esper.esprnet" });
+  esper.postMessage("uci");
+  document.getElementById("form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    const line = document.getElementById("line").value.trim();
+    if (line) {
+      show("> " + line);
+      esper.postMessage(line);
+    }
+  });
+</script>

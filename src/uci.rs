@@ -6,6 +6,7 @@ use crate::movegen::{legal_moves, parse_move, parse_san, perft, to_san};
 use crate::nnue::{Network, NnueState, DEFAULT_NET_NAME};
 use crate::position::*;
 use crate::search::{self, Limits, Shared, ThreadPool};
+use crate::strength::{self, Strength};
 use crate::tb::{self, TbConfig};
 use crate::tt::{BOUND_EXACT, TT};
 use std::io::BufRead;
@@ -13,7 +14,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use crate::clock::Instant;
 
 const NAME: &str = concat!("Esper ", env!("CARGO_PKG_VERSION"));
 /// The "Win at Chess" tactical test suite (300 positions).
@@ -118,6 +119,8 @@ struct SearchTask {
     book: Option<(Move, Option<Move>)>,
     /// Set by `stop`: skip what is left of the book check.
     cancel: Arc<AtomicBool>,
+    /// Play below full strength (`UCI_LimitStrength`).
+    strength: Option<Strength>,
 }
 
 /// A book move is dropped when a short search scores it this much (centipawns)
@@ -151,6 +154,9 @@ pub struct Engine {
     pool: Option<ThreadPool>,
     coord: Arc<(Mutex<CoordState>, Condvar)>,
     coord_thread: Option<JoinHandle<()>>,
+    /// The WebAssembly build has no threads: the search runs inside `go`.
+    #[cfg(target_arch = "wasm32")]
+    inline: Box<dyn FnMut()>,
     pos: Position,
     keys: Vec<u64>,
     threads: usize,
@@ -182,6 +188,12 @@ pub struct Engine {
     cancel: Arc<AtomicBool>,
     /// The `Ponder` option (time management plans a little more when it is on).
     ponder_opt: bool,
+    /// `UCI_LimitStrength`: play at about `elo` instead of full strength.
+    limit_strength: bool,
+    /// `UCI_Elo`.
+    elo: i32,
+    /// Hidden `Strength Override` option ("depth noise"), for calibration.
+    strength_override: Option<Strength>,
 }
 
 pub fn load_default_network() -> Result<Network, String> {
@@ -210,13 +222,17 @@ impl Engine {
         let pos = Position::startpos();
         let coord = Arc::new((Mutex::new(CoordState { cmd: None, result: None, busy: false }), Condvar::new()));
         let coord_bg = coord.clone();
-        let coord_thread = std::thread::Builder::new()
-            .stack_size(SEARCH_STACK)
-            .spawn(move || loop {
+        // Carries out the searches it is sent, one at a time.
+        let coordinate = {
+            move || loop {
                 let cmd = {
                     let (lock, cv) = &*coord_bg;
                     let mut guard = lock.lock().unwrap();
                     while guard.cmd.is_none() {
+                        // Without threads this is called for each search, not left running.
+                        if cfg!(target_arch = "wasm32") {
+                            return;
+                        }
                         guard = cv.wait(guard).unwrap();
                     }
                     guard.cmd.take().unwrap()
@@ -242,6 +258,7 @@ impl Engine {
                             shared,
                             book,
                             cancel,
+                            strength,
                         } = *task;
                         // A book move is played only if a short search finds nothing
                         // clearly better: books built from game statistics hold blunders.
@@ -280,7 +297,14 @@ impl Engine {
                                 shared.stop.0.store(false, Relaxed);
                             }
                         }
-                        let mut root_tb = if !book_played && !silent && multipv == 1 && limits.searchmoves.is_empty() {
+                        // A weakened engine works its endgames out for itself.
+                        let strength = strength.filter(|_| !silent);
+                        let mut root_tb = if !book_played
+                            && !silent
+                            && multipv == 1
+                            && limits.searchmoves.is_empty()
+                            && strength.is_none()
+                        {
                             tb::probe_root(&pos, &tb_cfg)
                         } else {
                             None
@@ -334,18 +358,40 @@ impl Engine {
                                     }
                                 }
                             }
-                            let (best, ponder, _) = pool.run(
+                            if let Some(st) = &strength {
+                                let depth = st.search_depth();
+                                limits.depth = Some(limits.depth.map_or(depth, |d| d.min(depth)));
+                            }
+                            let (mut best, mut ponder, nodes) = pool.run(
                                 &pos,
                                 &keys,
                                 &limits,
-                                multipv,
+                                strength.map_or(multipv, |st| st.multipv()),
                                 overhead,
                                 tb_cfg,
-                                silent,
+                                silent || strength.is_some(),
                                 show_wdl,
                                 contempt,
                                 &shared,
                             );
+                            if let Some(st) = &strength {
+                                // The search ran silently: its lines are the engine's
+                                // private view. Report only the move it settles on.
+                                let lines = &pool.main.root_lines;
+                                if !lines.is_empty() {
+                                    let (mv, score, reply) = lines[st.pick(lines)];
+                                    (best, ponder) = (mv, reply);
+                                    let ms = limits.received.map_or(0, |t| t.elapsed().as_millis() as u64);
+                                    let reply =
+                                        if reply.is_none() { String::new() } else { format!(" {}", pos.move_to_uci(reply)) };
+                                    println!(
+                                        "info depth {} score {} nodes {nodes} time {ms} pv {}{reply}",
+                                        pool.main.completed_depth,
+                                        search::score_to_uci(score),
+                                        pos.move_to_uci(mv)
+                                    );
+                                }
+                            }
                             if !silent {
                                 if best.is_none() {
                                     println!(
@@ -360,7 +406,7 @@ impl Engine {
                                 }
                                 lag.lock().unwrap().on_bestmove();
                             }
-                            if exp_write && !silent && pool.main.completed_depth >= 6 && !best.is_none() {
+                            if exp_write && !silent && strength.is_none() && pool.main.completed_depth >= 6 && !best.is_none() {
                                 let target = if exp_file.is_empty() { "esper.exp" } else { exp_file.as_str() };
                                 let mut guard = exp.lock().unwrap();
                                 guard.record(pos.key, best, pool.main.best_score, pool.main.completed_depth);
@@ -376,15 +422,26 @@ impl Engine {
                         cv.notify_all();
                     }
                 }
-            })
-            .expect("failed to spawn search coordinator thread");
+            }
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let coord_thread = Some(
+            std::thread::Builder::new()
+                .stack_size(SEARCH_STACK)
+                .spawn(coordinate)
+                .expect("failed to spawn search coordinator thread"),
+        );
+        #[cfg(target_arch = "wasm32")]
+        let (coord_thread, inline) = (None, Box::new(coordinate) as Box<dyn FnMut()>);
         let mut e = Engine {
             net,
             tt,
             shared,
             pool: None,
             coord,
-            coord_thread: Some(coord_thread),
+            coord_thread,
+            #[cfg(target_arch = "wasm32")]
+            inline,
             keys: vec![pos.key],
             pos,
             threads: 1,
@@ -408,9 +465,19 @@ impl Engine {
             book_check: true,
             cancel: Arc::new(AtomicBool::new(false)),
             ponder_opt: false,
+            limit_strength: false,
+            elo: strength::DEFAULT_ELO,
+            strength_override: None,
         };
         e.rebuild_searchers();
         e
+    }
+
+    /// Evaluate with `net` from now on.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub fn set_network(&mut self, net: Network) {
+        self.net = Arc::new(net);
+        self.rebuild_searchers();
     }
 
     /// Set the thread count from the command line. A later `setoption name Threads`
@@ -424,7 +491,24 @@ impl Engine {
     fn rebuild_searchers(&mut self) {
         self.wait();
         self.pool = None;
-        self.pool = Some(ThreadPool::new(self.threads, self.net.clone(), self.tt.clone(), self.shared.clone()));
+        // A weakened engine searches on one thread: its strength is set by
+        // depth, and helper threads would only blur that.
+        let threads = if self.strength().is_some() || cfg!(target_arch = "wasm32") { 1 } else { self.threads };
+        self.pool = Some(ThreadPool::new(threads, self.net.clone(), self.tt.clone(), self.shared.clone()));
+    }
+
+    /// How searches are weakened, if they are.
+    fn strength(&self) -> Option<Strength> {
+        self.strength_override.or_else(|| self.limit_strength.then(|| Strength::from_elo(self.elo)))
+    }
+
+    /// Apply a change to the strength options made by `change`.
+    fn set_strength(&mut self, change: impl FnOnce(&mut Engine)) {
+        let was = self.strength().is_some();
+        change(self);
+        if was != self.strength().is_some() && self.threads > 1 {
+            self.rebuild_searchers();
+        }
     }
 
     /// Block until a running search has finished and handed its state back.
@@ -518,6 +602,24 @@ impl Engine {
                 _ => {}
             }
             i += 1;
+        }
+        // The WebAssembly build searches inside this call, where no `stop` can
+        // reach it: every search needs a limit of its own.
+        if cfg!(target_arch = "wasm32") {
+            let us = self.pos.stm;
+            let limited =
+                limits.depth.is_some() || limits.nodes.is_some() || limits.movetime.is_some() || limits.time[us].is_some();
+            if limits.infinite || limits.ponder || !limited {
+                limits.infinite = false;
+                limits.ponder = false;
+                if !limited {
+                    limits.movetime = Some(1000);
+                }
+                println!(
+                    "info string this build cannot be stopped while it searches: searching {}",
+                    if limited { "to the limit given" } else { "for one second" }
+                );
+            }
         }
         let mut book = None;
         if self.own_book && !limits.ponder && !limits.infinite && limits.searchmoves.is_empty() {
@@ -651,12 +753,16 @@ impl Engine {
             shared: self.shared.clone(),
             book,
             cancel: self.cancel.clone(),
+            strength: self.strength(),
         });
         let (lock, cv) = &*self.coord;
         let mut guard = lock.lock().unwrap();
         guard.busy = true;
         guard.cmd = Some(CoordCmd::Run(task));
         cv.notify_all();
+        drop(guard);
+        #[cfg(target_arch = "wasm32")]
+        (self.inline)();
     }
 
     fn perft(&mut self, depth: u32) {
@@ -794,6 +900,23 @@ impl Engine {
                 }
             }
             "ponder" => self.ponder_opt = value.trim().eq_ignore_ascii_case("true"),
+            "uci_limitstrength" => {
+                let on = value.trim().eq_ignore_ascii_case("true");
+                self.set_strength(|e| e.limit_strength = on);
+            }
+            "uci_elo" => {
+                if let Ok(n) = value.trim().parse::<i32>() {
+                    self.elo = n.clamp(strength::MIN_ELO, strength::MAX_ELO);
+                }
+            }
+            "strength override" => {
+                let v: Vec<f64> = value.split_whitespace().filter_map(|s| s.parse().ok()).collect();
+                let st = match v[..] {
+                    [depth, noise] if depth >= 1.0 && noise >= 0.0 => Some(Strength { depth, noise }),
+                    _ => None,
+                };
+                self.set_strength(|e| e.strength_override = st);
+            }
             _ if crate::tune::set_by_name(&name, &value) => {}
             _ => println!("info string unknown option: {name}"),
         }
@@ -1151,6 +1274,13 @@ impl Engine {
                 println!("option name BookBestMove type check default false");
                 println!("option name BookCheck type check default true");
                 println!("option name BookDepth type spin default 0 min 0 max 1000");
+                println!("option name UCI_LimitStrength type check default false");
+                println!(
+                    "option name UCI_Elo type spin default {} min {} max {}",
+                    strength::DEFAULT_ELO,
+                    strength::MIN_ELO,
+                    strength::MAX_ELO
+                );
                 println!("option name Clear Hash type button");
                 crate::tune::print_uci_options();
                 println!("info string SIMD path: {}", crate::simd::level().name());

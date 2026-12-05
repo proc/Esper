@@ -1,7 +1,27 @@
 //! Esper - a UCI chess engine.
+#![cfg_attr(target_arch = "wasm32", no_main)]
+// Parts of the engine (threads, files, the hand-written SIMD) go unused there.
+#![cfg_attr(target_arch = "wasm32", allow(dead_code, unused_imports, unused_variables))]
+
+// A WebAssembly module has no console: what the engine prints goes to the host
+// (see src/wasm.rs).
+#[cfg(target_arch = "wasm32")]
+macro_rules! println {
+    () => { $crate::wasm::write("\n") };
+    ($($arg:tt)*) => {{
+        let mut line = format!($($arg)*);
+        line.push('\n');
+        $crate::wasm::write(&line)
+    }};
+}
+#[cfg(target_arch = "wasm32")]
+macro_rules! print {
+    ($($arg:tt)*) => { $crate::wasm::write(&format!($($arg)*)) };
+}
 
 mod bitboard;
 mod book;
+mod clock;
 mod cuckoo;
 mod datagen;
 mod exp;
@@ -14,11 +34,15 @@ mod position;
 mod search;
 mod simd;
 mod small;
+mod strength;
 mod tb;
 mod tune;
 mod tt;
 mod uci;
+#[cfg(target_arch = "wasm32")]
+mod wasm;
 
+#[cfg(not(target_arch = "wasm32"))]
 fn main() {
     // A build made for a newer CPU than this one would otherwise die on an
     // illegal instruction with no explanation.

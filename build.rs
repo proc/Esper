@@ -4,6 +4,11 @@
 fn main() {
     println!("cargo:rerun-if-changed=third_party/fathom");
     println!("cargo:rerun-if-changed=build.rs");
+    // The WebAssembly build has no tablebases (see src/tb.rs), and no C compiler
+    // for that target is assumed.
+    if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("wasm32") {
+        return;
+    }
     let mut fathom = cc::Build::new();
     fathom.file("third_party/fathom/tbprobe.c").include("third_party/fathom").opt_level(3).warnings(false);
     // cc would otherwise copy rustc flags such as -Cprofile-generate onto the C

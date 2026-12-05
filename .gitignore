@@ -1,3 +1,10 @@
 /target
 .DS_Store
 *.pyc
+*.packed
+*.packed.tmp
+*.esprnet.tmp
+*.ckpt
+*.ckpt.tmp
+web/esper.wasm
+web/*.esprnet

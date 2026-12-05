@@ -106,15 +106,23 @@ clipped ReLU, one output. With `--engine` it loads the exported file into that
 Esper binary and checks that the engine's evaluation matches its own integer
 arithmetic exactly on a sample of positions.
 
-Training can be continued rather than started afresh. Each epoch the run saves a
-checkpoint, `my.esprnet.ckpt`, and
+The data does not have to fit in memory. Each text file is packed once into
+`data.txt.packed` beside it, 32 bytes a position (about half the text's size),
+and training reads the packed files from disk a part at a time. When a text file
+has only grown since it was packed, as it does when `datagen` appends to it,
+only the new part is packed. A packed file can be given in place of its text
+file, so the text can be deleted once it is packed (`--pack-only` packs and
+stops).
+
+Training can be continued rather than started afresh. The run saves a
+checkpoint, `my.esprnet.ckpt`, every epoch and every ten minutes within one, and
 
 ```bash
 python3 tools/train.py more.txt --out my.esprnet --resume
 ```
 
 trains the same network further: for `--epochs` more on whatever data files are
-given after a finished run, or from the epoch it was in after a run that was
+given after a finished run, or from where it had got to after a run that was
 stopped part-way. `--resume FILE` starts from another checkpoint or from a
 network file. `python3 tools/train.py --help` has the details.
 
@@ -137,6 +145,50 @@ its serialised `.nnue` output loads with `EvalFile` as long as it has the
 architecture of the embedded network. This route has not been run by the author:
 the plain output is written to the documented layout but has not been through
 the converter or the trainer.
+
+## In a web page (WebAssembly)
+
+```bash
+rustup target add wasm32-unknown-unknown
+```
+
+```bash
+cargo build --release --target wasm32-unknown-unknown --no-default-features
+```
+
+writes `target/wasm32-unknown-unknown/release/esper.wasm` (about 560 KB), the
+whole engine as a WebAssembly module with no network inside it: the page hands
+it one. That is what a small network of your own is for (a few hundred
+kilobytes); Stockfish's 138 MB network loads too, but is slow here, since the
+module has none of the hand-written SIMD.
+
+`web/` has what a page needs. `esper.mjs` wraps the module for JavaScript (a
+browser or Node), `worker.mjs` runs it in a worker so that a search does not
+hold up the page, and `index.html` is a UCI console to try it with: copy
+`esper.wasm` and a network named `esper.esprnet` into `web/` and serve the
+folder (`python3 -m http.server --directory web`).
+
+```js
+const esper = new Worker("worker.mjs", { type: "module" });
+esper.onmessage = ({ data }) => console.log(data); // lines the engine prints
+esper.postMessage({ wasm: "esper.wasm", network: "esper.esprnet" });
+esper.postMessage("position startpos moves e2e4");
+esper.postMessage("go movetime 500");
+```
+
+The module has one thread and no files, which sets it apart from the native
+engine in a few ways:
+
+- a search runs to its end before anything else happens, so `stop` cannot
+  interrupt it. Give every `go` a limit (`movetime`, `depth`, `nodes` or clock
+  times); `go infinite` and `go ponder` are searched to the limit given, or for
+  one second;
+- `Threads` stays at 1;
+- there are no tablebases, experience file or book file.
+
+Given the same commands it searches exactly as the native engine does on one
+thread. `src/wasm.rs` describes the module's interface for hosts other than
+JavaScript.
 
 ## Command line
 
@@ -174,6 +226,8 @@ esper -t 4 bench
 | `BookBestMove` | false | Always play the most heavily weighted book move instead of choosing at random by weight |
 | `BookDepth` | 0 | Last move number taken from the book; 0 means no limit |
 | `BookCheck` | true | Check each book move with a short search first, and think normally instead when the search finds a move at least 50 centipawns better |
+| `UCI_LimitStrength` | false | Play at the rating set by `UCI_Elo` instead of full strength |
+| `UCI_Elo` | 1500 | Rating to play at when `UCI_LimitStrength` is on, from 400 to 2800 |
 | `Clear Hash` | | Clears the hash table and the history tables |
 
 `go` understands `wtime`, `btime`, `winc`, `binc`, `movestogo`, `depth`, `nodes`,
@@ -314,6 +368,31 @@ Any Polyglot book can be used instead through `BookFile`. Books are looked up in
 place (a binary search over the raw entries), so the embedded one costs no
 loading time or extra memory.
 
+### Limited strength
+
+`setoption name UCI_LimitStrength value true` makes the engine play at the
+rating given by `UCI_Elo`, anywhere from 400 to 2800; both are standard UCI
+options, so most GUIs show them as a strength setting. Stockfish's own range
+stops at 1320.
+
+A weakened engine searches every legal move to a shallow depth, adds random
+noise to each move's score and plays the move that then looks best. Depth and
+noise both follow the rating: at 2800 it searches eight plies and plays the
+best move, at 1500 two or three plies with about 50 centipawns of noise, and from 1000
+down a single ply with more and more noise, so that it overlooks replies and
+leaves pieces hanging the way a beginner does. Large advantages are compressed
+before the noise is added, which lets a weak level miss a mate in one or let a
+won game slip. It searches on one thread, answers at once whatever the clock
+says, and ignores the tablebases at the root.
+
+The ratings are on the scale of Stockfish's `UCI_Elo`. `tools/calibrate.py`
+measured the levels in `src/strength.rs` in 480 games each: against Stockfish
+at the matching `UCI_Elo` down to 1320, and below that each level against the
+one above it. Settings in between are interpolated. The scale is an engine
+scale, anchored by Stockfish to computer rating lists; ratings from a human
+pool such as a chess site's will differ, and the figures below 1320 carry the
+accumulated error of the chain.
+
 ### Tablebases
 
 With `SyzygyPath` set, a won or lost root position within the tables is played
@@ -341,6 +420,7 @@ distance. `info` lines include `tbhits`.
 | `src/tb.rs` | Syzygy probing (bindings to Fathom) |
 | `src/book.rs`, `src/polyglot_keys.rs` | Polyglot opening book |
 | `books/esper.bin` | The embedded opening book |
+| `src/strength.rs` | Limited playing strength (`UCI_LimitStrength`, `UCI_Elo`) |
 | `src/tune.rs` | Tunable search parameters |
 | `src/uci.rs` | UCI front end and the extra commands |
 | `suites/wac.epd` | Win at Chess test suite |
@@ -361,6 +441,13 @@ python3 -I tools/sprt.py --new ./esper-new --base ./esper --tc 8+0.08 --concurre
 `tools/spsa.py` tunes the parameters defined in `src/tune.rs`. They appear as UCI
 options (names starting with `T_`) only in builds made with `--features tune`.
 Both scripts need python-chess and are adapted from the devilfish project.
+
+`tools/calibrate.py` rates the weakened levels of `src/strength.rs` against
+Stockfish's `UCI_Elo` (it needs python-chess and a Stockfish binary):
+
+```bash
+python3 -I tools/calibrate.py --esper target/release/esper --check "2400 2000 1600 1200 800"
+```
 
 ## License
 
