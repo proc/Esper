@@ -8,3 +8,4 @@
 *.ckpt.tmp
 web/esper.wasm
 web/*.esprnet
+.claude/*
