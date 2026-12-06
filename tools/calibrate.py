@@ -10,9 +10,11 @@ rates levels on the scale of Stockfish's UCI_Elo option:
   * a level weaker than Stockfish's minimum (1320) is played against levels
     of Esper that were rated before it, so levels are given strongest first.
 
-After each round the estimate is the rating that best explains every game
-the level has played (maximum likelihood, logistic model), and the next
-opponent is chosen from it.
+After each round the next opponent is chosen from the result, until four
+rounds have been played against opponents within 100 Elo of the level; the
+rating is the one that best explains those games (maximum likelihood,
+logistic model). Against Stockfish that is the UCI_Elo the level breaks even
+with.
 
     python3 -I tools/calibrate.py --esper target/release/esper \
         --levels "8:0 4:32 2:60 1:110 1:250 1:500" --games 400
@@ -39,6 +41,8 @@ import chess.engine
 
 SF_MIN, SF_MAX = 1320, 3190
 MAX_PLIES = 400
+# A level's rating comes from ROUNDS rounds against opponents within NEAR Elo of it.
+ROUNDS, MAX_ROUNDS, NEAR = 4, 12, 100
 
 
 def expected(diff):
@@ -142,31 +146,45 @@ def opponent(estimate, rated):
 
 
 def rate(args, spec, guess, rated, rng):
-    games, prior, estimate = [], [], guess
-    rounds = 4
-    for r in range(rounds):
+    """Rate `spec`. Only rounds played against an opponent of about its own
+    strength count: Stockfish's scale is not a logistic one against this
+    engine (a level that scores 40% against UCI_Elo 2000 need not score 50%
+    against 1930), so a lopsided round would pull the estimate off."""
+    rounds, estimate = [], guess
+
+    def near(elo):
+        return [(o, s) for o, fixed, res in rounds if fixed or abs(o - elo) <= NEAR for s in res]
+
+    for r in range(MAX_ROUNDS):
         opp, opp_elo = opponent(estimate, rated)
-        results = match(args, spec, opp, args.games // rounds, rng)
-        games += [(opp_elo, s) for s in results]
-        # One win and one loss on top keep a clean sweep from sending the
-        # estimate (and the next opponent) off to infinity.
-        prior += [(opp_elo, 1.0), (opp_elo, 0.0)]
-        estimate = mle(games + prior)
+        # An opponent that cannot follow the estimate is all there is to go by.
+        fixed = opp[0] != "sf" or opp_elo in (SF_MIN, SF_MAX)
+        results = match(args, spec, opp, args.games // ROUNDS, rng)
+        rounds.append((opp_elo, fixed, results))
+        p = min(max(sum(results) / len(results), 0.03), 0.97)
+        local = opp_elo + 400 * math.log10(p / (1 - p))
+        games = near(local)
+        # One win and one loss on top keep a clean sweep finite.
+        estimate = mle(games + [(opp_elo, 1.0), (opp_elo, 0.0)]) if len(games) > len(results) else local
+        counted = len(near(estimate)) // len(results)
         print(
-            "  round {}: {:.1%} against {} ({}) -> {:.0f}".format(
-                r + 1, sum(results) / len(results), opp, opp_elo, estimate
+            "  round {}: {:.1%} against {} ({:.0f}) -> {:.0f} from {} rounds".format(
+                r + 1, sum(results) / len(results), opp, opp_elo, estimate, counted
             ),
             file=sys.stderr,
             flush=True,
         )
-    return estimate, error95(games, estimate)
+        if counted >= ROUNDS:
+            break
+    games = near(estimate)
+    return mle(games), error95(games, estimate)
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--esper", required=True)
     ap.add_argument("--stockfish", default="stockfish")
-    ap.add_argument("--levels", default="", help='"depth:noise ..." strongest first')
+    ap.add_argument("--levels", default="", help='"depth:noise[:guess] ..." strongest first')
     ap.add_argument("--check", default="", help='UCI_Elo settings to measure, strongest first')
     ap.add_argument("--games", type=int, default=400, help="games per level")
     ap.add_argument("--concurrency", type=int, default=8)
@@ -175,18 +193,21 @@ def main():
     args = ap.parse_args()
     rng = random.Random(args.seed)
 
-    specs = [("level", float(d), float(n)) for d, n in (lv.split(":") for lv in args.levels.split())]
+    levels = [lv.split(":") for lv in args.levels.split()]
+    specs = [("level", float(lv[0]), float(lv[1])) for lv in levels]
+    guesses = [float(lv[2]) if len(lv) > 2 else None for lv in levels]
     specs += [("elo", int(e)) for e in args.check.split()]
+    guesses += [int(e) for e in args.check.split()]
     rated, guess = [], args.guess
-    for spec in specs:
+    for spec, own in zip(specs, guesses):
         print("rating {}".format(spec), file=sys.stderr, flush=True)
-        if spec[0] == "elo":
-            guess = spec[1]
+        if own is not None:
+            guess = own
         elo, err = rate(args, spec, guess, rated, rng)
         rated.append((spec, elo))
         guess = elo - 50
         if spec[0] == "level":
-            print("    ({:.0f}, {:.1f}, {:.1f}),   // +-{:.0f}".format(elo, spec[1], spec[2], err), flush=True)
+            print("    ({:.0f}, {}, {}),   // +-{:.0f}".format(elo, spec[1], spec[2], err), flush=True)
         else:
             print("UCI_Elo {} measures {:.0f} +-{:.0f}".format(spec[1], elo, err), flush=True)
 

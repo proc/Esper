@@ -377,21 +377,23 @@ stops at 1320.
 
 A weakened engine searches every legal move to a shallow depth, adds random
 noise to each move's score and plays the move that then looks best. Depth and
-noise both follow the rating: at 2800 it searches eight plies and plays the
-best move, at 1500 two or three plies with about 50 centipawns of noise, and from 1000
-down a single ply with more and more noise, so that it overlooks replies and
-leaves pieces hanging the way a beginner does. Large advantages are compressed
+noise both follow the rating: at 2800 it searches about eight plies with
+almost no noise, at 1500 about three plies with 46 centipawns of noise, and
+from 1050 down a single ply with more and more noise, so that it overlooks
+replies and leaves pieces hanging the way a beginner does. Large advantages are compressed
 before the noise is added, which lets a weak level miss a mate in one or let a
 won game slip. It searches on one thread, answers at once whatever the clock
 says, and ignores the tablebases at the root.
 
 The ratings are on the scale of Stockfish's `UCI_Elo`. `tools/calibrate.py`
-measured the levels in `src/strength.rs` in 480 games each: against Stockfish
-at the matching `UCI_Elo` down to 1320, and below that each level against the
-one above it. Settings in between are interpolated. The scale is an engine
-scale, anchored by Stockfish to computer rating lists; ratings from a human
-pool such as a chess site's will differ, and the figures below 1320 carry the
-accumulated error of the chain.
+measured the levels in `src/strength.rs` in 480 games each: down to 1320 a
+level's rating is the Stockfish `UCI_Elo` it breaks even against, and below
+that each level is rated against the one above it. Settings in between are
+interpolated. The scale is an engine scale, anchored by Stockfish to computer
+rating lists; ratings from a human pool such as a chess site's will differ.
+Checked against the same anchors, settings from 1750 to 2750 measured within
+20 Elo of their value; below 1320 there is no Stockfish to compare with, and
+two ways of chaining the levels disagree by about 100 Elo.
 
 ### Tablebases
 

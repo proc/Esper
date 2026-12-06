@@ -28,33 +28,28 @@ pub struct Strength {
 }
 
 /// Measured levels, weakest first: (Elo, depth, noise).
-///
-/// A fractional depth plays nearer its lower whole depth than its higher one
-/// (the shallower searches make the mistakes that decide games), so strength
-/// climbs steeply just below each whole depth; the rows between whole depths
-/// are there to follow that curve.
 const TABLE: [(i32, f64, f64); 21] = [
-    (329, 1.0, 350.0),
-    (415, 1.0, 300.0),
-    (551, 1.0, 250.0),
-    (663, 1.0, 210.0),
-    (775, 1.0, 170.0),
-    (872, 1.0, 140.0),
-    (1005, 1.0, 110.0),
-    (1176, 1.5, 80.0),
-    (1267, 2.0, 60.0),
-    (1440, 2.61, 50.4),
-    (1559, 3.0, 45.0),
-    (1628, 3.38, 40.2),
-    (1839, 3.67, 36.0),
-    (1875, 3.88, 33.5),
-    (2093, 4.0, 32.0),
-    (2139, 4.5, 27.0),
-    (2205, 4.7, 25.0),
-    (2417, 5.0, 22.0),
-    (2581, 6.0, 14.0),
-    (2695, 7.0, 8.0),
-    (2828, 8.0, 0.0),
+    (383, 1.00, 350.0),
+    (450, 1.00, 300.0),
+    (550, 1.00, 250.0),
+    (654, 1.00, 210.0),
+    (797, 1.00, 170.0),
+    (914, 1.00, 140.0),
+    (1042, 1.00, 110.0),
+    (1199, 1.50, 80.0),
+    (1276, 2.00, 60.0),
+    (1413, 2.23, 56.3),
+    (1434, 2.50, 52.0),
+    (1448, 2.90, 46.4),
+    (1517, 3.00, 45.0),
+    (1599, 3.50, 38.0),
+    (1831, 4.00, 32.0),
+    (2080, 4.50, 27.0),
+    (2166, 4.75, 24.5),
+    (2316, 5.00, 22.0),
+    (2513, 6.00, 14.0),
+    (2653, 7.00, 8.0),
+    (2835, 8.00, 0.0),
 ];
 
 impl Strength {
@@ -74,12 +69,10 @@ impl Strength {
         (whole as i32 + (uniform() < self.depth - whole) as i32).max(1)
     }
 
-    /// Root moves to score. Small noise only ever reaches the best few moves.
+    /// Root moves to score: all of them, unless the best is played anyway.
     pub fn multipv(&self) -> usize {
         if self.noise <= 0.0 {
             1
-        } else if self.noise < 25.0 {
-            4
         } else {
             256
         }
