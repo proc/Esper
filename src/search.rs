@@ -87,6 +87,10 @@ const NEXT_PASS_ROOM: f64 = 1.0;
 /// not at all from `TM_RELAXED_MS` up, where Stockfish's own limits are used;
 /// in between they are blended.
 const TM_TIGHT_MS: f64 = 60_000.0;
+/// Without increment, the most of the clock that is set aside for the move
+/// overhead of the moves still to come.
+const LAG_RESERVE_SHARE: f64 = 0.5;
+const LAG_RESERVE_MOVES: f64 = 30.0;
 const TM_RELAXED_MS: f64 = 180_000.0;
 /// Apply those limits at all. Off: Stockfish's own limits at every clock. The
 /// long thinks they allow come when the score is falling or the best move keeps
@@ -1558,8 +1562,18 @@ impl Searcher {
                 }
                 // With no increment nothing pays the overhead back, and a long game
                 // must not run the clock out on it: set aside enough for 80 moves.
-                let lag_moves = if inc == 0.0 && limits.movestogo.is_none() { mtg.max(80.0) } else { mtg };
-                let time_left = (t + inc * (mtg - 1.0) - overhead * (2.0 + lag_moves)).max(1.0);
+                // Past the next `LAG_RESERVE_MOVES` moves, whose overhead is always
+                // kept, the reserve is at most `LAG_RESERVE_SHARE` of the clock: with
+                // a large overhead it would otherwise swallow all of it and leave
+                // millisecond searches with most of the clock unused.
+                let zero_inc = inc == 0.0 && limits.movestogo.is_none();
+                let lag_moves = if zero_inc { mtg.max(80.0) } else { mtg };
+                let mut lag_reserve = overhead * (2.0 + lag_moves);
+                if zero_inc {
+                    let near = overhead * (2.0 + lag_moves.min(LAG_RESERVE_MOVES));
+                    lag_reserve = lag_reserve.min((LAG_RESERVE_SHARE * t).max(near));
+                }
+                let time_left = (t + inc * (mtg - 1.0) - lag_reserve).max(1.0);
                 let (mut opt_scale, max_scale);
                 if limits.movestogo.is_none() {
                     if self.orig_time_adjust < 0.0 {
@@ -1585,7 +1599,6 @@ impl Searcher {
                 // Zero-increment bullet/blitz guard: Stockfish's curve assumes
                 // increment, so trim planned time slightly and cap single-move
                 // spikes when inc == 0 to avoid sub-5s scrambles and flag losses.
-                let zero_inc = inc == 0.0 && limits.movestogo.is_none();
                 if zero_inc && t < 180_000.0 {
                     let z_scale = interpolate(t, 5_000.0, 180_000.0, 0.78, 0.94).clamp(0.75, 0.94);
                     opt_scale *= z_scale;
