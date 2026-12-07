@@ -88,10 +88,13 @@ const NEXT_PASS_ROOM: f64 = 1.0;
 /// not at all from `TM_RELAXED_MS` up, where Stockfish's own limits are used;
 /// in between they are blended.
 const TM_TIGHT_MS: f64 = 60_000.0;
-/// Without increment, the most of the clock that is set aside for the move
-/// overhead of the moves still to come.
-const LAG_RESERVE_SHARE: f64 = 0.5;
-const LAG_RESERVE_MOVES: f64 = 30.0;
+/// Without increment, the move overhead is set aside for every move up to this
+/// move number, and always for at least the next `LAG_RESERVE_MOVES` moves.
+/// Nothing pays the overhead back, so a game that outlasts the reserve is lost
+/// on time however fast the engine moves; a reserve for a fixed 80 moves ahead
+/// at every point of the game instead left much of the clock unused.
+const LAG_RESERVE_UNTIL_MOVE: f64 = 100.0;
+const LAG_RESERVE_MOVES: f64 = 40.0;
 const TM_RELAXED_MS: f64 = 180_000.0;
 /// Apply those limits at all. Off: Stockfish's own limits at every clock. The
 /// long thinks they allow come when the score is falling or the best move keeps
@@ -1569,18 +1572,19 @@ impl Searcher {
                     mtg = (t * 0.05).floor().max(1.0);
                 }
                 // With no increment nothing pays the overhead back, and a long game
-                // must not run the clock out on it: set aside enough for 80 moves.
-                // Past the next `LAG_RESERVE_MOVES` moves, whose overhead is always
-                // kept, the reserve is at most `LAG_RESERVE_SHARE` of the clock: with
-                // a large overhead it would otherwise swallow all of it and leave
-                // millisecond searches with most of the clock unused.
+                // must not run the clock out on it: set aside the overhead of the
+                // moves still expected, fewer as the game goes on. The reserve is
+                // not capped at a share of the clock: with real lag of 190 ms a
+                // cap of half the clock lost a 99-move 30 s game on time, the
+                // thinking of the first 40 moves having spent what the lag of the
+                // last 59 needed.
                 let zero_inc = inc == 0.0 && limits.movestogo.is_none();
-                let lag_moves = if zero_inc { mtg.max(80.0) } else { mtg };
-                let mut lag_reserve = overhead * (2.0 + lag_moves);
-                if zero_inc {
-                    let near = overhead * (2.0 + lag_moves.min(LAG_RESERVE_MOVES));
-                    lag_reserve = lag_reserve.min((LAG_RESERVE_SHARE * t).max(near));
-                }
+                let lag_moves = if zero_inc {
+                    (LAG_RESERVE_UNTIL_MOVE - root.fullmove as f64).max(LAG_RESERVE_MOVES)
+                } else {
+                    mtg
+                };
+                let lag_reserve = overhead * (2.0 + lag_moves);
                 let time_left = (t + inc * (mtg - 1.0) - lag_reserve).max(1.0);
                 let (mut opt_scale, max_scale);
                 if limits.movestogo.is_none() {
