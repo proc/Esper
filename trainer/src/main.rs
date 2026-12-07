@@ -1,0 +1,377 @@
+//! Trains Esper's king-bucketed evaluation network ("bucketed net", read by
+//! src/bucketed.rs) with bullet, on the GPU: Apple Metal on macOS, CUDA elsewhere
+//! (see Cargo.toml for AMD).
+//!
+//!   (768 x 10 king buckets, mirrored) -> 1024 per perspective, clipped ReLU,
+//!   pairwise multiplied -> 2 x 512
+//!   -> 16 -> 32 -> 1, one set of these layers for each of 8 material buckets.
+//!
+//! Workflow (see "A king-bucketed network" in the README):
+//!
+//!   esper-trainer convert out=data.bin  in1.txt in2.txt ...   # datagen text -> bulletformat
+//!   bullet-utils shuffle --input data.bin --output shuf.bin --mem-used-mb 16000
+//!   esper-trainer train data=shuf.bin out=checkpoints superbatches=400
+//!   esper-trainer pack checkpoints/esper-400 my.esprnet
+//!
+//! then in the engine: `setoption name EvalFile value my.esprnet`.
+
+use bullet::{
+    game::{
+        inputs::{ChessBucketsMirrored, get_num_buckets},
+        outputs::MaterialCount,
+    },
+    nn::{
+        InitSettings, Shape,
+        optimiser::{AdamW, AdamWParams},
+    },
+    trainer::{
+        save::SavedFormat,
+        schedule::{TrainingSchedule, TrainingSteps, lr, wdl},
+        settings::LocalSettings,
+    },
+    value::{ValueTrainerBuilder, loader::DirectSequentialDataLoader},
+};
+use bulletformat::ChessBoard;
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::time::Instant;
+
+const MAGIC: &[u8; 8] = b"ESPRBKT1";
+const L2: usize = 16;
+const L3: usize = 32;
+const OUTPUT_BUCKETS: usize = 8;
+/// Feature-transformer scale: weights and biases are stored as round(w * Q0)
+/// in i16, so a clipped activation of 1.0 is Q0.
+const Q0: i16 = 255;
+/// First hidden layer weights are saved as floats; `pack` rounds each output's
+/// row to i8 with its own scale, so the row's largest weight becomes +-127.
+/// Centipawns per unit of network output.
+const SCALE: i32 = 400;
+
+/// King buckets for the king's square on files a-d, from the perspective's own
+/// first rank up; a king on files e-h uses the mirror square, and the board is
+/// mirrored for it.
+#[rustfmt::skip]
+const BUCKET_LAYOUT: [usize; 32] = [
+    0, 1, 2, 3,
+    4, 4, 5, 5,
+    6, 6, 6, 6,
+    7, 7, 7, 7,
+    8, 8, 8, 8,
+    8, 8, 8, 8,
+    9, 9, 9, 9,
+    9, 9, 9, 9,
+];
+const INPUT_BUCKETS: usize = get_num_buckets(&BUCKET_LAYOUT);
+
+macro_rules! make_trainer {
+    ($hl:expr) => {{
+        let hl: usize = $hl;
+        let mut trainer = ValueTrainerBuilder::default()
+            .dual_perspective()
+            .optimiser(AdamW)
+            .inputs(ChessBucketsMirrored::new(BUCKET_LAYOUT))
+            .output_buckets(MaterialCount::<OUTPUT_BUCKETS>)
+            .save_format(&[
+                // Factoriser folded into every bucket: one row of `hl` per feature.
+                SavedFormat::id("l0w")
+                    .transform(|store, weights| {
+                        let f = store.get("l0f").values.f32().repeat(INPUT_BUCKETS);
+                        weights.into_iter().zip(f).map(|(a, b)| a + b).collect()
+                    })
+                    .round()
+                    .quantise::<i16>(Q0),
+                SavedFormat::id("l0b").round().quantise::<i16>(Q0),
+                // One row of `hl` inputs per output (bucket-major).
+                SavedFormat::id("l1w").transpose(),
+                SavedFormat::id("l1b"),
+                SavedFormat::id("l2w").transpose(),
+                SavedFormat::id("l2b"),
+                SavedFormat::id("l3w").transpose(),
+                SavedFormat::id("l3b"),
+            ])
+            .loss_fn(|output, target| output.sigmoid().squared_error(target))
+            .build(|builder, stm_inputs, ntm_inputs, output_buckets| {
+                let l0f = builder.new_weights("l0f", Shape::new(hl, 768), InitSettings::Zeroed);
+                let mut l0 = builder.new_affine("l0", 768 * INPUT_BUCKETS, hl);
+                l0.init_with_effective_input_size(32);
+                l0.weights = l0.weights + l0f.repeat(INPUT_BUCKETS);
+
+                let l1 = builder.new_affine("l1", hl, OUTPUT_BUCKETS * L2);
+                let l2 = builder.new_affine("l2", L2, OUTPUT_BUCKETS * L3);
+                let l3 = builder.new_affine("l3", L3, OUTPUT_BUCKETS);
+
+                let ft = |input, start, end| l0.slice(start, end).forward(input).crelu();
+                let stm_hidden = ft(stm_inputs, 0, hl / 2) * ft(stm_inputs, hl / 2, hl);
+                let ntm_hidden = ft(ntm_inputs, 0, hl / 2) * ft(ntm_inputs, hl / 2, hl);
+
+                let hl1 = stm_hidden.concat(ntm_hidden);
+                let hl2 = l1.forward(hl1).select(output_buckets).screlu();
+                let hl3 = l2.forward(hl2).select(output_buckets).screlu();
+                l3.forward(hl3).select(output_buckets)
+            });
+        // The factoriser is added to every bucket's weights: keep both small
+        // enough that their sum still fits the i16 range after scaling by Q0.
+        let clip = AdamWParams { max_weight: 0.99, min_weight: -0.99, ..Default::default() };
+        trainer.optimiser.set_params_for_weight("l0w", clip);
+        trainer.optimiser.set_params_for_weight("l0f", clip);
+        trainer
+    }};
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let result = match args.first().map(String::as_str) {
+        Some("convert") => convert(&args[1..]),
+        Some("train") => train(&args[1..]),
+        Some("pack") => pack(&args[1..]),
+        Some("eval") => eval(&args[1..]),
+        _ => Err(USAGE.to_string()),
+    };
+    if let Err(e) = result {
+        eprintln!("{e}");
+        std::process::exit(1);
+    }
+}
+
+const USAGE: &str = "usage:
+  esper-trainer convert out=FILE IN...          datagen text or train.py .packed -> bulletformat
+  esper-trainer train data=FILE[,FILE...] [out=DIR] [superbatches=400] [batches=6104] [hidden=1024]
+                      [lr=0.001] [final-lr=LR*0.3^5] [wdl=0.75] [threads=4] [save=10] [resume=CHECKPOINT start=N]
+  esper-trainer pack CHECKPOINT OUT.esprnet [hidden=1024]
+  esper-trainer eval CHECKPOINT [hidden=1024] FEN...   (bullet's own float evaluation, centipawns)";
+
+/// Splits `key=value` arguments from plain ones.
+fn parse(args: &[String]) -> (HashMap<String, String>, Vec<String>) {
+    let mut kv = HashMap::new();
+    let mut rest = Vec::new();
+    for a in args {
+        match a.split_once('=') {
+            Some((k, v)) if !k.contains(' ') && !k.contains('/') => {
+                kv.insert(k.to_string(), v.to_string());
+            }
+            _ => rest.push(a.clone()),
+        }
+    }
+    (kv, rest)
+}
+
+fn get<T: std::str::FromStr>(kv: &HashMap<String, String>, k: &str, default: T) -> Result<T, String> {
+    match kv.get(k) {
+        Some(v) => v.parse().map_err(|_| format!("bad value for {k}: {v}")),
+        None => Ok(default),
+    }
+}
+
+fn convert(args: &[String]) -> Result<(), String> {
+    let (kv, inputs) = parse(args);
+    let out = kv.get("out").ok_or("convert needs out=FILE")?;
+    if inputs.is_empty() {
+        return Err("convert needs at least one input file".into());
+    }
+    let start = Instant::now();
+    let mut w = BufWriter::with_capacity(1 << 22, std::fs::File::create(out).map_err(|e| format!("{out}: {e}"))?);
+    let (mut good, mut bad) = (0u64, 0u64);
+    let mut results = [0u64; 3];
+    let mut emit = |b: ChessBoard| -> Result<(), String> {
+        results[b.result as usize] += 1;
+        // SAFETY: ChessBoard is repr(C), 32 bytes of plain integers.
+        let bytes: &[u8; 32] = unsafe { &*(&b as *const ChessBoard as *const [u8; 32]) };
+        w.write_all(bytes).map_err(|e| format!("{out}: {e}"))?;
+        good += 1;
+        if good % 50_000_000 == 0 {
+            eprintln!("{good} positions, {:.0}/s", good as f64 / start.elapsed().as_secs_f64());
+        }
+        Ok(())
+    };
+    for path in &inputs {
+        let f = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
+        let mut r = BufReader::with_capacity(1 << 22, f);
+        let packed = r.fill_buf().map_err(|e| format!("{path}: {e}"))?.starts_with(PACKED_MAGIC);
+        if packed {
+            bad += convert_packed(path, &mut r, &mut emit)?;
+            continue;
+        }
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if r.read_line(&mut line).map_err(|e| format!("{path}: {e}"))? == 0 {
+                break;
+            }
+            let l = line.trim_end();
+            if l.is_empty() {
+                continue;
+            }
+            match l.parse::<ChessBoard>() {
+                Ok(b) => emit(b)?,
+                Err(_) => bad += 1,
+            }
+        }
+    }
+    drop(emit);
+    w.flush().map_err(|e| format!("{out}: {e}"))?;
+    println!(
+        "{good} positions written to {out} ({bad} unreadable skipped) in {:.0} s; \
+         side to move won {}, drew {}, lost {}",
+        start.elapsed().as_secs_f64(),
+        results[2],
+        results[1],
+        results[0]
+    );
+    Ok(())
+}
+
+/// `tools/train.py`'s packed files (`<text>.packed`): a 32-byte header (magic,
+/// position count, ...) then 32-byte records: occupancy (bit 0 = a1), pieces
+/// in square order at 4 bits each, low nibble first, as indices into
+/// "PNBRQKpnbrqk"; score (centipawns, White's view, i16); result for White
+/// (0, 1, 2); side to move (0 White); 4 bytes padding.
+const PACKED_MAGIC: &[u8] = b"ESPRPOS1";
+
+fn convert_packed(
+    path: &str,
+    r: &mut impl std::io::Read,
+    emit: &mut impl FnMut(ChessBoard) -> Result<(), String>,
+) -> Result<u64, String> {
+    let io = |e: std::io::Error| format!("{path}: {e}");
+    let mut head = [0u8; 32];
+    r.read_exact(&mut head).map_err(io)?;
+    let count = u64::from_le_bytes(head[8..16].try_into().unwrap());
+    let mut bad = 0;
+    let mut rec = [0u8; 32];
+    for _ in 0..count {
+        r.read_exact(&mut rec).map_err(io)?;
+        let occ = u64::from_le_bytes(rec[0..8].try_into().unwrap());
+        let score = i16::from_le_bytes([rec[24], rec[25]]);
+        let (result, stm) = (rec[26], rec[27]);
+        let mut bbs = [0u64; 8];
+        let mut ok = occ.count_ones() <= 32 && result <= 2 && stm <= 1;
+        let mut o = occ;
+        let mut idx = 0;
+        while o != 0 && ok {
+            let sq = o.trailing_zeros();
+            o &= o - 1;
+            let code = (rec[8 + idx / 2] >> (4 * (idx & 1))) & 15;
+            idx += 1;
+            if code >= 12 {
+                ok = false;
+                break;
+            }
+            bbs[(code / 6) as usize] |= 1 << sq;
+            bbs[2 + (code % 6) as usize] |= 1 << sq;
+        }
+        match ok.then(|| ChessBoard::from_raw(bbs, stm as usize, score, result as f32 / 2.0)) {
+            Some(Ok(b)) => emit(b)?,
+            _ => bad += 1,
+        }
+    }
+    Ok(bad)
+}
+
+fn train(args: &[String]) -> Result<(), String> {
+    let (kv, rest) = parse(args);
+    if !rest.is_empty() {
+        return Err(format!("unexpected arguments: {rest:?}"));
+    }
+    let data: Vec<String> =
+        kv.get("data").ok_or("train needs data=FILE")?.split(',').map(str::to_string).collect();
+    for d in &data {
+        let len = std::fs::metadata(d).map_err(|e| format!("{d}: {e}"))?.len();
+        if len == 0 || len % 32 != 0 {
+            return Err(format!("{d}: not a bulletformat file ({len} bytes)"));
+        }
+    }
+    let out: String = get(&kv, "out", "checkpoints".to_string())?;
+    let superbatches: usize = get(&kv, "superbatches", 400)?;
+    let batches: usize = get(&kv, "batches", 6104)?;
+    let hl: usize = get(&kv, "hidden", 1024)?;
+    let initial_lr: f32 = get(&kv, "lr", 0.001)?;
+    let final_lr: f32 = get(&kv, "final-lr", initial_lr * 0.3f32.powi(5))?;
+    let wdl: f32 = get(&kv, "wdl", 0.75)?;
+    let threads: usize = get(&kv, "threads", 4)?;
+    let save_rate: usize = get(&kv, "save", 10)?;
+    let start: usize = get(&kv, "start", 1)?;
+    if hl % 64 != 0 {
+        return Err("hidden must be a multiple of 64".into());
+    }
+
+    let mut trainer = make_trainer!(hl);
+    if let Some(ckpt) = kv.get("resume") {
+        trainer.load_from_checkpoint(ckpt);
+    }
+    let schedule = TrainingSchedule {
+        net_id: "esper".to_string(),
+        eval_scale: SCALE as f32,
+        steps: TrainingSteps {
+            batch_size: 16_384,
+            batches_per_superbatch: batches,
+            start_superbatch: start,
+            end_superbatch: superbatches,
+        },
+        wdl_scheduler: wdl::ConstantWDL { value: wdl },
+        lr_scheduler: lr::CosineDecayLR { initial_lr, final_lr, final_superbatch: superbatches },
+        save_rate,
+    };
+    let settings = LocalSettings { threads, test_set: None, output_directory: &out, batch_queue_size: 32 };
+    let paths: Vec<&str> = data.iter().map(String::as_str).collect();
+    let loader = DirectSequentialDataLoader::new(&paths);
+    trainer.run(&schedule, &settings, &loader);
+    Ok(())
+}
+
+fn pack(args: &[String]) -> Result<(), String> {
+    let (kv, rest) = parse(args);
+    let [ckpt, out] = &rest[..] else { return Err(USAGE.to_string()) };
+    let hl: usize = get(&kv, "hidden", 1024)?;
+    let q = format!("{ckpt}/quantised.bin");
+    let body = std::fs::read(&q).map_err(|e| format!("{q}: {e}"))?;
+    let ft = 2 * 768 * INPUT_BUCKETS * hl + 2 * hl;
+    let rows = OUTPUT_BUCKETS * L2;
+    let rest = 4 * (rows + OUTPUT_BUCKETS * L3 * L2 + OUTPUT_BUCKETS * L3 + OUTPUT_BUCKETS * L3 + OUTPUT_BUCKETS);
+    let need = ft + 4 * rows * hl + rest;
+    if body.len() < need {
+        return Err(format!("{q}: {} bytes, a hidden={hl} network needs {need}; wrong hidden=?", body.len()));
+    }
+    let mut d = MAGIC.to_vec();
+    for v in [hl, L2, L3, OUTPUT_BUCKETS, INPUT_BUCKETS, Q0 as usize, SCALE as usize] {
+        d.extend((v as u32).to_le_bytes());
+    }
+    d.extend(BUCKET_LAYOUT.iter().map(|&b| b as u8));
+    d.extend(&body[..ft]);
+    // Layer 1: each row as i8 with its own step, then the steps.
+    let l1: Vec<f32> =
+        body[ft..ft + 4 * rows * hl].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+    let mut steps = Vec::with_capacity(rows);
+    let mut worst = 0f32;
+    for row in l1.chunks_exact(hl) {
+        let max = row.iter().fold(0f32, |m, w| m.max(w.abs()));
+        let step = if max > 0.0 { max / 127.0 } else { 1.0 };
+        for &w in row {
+            let q = (w / step).round().clamp(-127.0, 127.0);
+            worst = worst.max((q * step - w).abs());
+            d.push(q as i8 as u8);
+        }
+        steps.push(step);
+    }
+    for s in steps {
+        d.extend(s.to_le_bytes());
+    }
+    d.extend(&body[ft + 4 * rows * hl..need]);
+    println!("layer 1 rounding: largest error {worst:.5}");
+    std::fs::write(out, &d).map_err(|e| format!("{out}: {e}"))?;
+    println!("wrote {out}: {} bytes", d.len());
+    Ok(())
+}
+
+fn eval(args: &[String]) -> Result<(), String> {
+    let (kv, rest) = parse(args);
+    let Some((ckpt, fens)) = rest.split_first() else { return Err(USAGE.to_string()) };
+    let hl: usize = get(&kv, "hidden", 1024)?;
+    let mut trainer = make_trainer!(hl);
+    trainer.optimiser.load_weights_from_file(&format!("{ckpt}/optimiser_state/weights.bin")).map_err(|e| format!("{e:?}"))?;
+    for fen in fens {
+        let v = trainer.eval(&format!("{fen} | 0 | 0.5"));
+        println!("{:.3}\t{fen}", v * SCALE as f32);
+    }
+    Ok(())
+}

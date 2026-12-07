@@ -34,6 +34,7 @@ mod position;
 mod search;
 mod simd;
 mod small;
+mod bucketed;
 mod strength;
 mod tb;
 mod tune;

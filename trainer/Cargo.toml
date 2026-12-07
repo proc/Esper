@@ -1,0 +1,23 @@
+[package]
+name = "esper-trainer"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Trains Esper's king-bucketed evaluation network with bullet"
+
+# Standalone: not part of the engine's build.
+[workspace]
+
+[dependencies]
+bulletformat = "1.8.0"
+
+# The GPU backend follows the platform: Metal on macOS, CUDA (NVIDIA) elsewhere.
+# For an AMD GPU, change "cuda" to "rocm" below.
+[target.'cfg(target_os = "macos")'.dependencies]
+bullet = { git = "https://github.com/jw1912/bullet", rev = "d8a6bee", package = "bullet_lib", features = ["metal"] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+bullet = { git = "https://github.com/jw1912/bullet", rev = "d8a6bee", package = "bullet_lib", features = ["cuda"] }
+
+[profile.release]
+opt-level = 3

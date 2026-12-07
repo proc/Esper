@@ -99,6 +99,8 @@ pub struct Network {
     /// Set when the file is a small network (see `small.rs`); the fields above
     /// are then unused.
     pub small: Option<crate::small::SmallNet>,
+    /// Set when the file is a king-bucketed network (see `bucketed.rs`).
+    pub bucketed: Option<crate::bucketed::BucketNet>,
     pub description: String,
 }
 
@@ -218,8 +220,22 @@ impl Network {
     }
 
     pub fn from_bytes(data: &'static [u8]) -> Result<Network, String> {
-        if crate::small::SmallNet::is_small_file(data) {
-            let small = crate::small::SmallNet::from_bytes(data)?;
+        let small = if crate::small::SmallNet::is_small_file(data) {
+            Some(crate::small::SmallNet::from_bytes(data)?)
+        } else {
+            None
+        };
+        let bucketed = if crate::bucketed::BucketNet::is_bucketed_file(data) {
+            Some(crate::bucketed::BucketNet::from_bytes(data)?)
+        } else {
+            None
+        };
+        if small.is_some() || bucketed.is_some() {
+            let description = match (&small, &bucketed) {
+                (Some(n), _) => n.description(),
+                (_, Some(n)) => n.description(),
+                _ => unreachable!(),
+            };
             return Ok(Network {
                 data: &[],
                 _backing: None,
@@ -230,8 +246,9 @@ impl Network {
                 stacks: Vec::new(),
                 stack_index: [0; RAW_STACKS],
                 luts: build_luts(),
-                description: small.description(),
-                small: Some(small),
+                description,
+                small,
+                bucketed,
             });
         }
         if data.len() < 12 {
@@ -342,6 +359,7 @@ impl Network {
             stack_index,
             luts: build_luts(),
             small: None,
+            bucketed: None,
             description,
         })
     }
@@ -1187,6 +1205,7 @@ pub struct NnueState {
     threats_ply: usize,
     /// Accumulators for a small network; everything above is then left empty.
     small: Option<crate::small::SmallState>,
+    bucketed: Option<crate::bucketed::BucketState>,
 }
 
 /// Above this many changed squares a threat refresh starts from scratch rather
@@ -1988,7 +2007,8 @@ fn compute_psq_diff(cur: &mut Entry, p0: &Position, p1: &Position, persp: usize)
 impl NnueState {
     pub fn new(net: Arc<Network>, max_ply: usize) -> NnueState {
         let small = net.small.as_ref().map(|n| crate::small::SmallState::new(n, max_ply));
-        let (max_ply, caches) = if small.is_some() { (0, 0) } else { (max_ply, 2 * 3 * 64) };
+        let bucketed = net.bucketed.as_ref().map(|n| crate::bucketed::BucketState::new(n, max_ply));
+        let (max_ply, caches) = if small.is_some() || bucketed.is_some() { (0, 0) } else { (max_ply, 2 * 3 * 64) };
         let mut entries = Vec::with_capacity(max_ply);
         for _ in 0..max_ply {
             entries.push(Entry {
@@ -2019,6 +2039,7 @@ impl NnueState {
             threats_len: 0,
             threats_ply: usize::MAX,
             small,
+            bucketed,
         }
     }
 
@@ -2026,12 +2047,15 @@ impl NnueState {
     /// the Stockfish network's post-processing.
     #[inline(always)]
     pub fn is_small(&self) -> bool {
-        self.small.is_some()
+        self.small.is_some() || self.bucketed.is_some()
     }
 
     /// Start a new stack: the position at ply 0 is unrelated to anything before.
     pub fn reset(&mut self) {
         if let Some(s) = &mut self.small {
+            return s.reset();
+        }
+        if let Some(s) = &mut self.bucketed {
             return s.reset();
         }
         let e = &mut self.entries[0];
@@ -2047,6 +2071,9 @@ impl NnueState {
     /// mark accumulator/threat state as pending so diffs are only computed if evaluated.
     pub fn push(&mut self, stack: &[Position], j: usize, mv: Move) {
         if let Some(s) = &mut self.small {
+            return s.push(j);
+        }
+        if let Some(s) = &mut self.bucketed {
             return s.push(j);
         }
         if self.threats_ply == j {
@@ -2400,6 +2427,9 @@ impl NnueState {
     pub fn evaluate(&mut self, stack: &[Position], ply: usize) -> i32 {
         if let Some(s) = &mut self.small {
             return s.evaluate(self.net.small.as_ref().unwrap(), stack, ply);
+        }
+        if let Some(s) = &mut self.bucketed {
+            return s.evaluate(self.net.bucketed.as_ref().unwrap(), stack, ply);
         }
         // Fast path: both perspectives need a 1-ply incremental update from ply - 1.
         // Threat rows of persp 0 are prefetched inside `compute_tp_diff_opt` as soon

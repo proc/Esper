@@ -69,7 +69,7 @@ time and ignores the variable.
 ## Training your own network
 
 `esper datagen` plays self-play games and writes the positions it meets, scored
-by the search, with the game result. Two trainers can use them.
+by the search, with the game result. Three trainers can use them.
 
 Games can also come from PGN files instead of self-play:
 
@@ -131,6 +131,57 @@ network, and it needs a lot of data (a hundred million positions is a sensible
 start; `datagen` produces roughly a thousand a second on eight cores at 5000
 nodes). Compare networks with
 `tools/sprt.py --new-option EvalFile=my.esprnet`.
+
+### A king-bucketed network, trained with bullet
+
+For data in the billions of positions, `trainer/` trains a larger network with
+[bullet](https://github.com/jw1912/bullet) on the GPU: Apple Metal on macOS, NVIDIA CUDA
+elsewhere (needs the CUDA toolkit; `trainer/Cargo.toml` says how to switch to
+AMD's ROCm). `src/bucketed.rs` reads it:
+
+* inputs: 768 per perspective in each of 10 king buckets, with the board
+  mirrored left-right when that side's king is on files e-h;
+* a 1024-wide first layer, clipped, with its two halves multiplied pairwise;
+* then 16 -> 32 -> 1, with a separate set of these layers for each of 8
+  buckets chosen by how many pieces are on the board.
+
+```bash
+cd trainer && cargo build --release
+```
+
+```bash
+trainer/target/release/esper-trainer convert out=data.bin data.txt more.txt
+```
+
+converts `datagen`'s text to bullet's 32-byte format without holding it in
+memory. It also reads the `.packed` files `tools/train.py` makes; give either a
+text file or its `.packed` copy, not both, or those positions count twice. Shuffle it with bullet's own tool (build it from a bullet checkout with
+`cargo build --release -p bullet-utils`), which also works on files larger than
+memory:
+
+```bash
+bullet-utils shuffle --input data.bin --output shuffled.bin --mem-used-mb 16000
+```
+
+```bash
+trainer/target/release/esper-trainer train data=shuffled.bin out=checkpoints superbatches=200
+```
+
+A superbatch is 100 million positions (`batches=6104` of 16384). The learning
+rate falls along a cosine to `lr * 0.3^5` by the last superbatch. A checkpoint
+is saved every `save=10` superbatches, and `resume=checkpoints/esper-100
+start=101` carries on from one. An M1 Max trains about 240,000 positions a
+second, so a superbatch takes about 7 minutes and 200 of them about a day.
+Then:
+
+```bash
+trainer/target/release/esper-trainer pack checkpoints/esper-200 big.esprnet
+```
+
+and `setoption name EvalFile value big.esprnet`. `esper-trainer eval CHECKPOINT
+FEN...` prints bullet's own evaluation of positions, for checking the engine's
+(`eval` after `position fen ...`); the two agree to within a few centipawns,
+which is rounding in the integer network.
 
 ### The Stockfish architecture, on your data
 
