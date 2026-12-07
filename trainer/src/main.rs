@@ -434,9 +434,13 @@ const BINPACK_UNITS_PER_CP: f32 = 2.7;
 /// Which binpack positions are trained on: the usual choice for Stockfish data,
 /// and what `esper datagen` keeps of its own games. Not the opening, not a
 /// position in check or one where the move played is a capture or promotion
-/// (their scores are not quiet), and no missing or mate scores.
+/// (their scores are not quiet), and no missing or mate scores. Some files
+/// hold entries with no move at all, which are dropped before the board is asked
+/// about the move's squares.
 fn keep_binpack_entry(entry: &TrainingDataEntry) -> bool {
     entry.ply >= 16
+        && entry.mv.from().index() < 64
+        && entry.mv.to().index() < 64
         && !entry.pos.is_checked(entry.pos.side_to_move())
         && entry.score.unsigned_abs() <= 10_000
         && entry.mv.mtype() == MoveType::Normal
