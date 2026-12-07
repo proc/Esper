@@ -214,9 +214,13 @@ impl SmallState {
 pub(crate) fn apply(dst: &mut [i16], src: &[i16], table: &[i16], adds: &[usize], subs: &[usize]) {
     let h = dst.len();
     debug_assert!(src.len() == h && adds.iter().chain(subs).all(|&f| (f + 1) * h <= table.len()));
+    if adds.is_empty() && subs.is_empty() {
+        dst.copy_from_slice(src);
+        return;
+    }
     match simd::level() {
         // SAFETY: `level()` only reports a path this CPU can run; the rows are in
-        // bounds (each feature index is below 768, and `table` holds 768 rows).
+        // bounds (each feature index is within `table.len() / h`).
         #[cfg(target_arch = "x86_64")]
         Level::Avx512 | Level::Avx512Vnni => unsafe { x86::apply_avx512(dst, src, table, adds, subs) },
         #[cfg(target_arch = "x86_64")]
@@ -225,6 +229,76 @@ pub(crate) fn apply(dst: &mut [i16], src: &[i16], table: &[i16], adds: &[usize],
         Level::Neon | Level::NeonDot => unsafe { arm::apply_neon(dst, src, table, adds, subs) },
         _ => apply_scalar(dst, src, table, adds, subs),
     }
+}
+
+/// One-pass cache refresh: `cache = cache + rows(adds) - rows(subs)` and
+/// `dst = cache`, avoiding a second 2 KB copy pass.
+#[inline]
+pub(crate) fn apply_refresh(dst: &mut [i16], cache: &mut [i16], table: &[i16], adds: &[usize], subs: &[usize]) {
+    let h = dst.len();
+    debug_assert!(cache.len() == h && adds.iter().chain(subs).all(|&f| (f + 1) * h <= table.len()));
+    if adds.is_empty() && subs.is_empty() {
+        dst.copy_from_slice(cache);
+        return;
+    }
+    match simd::level() {
+        #[cfg(target_arch = "x86_64")]
+        Level::Avx512 | Level::Avx512Vnni => unsafe { x86::apply_refresh_avx512(dst, cache, table, adds, subs) },
+        #[cfg(target_arch = "x86_64")]
+        Level::Avx2 | Level::Avx2Vnni => unsafe { x86::apply_refresh_avx2(dst, cache, table, adds, subs) },
+        #[cfg(target_arch = "aarch64")]
+        Level::Neon | Level::NeonDot => unsafe { arm::apply_refresh_neon(dst, cache, table, adds, subs) },
+        _ => {
+            apply_scalar(dst, cache, table, adds, subs);
+            cache.copy_from_slice(dst);
+        }
+    }
+}
+
+/// Prefetch the first 256 bytes of a weight row into L1d.
+#[inline(always)]
+pub(crate) fn prefetch_row_head(p: *const i16) {
+    #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
+    unsafe {
+        std::arch::asm!(
+            "prfm pldl1keep, [{p}]",
+            "prfm pldl1keep, [{p}, #128]",
+            p = in(reg) p,
+            options(nostack, preserves_flags, readonly),
+        );
+    }
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    unsafe {
+        std::arch::asm!(
+            "prfm pldl1keep, [{p}]",
+            "prfm pldl1keep, [{p}, #64]",
+            "prfm pldl1keep, [{p}, #128]",
+            "prfm pldl1keep, [{p}, #192]",
+            p = in(reg) p,
+            options(nostack, preserves_flags, readonly),
+        );
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use std::arch::x86_64::*;
+        let p = p as *const i8;
+        _mm_prefetch(p, _MM_HINT_T0);
+        _mm_prefetch(p.add(64), _MM_HINT_T0);
+        _mm_prefetch(p.add(128), _MM_HINT_T0);
+        _mm_prefetch(p.add(192), _MM_HINT_T0);
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    let _ = p;
+}
+
+/// Prefetch one cache line ahead inside a streaming loop.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline(always)]
+unsafe fn prefetch_ahead(p: *const i16) {
+    #[cfg(target_arch = "aarch64")]
+    std::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) p, options(nostack, preserves_flags, readonly));
+    #[cfg(target_arch = "x86_64")]
+    std::arch::x86_64::_mm_prefetch(p as *const i8, std::arch::x86_64::_MM_HINT_T0);
 }
 
 fn apply_scalar(dst: &mut [i16], src: &[i16], table: &[i16], adds: &[usize], subs: &[usize]) {
@@ -267,32 +341,125 @@ fn screlu_dot_scalar(acc: &[i16], w: &[i16], qa: i32) -> i64 {
     sum
 }
 
-/// The row update for one vector type. Running sums are kept in `$tile`
-/// registers per tile: the sums stay in registers while every row is applied,
-/// and `dst` is written once.
+/// The row update for one vector type.
+///
+/// Common move patterns — quiet (1 add, 1 sub), capture (1 add, 2 subs), and
+/// castling (2 adds, 2 subs) — use dedicated single-pass streaming loops with
+/// 4x vector unrolling and direct row pointers (no inner slice loops, no tile
+/// spills). General multi-row updates (refreshes) precompute row pointers once
+/// and keep `$tile` running sums in registers per tile.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 macro_rules! apply_kernel {
-    ($name:ident, $feat:literal, $vec:ty, $lanes:expr, $tile:expr, $load:ident, $store:ident, $add:ident, $sub:ident) => {
+    ($name:ident, $refresh:ident, $feat:literal, $vec:ty, $lanes:expr, $tile:expr, $load:ident, $store:ident, $add:ident, $sub:ident) => {
         #[target_feature(enable = $feat)]
         pub unsafe fn $name(dst: &mut [i16], src: &[i16], table: &[i16], adds: &[usize], subs: &[usize]) {
             const L: usize = $lanes;
             const TILE: usize = $tile;
+            // Process 128 bytes per step on NEON (8x8 i16 = 1 Apple cache line)
+            // and 128-256 bytes on x86 (4 vectors), so one prefetch per row per step
+            // lands on a distinct cache line.
+            const U: usize = if L == 8 { 8 } else { 4 };
+            const STEP: usize = U * L;
             let h = dst.len();
             let (d, s, t) = (dst.as_mut_ptr(), src.as_ptr(), table.as_ptr());
+            match (adds, subs) {
+                (&[fa0], &[fs0]) if h % STEP == 0 => {
+                    let (a0, s0) = (t.add(fa0 * h), t.add(fs0 * h));
+                    let mut i = 0;
+                    while i < h {
+                        if i + 256 < h {
+                            super::prefetch_ahead(a0.add(i + 256));
+                            super::prefetch_ahead(s0.add(i + 256));
+                        }
+                        for k in 0..U {
+                            let o = i + k * L;
+                            let v = $sub(
+                                $add($load(s.add(o) as *const _), $load(a0.add(o) as *const _)),
+                                $load(s0.add(o) as *const _),
+                            );
+                            $store(d.add(o) as *mut _, v);
+                        }
+                        i += STEP;
+                    }
+                    return;
+                }
+                (&[fa0], &[fs0, fs1]) if h % STEP == 0 => {
+                    let (a0, s0, s1) = (t.add(fa0 * h), t.add(fs0 * h), t.add(fs1 * h));
+                    let mut i = 0;
+                    while i < h {
+                        if i + 256 < h {
+                            super::prefetch_ahead(a0.add(i + 256));
+                            super::prefetch_ahead(s0.add(i + 256));
+                            super::prefetch_ahead(s1.add(i + 256));
+                        }
+                        for k in 0..U {
+                            let o = i + k * L;
+                            let v = $sub(
+                                $sub(
+                                    $add($load(s.add(o) as *const _), $load(a0.add(o) as *const _)),
+                                    $load(s0.add(o) as *const _),
+                                ),
+                                $load(s1.add(o) as *const _),
+                            );
+                            $store(d.add(o) as *mut _, v);
+                        }
+                        i += STEP;
+                    }
+                    return;
+                }
+                (&[fa0, fa1], &[fs0, fs1]) if h % STEP == 0 => {
+                    let (a0, a1, s0, s1) = (t.add(fa0 * h), t.add(fa1 * h), t.add(fs0 * h), t.add(fs1 * h));
+                    let mut i = 0;
+                    while i < h {
+                        if i + 256 < h {
+                            super::prefetch_ahead(a0.add(i + 256));
+                            super::prefetch_ahead(a1.add(i + 256));
+                            super::prefetch_ahead(s0.add(i + 256));
+                            super::prefetch_ahead(s1.add(i + 256));
+                        }
+                        for k in 0..U {
+                            let o = i + k * L;
+                            let v = $sub(
+                                $sub(
+                                    $add(
+                                        $add($load(s.add(o) as *const _), $load(a0.add(o) as *const _)),
+                                        $load(a1.add(o) as *const _),
+                                    ),
+                                    $load(s0.add(o) as *const _),
+                                ),
+                                $load(s1.add(o) as *const _),
+                            );
+                            $store(d.add(o) as *mut _, v);
+                        }
+                        i += STEP;
+                    }
+                    return;
+                }
+                _ => {}
+            }
+            let mut add_p = [std::ptr::null::<i16>(); 32];
+            let mut sub_p = [std::ptr::null::<i16>(); 32];
+            let (na, ns) = (adds.len().min(32), subs.len().min(32));
+            for (p, &f) in add_p[..na].iter_mut().zip(adds) {
+                *p = t.add(f * h);
+            }
+            for (p, &f) in sub_p[..ns].iter_mut().zip(subs) {
+                *p = t.add(f * h);
+            }
             let mut i = 0;
             while i + TILE * L <= h {
                 let mut r: [$vec; TILE] = [std::mem::zeroed(); TILE];
                 for k in 0..TILE {
                     r[k] = $load(s.add(i + k * L) as *const _);
                 }
-                for &f in adds {
-                    let row = t.add(f * h + i);
+                for &base in &add_p[..na] {
+                    let row = base.add(i);
                     for k in 0..TILE {
                         r[k] = $add(r[k], $load(row.add(k * L) as *const _));
                     }
                 }
-                for &f in subs {
-                    let row = t.add(f * h + i);
+                for &base in &sub_p[..ns] {
+                    let row = base.add(i);
                     for k in 0..TILE {
                         r[k] = $sub(r[k], $load(row.add(k * L) as *const _));
                     }
@@ -304,11 +471,11 @@ macro_rules! apply_kernel {
             }
             while i + L <= h {
                 let mut r = $load(s.add(i) as *const _);
-                for &f in adds {
-                    r = $add(r, $load(t.add(f * h + i) as *const _));
+                for &base in &add_p[..na] {
+                    r = $add(r, $load(base.add(i) as *const _));
                 }
-                for &f in subs {
-                    r = $sub(r, $load(t.add(f * h + i) as *const _));
+                for &base in &sub_p[..ns] {
+                    r = $sub(r, $load(base.add(i) as *const _));
                 }
                 $store(d.add(i) as *mut _, r);
                 i += L;
@@ -316,12 +483,88 @@ macro_rules! apply_kernel {
             // Widths that are not a multiple of the vector length.
             while i < h {
                 let mut v = *s.add(i);
-                for &f in adds {
-                    v = v.wrapping_add(*t.add(f * h + i));
+                for &base in &add_p[..na] {
+                    v = v.wrapping_add(*base.add(i));
                 }
-                for &f in subs {
-                    v = v.wrapping_sub(*t.add(f * h + i));
+                for &base in &sub_p[..ns] {
+                    v = v.wrapping_sub(*base.add(i));
                 }
+                *d.add(i) = v;
+                i += 1;
+            }
+        }
+
+        #[target_feature(enable = $feat)]
+        pub unsafe fn $refresh(dst: &mut [i16], cache: &mut [i16], table: &[i16], adds: &[usize], subs: &[usize]) {
+            const L: usize = $lanes;
+            const TILE: usize = $tile;
+            let h = dst.len();
+            let (d, c, t) = (dst.as_mut_ptr(), cache.as_mut_ptr(), table.as_ptr());
+            let mut add_p = [std::ptr::null::<i16>(); 32];
+            let mut sub_p = [std::ptr::null::<i16>(); 32];
+            let (na, ns) = (adds.len().min(32), subs.len().min(32));
+            for (p, &f) in add_p[..na].iter_mut().zip(adds) {
+                let row = t.add(f * h);
+                super::prefetch_row_head(row);
+                *p = row;
+            }
+            for (p, &f) in sub_p[..ns].iter_mut().zip(subs) {
+                let row = t.add(f * h);
+                super::prefetch_row_head(row);
+                *p = row;
+            }
+            let mut i = 0;
+            while i + TILE * L <= h {
+                let mut r: [$vec; TILE] = [std::mem::zeroed(); TILE];
+                for k in 0..TILE {
+                    r[k] = $load(c.add(i + k * L) as *const _);
+                }
+                let has_next = i + 2 * TILE * L <= h;
+                for &base in &add_p[..na] {
+                    let row = base.add(i);
+                    if has_next {
+                        super::prefetch_ahead(row.add(TILE * L));
+                    }
+                    for k in 0..TILE {
+                        r[k] = $add(r[k], $load(row.add(k * L) as *const _));
+                    }
+                }
+                for &base in &sub_p[..ns] {
+                    let row = base.add(i);
+                    if has_next {
+                        super::prefetch_ahead(row.add(TILE * L));
+                    }
+                    for k in 0..TILE {
+                        r[k] = $sub(r[k], $load(row.add(k * L) as *const _));
+                    }
+                }
+                for k in 0..TILE {
+                    $store(c.add(i + k * L) as *mut _, r[k]);
+                    $store(d.add(i + k * L) as *mut _, r[k]);
+                }
+                i += TILE * L;
+            }
+            while i + L <= h {
+                let mut r = $load(c.add(i) as *const _);
+                for &base in &add_p[..na] {
+                    r = $add(r, $load(base.add(i) as *const _));
+                }
+                for &base in &sub_p[..ns] {
+                    r = $sub(r, $load(base.add(i) as *const _));
+                }
+                $store(c.add(i) as *mut _, r);
+                $store(d.add(i) as *mut _, r);
+                i += L;
+            }
+            while i < h {
+                let mut v = *c.add(i);
+                for &base in &add_p[..na] {
+                    v = v.wrapping_add(*base.add(i));
+                }
+                for &base in &sub_p[..ns] {
+                    v = v.wrapping_sub(*base.add(i));
+                }
+                *c.add(i) = v;
                 *d.add(i) = v;
                 i += 1;
             }
@@ -333,9 +576,21 @@ macro_rules! apply_kernel {
 mod x86 {
     use std::arch::x86_64::*;
 
-    apply_kernel!(apply_avx2, "avx2", __m256i, 16, 8, _mm256_loadu_si256, _mm256_storeu_si256, _mm256_add_epi16, _mm256_sub_epi16);
+    apply_kernel!(
+        apply_avx2,
+        apply_refresh_avx2,
+        "avx2",
+        __m256i,
+        16,
+        8,
+        _mm256_loadu_si256,
+        _mm256_storeu_si256,
+        _mm256_add_epi16,
+        _mm256_sub_epi16
+    );
     apply_kernel!(
         apply_avx512,
+        apply_refresh_avx512,
         "avx512f,avx512bw",
         __m512i,
         32,
@@ -401,7 +656,18 @@ mod arm {
     use std::arch::aarch64::*;
 
     // 16 of the 32 registers hold sums: 256 bytes of accumulator per tile.
-    apply_kernel!(apply_neon, "neon", int16x8_t, 8, 16, vld1q_s16, vst1q_s16, vaddq_s16, vsubq_s16);
+    apply_kernel!(
+        apply_neon,
+        apply_refresh_neon,
+        "neon",
+        int16x8_t,
+        8,
+        16,
+        vld1q_s16,
+        vst1q_s16,
+        vaddq_s16,
+        vsubq_s16
+    );
 
     /// `v * y` is exact in i32, and so is that times `v` (see the x86 paths);
     /// the products are summed pairwise into i64.

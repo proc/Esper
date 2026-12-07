@@ -45,6 +45,53 @@ const INTERNAL_PER_100CP: f32 = 290.0;
 /// the embedded network does.
 const PRODUCT_SHIFT: u32 = 9;
 
+/// `i16` feature-weight table backed by 2 MB huge pages on Linux/Windows when
+/// available, avoiding 4 KB TLB misses across the ~15 MB table.
+struct FtWeights {
+    ptr: *const i16,
+    len: usize,
+    _large: Option<crate::mem::LargeAlloc>,
+    _vec: Option<Vec<i16>>,
+}
+
+unsafe impl Send for FtWeights {}
+unsafe impl Sync for FtWeights {}
+
+impl FtWeights {
+    fn from_bytes(raw: &[u8]) -> FtWeights {
+        let len = raw.len() / 2;
+        if crate::mem::ENABLED && raw.len() >= 1024 * 1024 {
+            if let Some(large) = crate::mem::LargeAlloc::new(raw.len()) {
+                let ptr = large.as_ptr() as *mut i16;
+                // SAFETY: `large` holds at least `raw.len()` bytes aligned to 2 MB.
+                #[cfg(target_endian = "little")]
+                unsafe {
+                    core::ptr::copy_nonoverlapping(raw.as_ptr(), ptr as *mut u8, len * 2);
+                }
+                #[cfg(target_endian = "big")]
+                unsafe {
+                    for (i, c) in raw.chunks_exact(2).enumerate() {
+                        *ptr.add(i) = i16::from_le_bytes([c[0], c[1]]);
+                    }
+                }
+                return FtWeights { ptr, len, _large: Some(large), _vec: None };
+            }
+        }
+        let v: Vec<i16> = raw.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
+        let ptr = v.as_ptr();
+        FtWeights { ptr, len: v.len(), _large: None, _vec: Some(v) }
+    }
+}
+
+impl std::ops::Deref for FtWeights {
+    type Target = [i16];
+    #[inline(always)]
+    fn deref(&self) -> &[i16] {
+        // SAFETY: `ptr` points to `len` initialized `i16` elements for the life of `self`.
+        unsafe { core::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
 pub struct BucketNet {
     hl: usize,
     q0: i32,
@@ -52,7 +99,7 @@ pub struct BucketNet {
     /// King bucket by square, the square seen from the perspective.
     bucket: [u8; 64],
     /// `768 * input_buckets` rows of `hl`.
-    ft_w: Vec<i16>,
+    ft_w: FtWeights,
     ft_b: Vec<i16>,
     /// Layer 1 weights by group of four inputs: `[output bucket][group][L2][4]`,
     /// so each nonzero group adds one 64-byte block to the bucket's 16 sums.
@@ -113,7 +160,7 @@ impl BucketNet {
         };
         let i16s = |s: &[u8]| s.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>();
         let f32s = |s: &[u8]| s.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<_>>();
-        let ft_w = i16s(take(2 * 768 * ib * hl));
+        let ft_w = FtWeights::from_bytes(take(2 * 768 * ib * hl));
         let ft_b = i16s(take(2 * hl));
         let l1_w: Vec<i8> = take(ob * L2 * hl).iter().map(|&b| b as i8).collect();
         let mut l1_g = vec![0i8; ob * hl * L2];
@@ -494,13 +541,19 @@ mod x86 {
             _mm256_storeu_ps(h1.as_mut_ptr().add(8 * q), clip_sq(v));
         }
         let mut h2 = [_mm256_setzero_ps(); L3 / 8];
+        let h0 = _mm256_set1_ps(h1[0]);
         for (q, o) in h2.iter_mut().enumerate() {
-            let w = |j: usize| _mm256_loadu_ps(w2.as_ptr().add(j * L3 + 8 * q));
-            let mut s = _mm256_mul_ps(_mm256_set1_ps(h1[0]), w(0));
-            for j in 1..L2 {
-                s = _mm256_add_ps(s, _mm256_mul_ps(_mm256_set1_ps(h1[j]), w(j)));
+            *o = _mm256_mul_ps(h0, _mm256_loadu_ps(w2.as_ptr().add(8 * q)));
+        }
+        for j in 1..L2 {
+            let hj = _mm256_set1_ps(h1[j]);
+            let row = w2.as_ptr().add(j * L3);
+            for (q, o) in h2.iter_mut().enumerate() {
+                *o = _mm256_add_ps(*o, _mm256_mul_ps(hj, _mm256_loadu_ps(row.add(8 * q))));
             }
-            *o = clip_sq(_mm256_add_ps(s, _mm256_loadu_ps(b2.as_ptr().add(8 * q))));
+        }
+        for (q, o) in h2.iter_mut().enumerate() {
+            *o = clip_sq(_mm256_add_ps(*o, _mm256_loadu_ps(b2.as_ptr().add(8 * q))));
         }
         let mut lane = _mm256_mul_ps(h2[0], _mm256_loadu_ps(w3.as_ptr()));
         for r in 1..L3 / 8 {
@@ -517,12 +570,30 @@ mod arm {
     use super::{L2, L3, NNZ_TABLE};
     use std::arch::aarch64::*;
 
-    /// `(a * b) >> 9` for `a`, `b` in 0..=255 is the doubling high multiply of
-    /// `a << 6` (which still fits an i16) and `b`, exactly. As on x86, `b` is
-    /// only clipped from above: a negative `b` gives a product that is negative
-    /// or zero, which the saturating narrowing to bytes turns into zero.
+    /// Compute 16 output bytes `(a * b) >> 9`: when `q0 == 255`, `vqmovun_s16`
+    /// saturates directly to `0..=255` in one instruction and `vmull_u8` +
+    /// `vuzp2q_u8` + `vshrq_n_u8::<1>` avoids `vqdmulhq_s16`.
+    #[inline(always)]
+    unsafe fn activate_step16<const Q255: bool>(p: *const i16, half: usize, o: usize, zero: int16x8_t, max: int16x8_t) -> uint8x16_t {
+        if Q255 {
+            let x0 = vqmovun_s16(vld1q_s16(p.add(o)));
+            let x1 = vqmovun_s16(vld1q_s16(p.add(o + 8)));
+            let y0 = vqmovun_s16(vld1q_s16(p.add(half + o)));
+            let y1 = vqmovun_s16(vld1q_s16(p.add(half + o + 8)));
+            let m0 = vreinterpretq_u8_u16(vmull_u8(x0, y0));
+            let m1 = vreinterpretq_u8_u16(vmull_u8(x1, y1));
+            vshrq_n_u8::<1>(vuzp2q_u8(m0, m1))
+        } else {
+            let prod = |off: usize| {
+                let a = vshlq_n_s16::<6>(vminq_s16(vmaxq_s16(vld1q_s16(p.add(off)), zero), max));
+                vqdmulhq_s16(a, vminq_s16(vld1q_s16(p.add(half + off)), max))
+            };
+            vqmovun_high_s16(vqmovun_s16(prod(o)), prod(o + 8))
+        }
+    }
+
     #[target_feature(enable = "neon")]
-    pub unsafe fn activate_neon(us: &[i16], them: &[i16], q0: i32, x: &mut [u8], nnz: &mut [u16]) -> usize {
+    unsafe fn activate_neon_impl<const Q255: bool>(us: &[i16], them: &[i16], q0: i32, x: &mut [u8], nnz: &mut [u16]) -> usize {
         let half = us.len() / 2;
         let (zero, max) = (vdupq_n_s16(0), vdupq_n_s16(q0 as i16));
         let bits = vld1q_u16([1u16, 2, 4, 8, 16, 32, 64, 128].as_ptr());
@@ -530,13 +601,9 @@ mod arm {
         let mut n = 0;
         for (h, acc) in [us, them].into_iter().enumerate() {
             let (p, base) = (acc.as_ptr(), h * half);
-            let product = |o: usize| {
-                let a = vshlq_n_s16::<6>(vminq_s16(vmaxq_s16(vld1q_s16(p.add(o)), zero), max));
-                vqdmulhq_s16(a, vminq_s16(vld1q_s16(p.add(half + o)), max))
-            };
-            let bytes = |o: usize| vqmovun_high_s16(vqmovun_s16(product(o)), product(o + 8));
             for k in (0..half).step_by(32) {
-                let (v0, v1) = (bytes(k), bytes(k + 16));
+                let v0 = activate_step16::<Q255>(p, half, k, zero, max);
+                let v1 = activate_step16::<Q255>(p, half, k + 16, zero, max);
                 vst1q_u8(xp.add(base + k), v0);
                 vst1q_u8(xp.add(base + k + 16), v1);
                 // One bit per group of four bytes that is not all zero.
@@ -552,10 +619,142 @@ mod arm {
         n
     }
 
+    /// `(a * b) >> 9` for `a`, `b` in 0..=q0.
+    #[target_feature(enable = "neon")]
+    pub unsafe fn activate_neon(us: &[i16], them: &[i16], q0: i32, x: &mut [u8], nnz: &mut [u16]) -> usize {
+        if q0 == 255 {
+            activate_neon_impl::<true>(us, them, q0, x, nnz)
+        } else {
+            activate_neon_impl::<false>(us, them, q0, x, nnz)
+        }
+    }
+
+    /// Bitset variant for `NeonDot`: records non-zero 4-byte groups directly
+    /// into 64-bit words (no `NNZ_TABLE` lookup, no `count_ones`, no loop-carried
+    /// index dependency).
+    #[target_feature(enable = "neon")]
+    unsafe fn activate_neon_bits_impl<const Q255: bool>(us: &[i16], them: &[i16], q0: i32, x: &mut [u8], bitset: &mut [u64]) {
+        let half = us.len() / 2;
+        let (zero, max) = (vdupq_n_s16(0), vdupq_n_s16(q0 as i16));
+        const MASK8: [u16; 8] = [1, 16, 2, 32, 4, 64, 8, 128];
+        let mask8 = vld1q_u16(MASK8.as_ptr());
+        let xp = x.as_mut_ptr();
+        let mut word = 0u64;
+        let mut byte_idx = 0usize;
+        for (h, acc) in [us, them].into_iter().enumerate() {
+            let (p, base) = (acc.as_ptr(), h * half);
+            for k in (0..half).step_by(32) {
+                let v0 = activate_step16::<Q255>(p, half, k, zero, max);
+                let v1 = activate_step16::<Q255>(p, half, k + 16, zero, max);
+                vst1q_u8(xp.add(base + k), v0);
+                vst1q_u8(xp.add(base + k + 16), v1);
+                let (g0, g1) = (vreinterpretq_u32_u8(v0), vreinterpretq_u32_u8(v1));
+                let t0 = vreinterpretq_u16_u32(vtstq_u32(g0, g0));
+                let t1 = vreinterpretq_u16_u32(vtstq_u32(g1, g1));
+                let byte = vaddvq_u16(vandq_u16(vtrn1q_u16(t0, t1), mask8)) as u64;
+                word |= byte << (8 * (byte_idx & 7));
+                byte_idx += 1;
+                if byte_idx & 7 == 0 {
+                    *bitset.get_unchecked_mut((byte_idx >> 3) - 1) = word;
+                    word = 0;
+                }
+            }
+        }
+        if byte_idx & 7 != 0 {
+            *bitset.get_unchecked_mut(byte_idx >> 3) = word;
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub unsafe fn activate_neon_bits(us: &[i16], them: &[i16], q0: i32, x: &mut [u8], bitset: &mut [u64]) {
+        if q0 == 255 {
+            activate_neon_bits_impl::<true>(us, them, q0, x, bitset);
+        } else {
+            activate_neon_bits_impl::<false>(us, them, q0, x, bitset);
+        }
+    }
+
+    /// Walk the 64-bit non-zero group bitset directly, unrolled 4x into 16
+    /// NEON accumulators to saturate 4-wide Apple Silicon NEON pipes.
+    #[target_feature(enable = "neon,dotprod")]
+    pub unsafe fn layer1_neon_dot_bits(x: &[u8], bitset: &[u64], w: &[i8], out: &mut [i32; L2]) {
+        let (xp, wp) = (x.as_ptr() as *const u32, w.as_ptr());
+        let mut a = [vdupq_n_s32(0); 4];
+        let mut b = [vdupq_n_s32(0); 4];
+        let mut c = [vdupq_n_s32(0); 4];
+        let mut d = [vdupq_n_s32(0); 4];
+        for (wi, &word) in bitset.iter().enumerate() {
+            let mut bits = word;
+            let base = wi * 64;
+            let xbase = xp.add(base);
+            let wbase = wp.add(base * 4 * L2);
+            while bits != 0 {
+                let g0 = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                if bits == 0 {
+                    let i0 = vreinterpretq_s8_u32(vld1q_dup_u32(xbase.add(g0)));
+                    let w0 = wbase.add(g0 * 4 * L2);
+                    for q in 0..4 {
+                        a[q] = vdotq_s32(a[q], vld1q_s8(w0.add(16 * q)), i0);
+                    }
+                    break;
+                }
+                let g1 = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                if bits == 0 {
+                    let i0 = vreinterpretq_s8_u32(vld1q_dup_u32(xbase.add(g0)));
+                    let i1 = vreinterpretq_s8_u32(vld1q_dup_u32(xbase.add(g1)));
+                    let w0 = wbase.add(g0 * 4 * L2);
+                    let w1 = wbase.add(g1 * 4 * L2);
+                    for q in 0..4 {
+                        a[q] = vdotq_s32(a[q], vld1q_s8(w0.add(16 * q)), i0);
+                        b[q] = vdotq_s32(b[q], vld1q_s8(w1.add(16 * q)), i1);
+                    }
+                    break;
+                }
+                let g2 = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                if bits == 0 {
+                    let i0 = vreinterpretq_s8_u32(vld1q_dup_u32(xbase.add(g0)));
+                    let i1 = vreinterpretq_s8_u32(vld1q_dup_u32(xbase.add(g1)));
+                    let i2 = vreinterpretq_s8_u32(vld1q_dup_u32(xbase.add(g2)));
+                    let w0 = wbase.add(g0 * 4 * L2);
+                    let w1 = wbase.add(g1 * 4 * L2);
+                    let w2 = wbase.add(g2 * 4 * L2);
+                    for q in 0..4 {
+                        a[q] = vdotq_s32(a[q], vld1q_s8(w0.add(16 * q)), i0);
+                        b[q] = vdotq_s32(b[q], vld1q_s8(w1.add(16 * q)), i1);
+                        c[q] = vdotq_s32(c[q], vld1q_s8(w2.add(16 * q)), i2);
+                    }
+                    break;
+                }
+                let g3 = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let i0 = vreinterpretq_s8_u32(vld1q_dup_u32(xbase.add(g0)));
+                let i1 = vreinterpretq_s8_u32(vld1q_dup_u32(xbase.add(g1)));
+                let i2 = vreinterpretq_s8_u32(vld1q_dup_u32(xbase.add(g2)));
+                let i3 = vreinterpretq_s8_u32(vld1q_dup_u32(xbase.add(g3)));
+                let w0 = wbase.add(g0 * 4 * L2);
+                let w1 = wbase.add(g1 * 4 * L2);
+                let w2 = wbase.add(g2 * 4 * L2);
+                let w3 = wbase.add(g3 * 4 * L2);
+                for q in 0..4 {
+                    a[q] = vdotq_s32(a[q], vld1q_s8(w0.add(16 * q)), i0);
+                    b[q] = vdotq_s32(b[q], vld1q_s8(w1.add(16 * q)), i1);
+                    c[q] = vdotq_s32(c[q], vld1q_s8(w2.add(16 * q)), i2);
+                    d[q] = vdotq_s32(d[q], vld1q_s8(w3.add(16 * q)), i3);
+                }
+            }
+        }
+        for q in 0..4 {
+            vst1q_s32(out.as_mut_ptr().add(4 * q), vaddq_s32(vaddq_s32(a[q], b[q]), vaddq_s32(c[q], d[q])));
+        }
+    }
+
     /// One layer 1 kernel: `$dot(sums, weights, inputs)` adds the products of 16
     /// weights with the group's 4 inputs (repeated) to 4 sums. Groups are taken
-    /// two at a time into separate sums, so one group's add does not wait on
-    /// the last, and all 8 sums stay in registers.
+    /// four at a time into separate sums to hide `sdot` latency and saturate
+    /// 4-wide NEON pipes.
     macro_rules! layer1_neon_fn {
         ($name:ident, $feat:literal, $dot:expr) => {
             #[target_feature(enable = $feat)]
@@ -564,24 +763,32 @@ mod arm {
                 let dot = $dot;
                 // Inputs are at most 127, so they read the same as signed bytes.
                 let input = |g: u16| vreinterpretq_s8_u32(vld1q_dup_u32(xp.add(4 * g as usize) as *const u32));
-                let (mut a, mut b) = ([vdupq_n_s32(0); 4], [vdupq_n_s32(0); 4]);
-                let mut pairs = nnz.chunks_exact(2);
-                for p in &mut pairs {
-                    let (i0, i1) = (input(p[0]), input(p[1]));
-                    let (w0, w1) = (wp.add(p[0] as usize * 4 * L2), wp.add(p[1] as usize * 4 * L2));
+                let mut a = [vdupq_n_s32(0); 4];
+                let mut b = [vdupq_n_s32(0); 4];
+                let mut c = [vdupq_n_s32(0); 4];
+                let mut d = [vdupq_n_s32(0); 4];
+                let mut quads = nnz.chunks_exact(4);
+                for p in &mut quads {
+                    let (i0, i1, i2, i3) = (input(p[0]), input(p[1]), input(p[2]), input(p[3]));
+                    let w0 = wp.add(p[0] as usize * 4 * L2);
+                    let w1 = wp.add(p[1] as usize * 4 * L2);
+                    let w2 = wp.add(p[2] as usize * 4 * L2);
+                    let w3 = wp.add(p[3] as usize * 4 * L2);
                     for q in 0..4 {
                         a[q] = dot(a[q], vld1q_s8(w0.add(16 * q)), i0);
                         b[q] = dot(b[q], vld1q_s8(w1.add(16 * q)), i1);
+                        c[q] = dot(c[q], vld1q_s8(w2.add(16 * q)), i2);
+                        d[q] = dot(d[q], vld1q_s8(w3.add(16 * q)), i3);
                     }
                 }
-                if let [g] = pairs.remainder() {
-                    let (i0, w0) = (input(*g), wp.add(*g as usize * 4 * L2));
+                for &g in quads.remainder() {
+                    let (i0, w0) = (input(g), wp.add(g as usize * 4 * L2));
                     for q in 0..4 {
                         a[q] = dot(a[q], vld1q_s8(w0.add(16 * q)), i0);
                     }
                 }
                 for q in 0..4 {
-                    vst1q_s32(out.as_mut_ptr().add(4 * q), vaddq_s32(a[q], b[q]));
+                    vst1q_s32(out.as_mut_ptr().add(4 * q), vaddq_s32(vaddq_s32(a[q], b[q]), vaddq_s32(c[q], d[q])));
                 }
             }
         };
@@ -594,8 +801,8 @@ mod arm {
         vpadalq_s16(acc, pairs)
     });
 
-    /// `tail_scalar`, four outputs at a time, adding in the same order. The
-    /// multiplies and adds are separate instructions (not fused), as there.
+    /// `tail_scalar`, four outputs at a time, adding in the same order. `h1`
+    /// stays in 4 NEON registers (`vmulq_laneq_f32`) with no stack round-trip.
     #[target_feature(enable = "neon")]
     pub unsafe fn tail_neon(sums: &[i32; L2], mul: &[f32], b1: &[f32], w2: &[f32], b2: &[f32], w3: &[f32], b3: f32) -> f32 {
         let (zero, one) = (vdupq_n_f32(0.0), vdupq_n_f32(1.0));
@@ -603,22 +810,36 @@ mod arm {
             let v = vminq_f32(vmaxq_f32(v, zero), one);
             vmulq_f32(v, v)
         };
-        let mut h1 = [0f32; L2];
-        for q in 0..L2 / 4 {
+        let mut h1 = [zero; L2 / 4];
+        for (q, dst) in h1.iter_mut().enumerate() {
             let s = vcvtq_f32_s32(vld1q_s32(sums.as_ptr().add(4 * q)));
             let v = vaddq_f32(vmulq_f32(s, vld1q_f32(mul.as_ptr().add(4 * q))), vld1q_f32(b1.as_ptr().add(4 * q)));
-            vst1q_f32(h1.as_mut_ptr().add(4 * q), clip_sq(v));
+            *dst = clip_sq(v);
         }
-        // Layer 2: each input's row of 32 weights, times the input, added to
-        // the 32 running outputs in 8 registers.
+        // Layer 2: each input's row of 32 weights, times the input lane, added
+        // to the 32 running outputs in 8 registers.
         let mut h2 = [zero; L3 / 4];
+        let wp = w2.as_ptr();
         for (q, o) in h2.iter_mut().enumerate() {
-            *o = vmulq_n_f32(vld1q_f32(w2.as_ptr().add(4 * q)), h1[0]);
+            *o = vmulq_laneq_f32::<0>(vld1q_f32(wp.add(4 * q)), h1[0]);
         }
-        for j in 1..L2 {
-            for (q, o) in h2.iter_mut().enumerate() {
-                *o = vaddq_f32(*o, vmulq_n_f32(vld1q_f32(w2.as_ptr().add(j * L3 + 4 * q)), h1[j]));
-            }
+        macro_rules! add_row {
+            ($j:expr, $vec:expr, $lane:literal) => {
+                let row = wp.add($j * L3);
+                for (q, o) in h2.iter_mut().enumerate() {
+                    *o = vaddq_f32(*o, vmulq_laneq_f32::<$lane>(vld1q_f32(row.add(4 * q)), $vec));
+                }
+            };
+        }
+        add_row!(1, h1[0], 1);
+        add_row!(2, h1[0], 2);
+        add_row!(3, h1[0], 3);
+        for g in 1..L2 / 4 {
+            let hv = h1[g];
+            add_row!(4 * g, hv, 0);
+            add_row!(4 * g + 1, hv, 1);
+            add_row!(4 * g + 2, hv, 2);
+            add_row!(4 * g + 3, hv, 3);
         }
         for (q, o) in h2.iter_mut().enumerate() {
             *o = clip_sq(vaddq_f32(*o, vld1q_f32(b2.as_ptr().add(4 * q))));
@@ -650,13 +871,15 @@ pub struct BucketState {
     /// `[ply][perspective]`, each `hl` wide, in one allocation.
     acc: Vec<i16>,
     key: Vec<[usize; 2]>,
-    ok: Vec<bool>,
+    ok: Vec<[bool; 2]>,
     /// `[perspective][king key]`.
     cache: Vec<CacheEntry>,
     keys: usize,
-    /// Layer 1 inputs and the indices of the nonzero ones.
+    /// Layer 1 inputs and the indices / bitset of the nonzero ones.
     x: Vec<u8>,
     nnz: Vec<u16>,
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+    bits: Vec<u64>,
 }
 
 impl BucketState {
@@ -669,27 +892,29 @@ impl BucketState {
             hl: net.hl,
             acc: vec![0; max_ply * 2 * net.hl],
             key: vec![[0; 2]; max_ply],
-            ok: vec![false; max_ply],
+            ok: vec![[false; 2]; max_ply],
             cache,
             keys,
             x: vec![0; net.hl],
             // Room for a full group of 8 written past the last nonzero input.
             nnz: vec![0; net.hl / 4 + 8],
+            bits: vec![0; (net.hl / 4).div_ceil(64)],
         }
     }
 
     /// Start a new stack: the position at ply 0 is unrelated to anything before.
     pub fn reset(&mut self) {
-        self.ok[0] = false;
+        self.ok[0] = [false; 2];
     }
 
     /// Register the position at ply `j`: its accumulators are not computed yet.
     #[inline(always)]
     pub fn push(&mut self, j: usize) {
-        self.ok[j] = false;
+        self.ok[j] = [false; 2];
     }
 
-    /// Perspective `persp` of ply `ply` from the cache entry for its king key.
+    /// Perspective `persp` of ply `ply` from the cache entry for its king key,
+    /// updating the cache entry and `self.acc[ply][persp]` in one pass.
     fn refresh(&mut self, net: &BucketNet, pos: &Position, ply: usize, persp: usize) {
         let key = net.king_key(pos, persp);
         let hl = self.hl;
@@ -719,64 +944,147 @@ impl BucketState {
         e.by_type = pos.by_type;
         let at = (ply * 2 + persp) * hl;
         let dst = &mut self.acc[at..at + hl];
-        apply(dst, &e.acc, net, &adds[..na], &subs[..ns]);
-        e.acc.copy_from_slice(dst);
+        crate::small::apply_refresh(dst, &mut e.acc, &net.ft_w, &adds[..na], &subs[..ns]);
         self.key[ply][persp] = key;
+        self.ok[ply][persp] = true;
     }
 
-    /// Ply `j` from ply `j - 1`: only the squares the move touched differ,
-    /// unless a king move changed its side's bucket or mirroring.
-    fn step(&mut self, net: &BucketNet, p0: &Position, p1: &Position, j: usize) {
+    /// Incremental step for one perspective from ply `j - 1` to `j` (king key unchanged).
+    #[inline(always)]
+    fn step_persp(&mut self, net: &BucketNet, p0: &Position, p1: &Position, j: usize, persp: usize) {
         let hl = self.hl;
+        let key = self.key[j - 1][persp];
+        self.key[j][persp] = key;
         let mut changed = (p0.by_color[0] ^ p1.by_color[0]) | (p0.by_color[1] ^ p1.by_color[1]);
         for pt in PAWN..=KING {
             changed |= p0.by_type[pt] ^ p1.by_type[pt];
         }
-        for persp in 0..2 {
-            let key = self.key[j - 1][persp];
-            if net.king_key(p1, persp) != key {
-                self.refresh(net, p1, j, persp);
-                continue;
-            }
-            self.key[j][persp] = key;
-            let (lo, hi) = self.acc.split_at_mut(j * 2 * hl);
-            let prev = &lo[((j - 1) * 2 + persp) * hl..((j - 1) * 2 + persp + 1) * hl];
-            let dst = &mut hi[persp * hl..(persp + 1) * hl];
-            let (mut adds, mut subs) = ([0usize; 4], [0usize; 4]);
-            let (mut na, mut ns) = (0, 0);
-            let mut c = changed;
-            while c != 0 {
-                let sq = c.trailing_zeros() as usize;
-                c &= c - 1;
-                let (old, new) = (p0.board[sq], p1.board[sq]);
-                if old != 0 && ns < 4 {
-                    subs[ns] = feature(persp, key, old, sq);
-                    ns += 1;
-                }
-                if new != 0 && na < 4 {
-                    adds[na] = feature(persp, key, new, sq);
-                    na += 1;
-                }
-            }
-            apply(dst, prev, net, &adds[..na], &subs[..ns]);
+        let (lo, hi) = self.acc.split_at_mut(j * 2 * hl);
+        let prev = &lo[((j - 1) * 2 + persp) * hl..((j - 1) * 2 + persp + 1) * hl];
+        let dst = &mut hi[persp * hl..(persp + 1) * hl];
+        if changed == 0 {
+            dst.copy_from_slice(prev);
+            self.ok[j][persp] = true;
+            return;
         }
-        self.ok[j] = true;
+        let (mut adds, mut subs) = ([0usize; 4], [0usize; 4]);
+        let (mut na, mut ns) = (0, 0);
+        let mut c = changed;
+        while c != 0 {
+            let sq = c.trailing_zeros() as usize;
+            c &= c - 1;
+            let (old, new) = (p0.board[sq], p1.board[sq]);
+            if old != 0 && ns < 4 {
+                subs[ns] = feature(persp, key, old, sq);
+                ns += 1;
+            }
+            if new != 0 && na < 4 {
+                adds[na] = feature(persp, key, new, sq);
+                na += 1;
+            }
+        }
+        let tp = net.ft_w.as_ptr();
+        for &f in adds[..na].iter().chain(&subs[..ns]) {
+            crate::small::prefetch_row_head(unsafe { tp.add(f * hl) });
+        }
+        apply(dst, prev, net, &adds[..na], &subs[..ns]);
+        self.ok[j][persp] = true;
+    }
+
+    /// Ensure `self.acc[ply][persp]` is up to date. If a king move changed
+    /// `persp`'s bucket anywhere since the last computed ancestor, refresh
+    /// directly at `ply` instead of refreshing an intermediate ply and stepping.
+    fn ensure(&mut self, net: &BucketNet, stack: &[Position], ply: usize, persp: usize) {
+        if self.ok[ply][persp] {
+            return;
+        }
+        let mut k = ply;
+        while !self.ok[k][persp] && k > 0 {
+            k -= 1;
+        }
+        if !self.ok[k][persp] {
+            self.refresh(net, &stack[ply], ply, persp);
+            return;
+        }
+        let base_key = self.key[k][persp];
+        for j in k + 1..=ply {
+            if net.king_key(&stack[j], persp) != base_key {
+                self.refresh(net, &stack[ply], ply, persp);
+                return;
+            }
+        }
+        for j in k + 1..=ply {
+            self.step_persp(net, &stack[j - 1], &stack[j], j, persp);
+        }
     }
 
     /// Network output for `stack[ply]` from the side to move's point of view, in
     /// the search's internal score units.
     pub fn evaluate(&mut self, net: &BucketNet, stack: &[Position], ply: usize) -> i32 {
-        let mut k = ply;
-        while !self.ok[k] && k > 0 {
-            k -= 1;
-        }
-        if !self.ok[k] {
-            self.refresh(net, &stack[k], k, WHITE);
-            self.refresh(net, &stack[k], k, BLACK);
-            self.ok[k] = true;
-        }
-        for j in k + 1..=ply {
-            self.step(net, &stack[j - 1], &stack[j], j);
+        // Fast path: 1-ply incremental update for both perspectives with
+        // overlapping prefetches (persp 1's rows arrive while persp 0 runs).
+        if ply > 0 && !self.ok[ply][0] && !self.ok[ply][1] && self.ok[ply - 1][0] && self.ok[ply - 1][1] {
+            let (p0, p1) = (&stack[ply - 1], &stack[ply]);
+            let (k0, k1) = (self.key[ply - 1][0], self.key[ply - 1][1]);
+            if net.king_key(p1, 0) == k0 && net.king_key(p1, 1) == k1 {
+                let hl = self.hl;
+                self.key[ply] = [k0, k1];
+                let mut changed = (p0.by_color[0] ^ p1.by_color[0]) | (p0.by_color[1] ^ p1.by_color[1]);
+                for pt in PAWN..=KING {
+                    changed |= p0.by_type[pt] ^ p1.by_type[pt];
+                }
+                let (lo, hi) = self.acc.split_at_mut(ply * 2 * hl);
+                if changed == 0 {
+                    hi[..2 * hl].copy_from_slice(&lo[(ply - 1) * 2 * hl..ply * 2 * hl]);
+                } else {
+                    let (mut adds, mut subs) = ([[0usize; 4]; 2], [[0usize; 4]; 2]);
+                    let (mut na, mut ns) = ([0usize; 2], [0usize; 2]);
+                    let mut c = changed;
+                    while c != 0 {
+                        let sq = c.trailing_zeros() as usize;
+                        c &= c - 1;
+                        let (old, new) = (p0.board[sq], p1.board[sq]);
+                        if old != 0 {
+                            if ns[0] < 4 {
+                                subs[0][ns[0]] = feature(0, k0, old, sq);
+                                ns[0] += 1;
+                            }
+                            if ns[1] < 4 {
+                                subs[1][ns[1]] = feature(1, k1, old, sq);
+                                ns[1] += 1;
+                            }
+                        }
+                        if new != 0 {
+                            if na[0] < 4 {
+                                adds[0][na[0]] = feature(0, k0, new, sq);
+                                na[0] += 1;
+                            }
+                            if na[1] < 4 {
+                                adds[1][na[1]] = feature(1, k1, new, sq);
+                                na[1] += 1;
+                            }
+                        }
+                    }
+                    let tp = net.ft_w.as_ptr();
+                    for persp in 0..2 {
+                        for &f in adds[persp][..na[persp]].iter().chain(&subs[persp][..ns[persp]]) {
+                            crate::small::prefetch_row_head(unsafe { tp.add(f * hl) });
+                        }
+                    }
+                    for persp in 0..2 {
+                        let prev = &lo[((ply - 1) * 2 + persp) * hl..((ply - 1) * 2 + persp + 1) * hl];
+                        let dst = &mut hi[persp * hl..(persp + 1) * hl];
+                        apply(dst, prev, net, &adds[persp][..na[persp]], &subs[persp][..ns[persp]]);
+                    }
+                }
+                self.ok[ply] = [true, true];
+            } else {
+                self.ensure(net, stack, ply, WHITE);
+                self.ensure(net, stack, ply, BLACK);
+            }
+        } else {
+            self.ensure(net, stack, ply, WHITE);
+            self.ensure(net, stack, ply, BLACK);
         }
         let pos = &stack[ply];
         let out = self.forward(net, ply, pos.stm, (popcount(pos.by_color[0] | pos.by_color[1]) as usize - 2) / 4);
@@ -788,9 +1096,24 @@ impl BucketState {
         let hl = self.hl;
         let us = &self.acc[(ply * 2 + stm) * hl..(ply * 2 + stm + 1) * hl];
         let them = &self.acc[(ply * 2 + (stm ^ 1)) * hl..(ply * 2 + (stm ^ 1) + 1) * hl];
-        let n = activate(us, them, net.q0, &mut self.x, &mut self.nnz);
         let mut sums = [0i32; L2];
-        layer1(&self.x, &self.nnz[..n], &net.l1_g[ob * hl * L2..(ob + 1) * hl * L2], &mut sums);
+        #[cfg(target_arch = "aarch64")]
+        if simd::level() == Level::NeonDot {
+            // SAFETY: `level() == NeonDot` guarantees NEON + dotprod; `bits`
+            // holds `(hl / 4).div_ceil(64)` words.
+            unsafe {
+                arm::activate_neon_bits(us, them, net.q0, &mut self.x, &mut self.bits);
+                arm::layer1_neon_dot_bits(&self.x, &self.bits, &net.l1_g[ob * hl * L2..(ob + 1) * hl * L2], &mut sums);
+            }
+        } else {
+            let n = activate(us, them, net.q0, &mut self.x, &mut self.nnz);
+            layer1(&self.x, &self.nnz[..n], &net.l1_g[ob * hl * L2..(ob + 1) * hl * L2], &mut sums);
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let n = activate(us, them, net.q0, &mut self.x, &mut self.nnz);
+            layer1(&self.x, &self.nnz[..n], &net.l1_g[ob * hl * L2..(ob + 1) * hl * L2], &mut sums);
+        }
         let (r1, r2) = (ob * L2..(ob + 1) * L2, ob * L3..(ob + 1) * L3);
         tail(
             &sums,
@@ -1145,6 +1468,18 @@ mod tests {
                         unsafe { arm::layer1_neon(&x0, &n0[..take], &w, &mut c) };
                         assert_eq!(a, c, "hl {hl}, {take} groups, neon");
                     }
+                }
+                #[cfg(target_arch = "aarch64")]
+                if simd::level() == Level::NeonDot {
+                    let mut x2 = vec![0u8; hl];
+                    let mut bitset = vec![0u64; (hl / 4).div_ceil(64)];
+                    let (mut a, mut b) = ([0; L2], [0; L2]);
+                    layer1_scalar(&x0, &n0[..c0], &w, &mut a);
+                    unsafe {
+                        arm::activate_neon_bits(&us, &them, q0, &mut x2, &mut bitset);
+                        arm::layer1_neon_dot_bits(&x2, &bitset, &w, &mut b);
+                    }
+                    assert_eq!((&x0, a), (&x2, b), "hl {hl} q0 {q0} bits");
                 }
             }
         }
