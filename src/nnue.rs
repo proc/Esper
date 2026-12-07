@@ -695,19 +695,35 @@ fn prefetch_tile_l2(p: *const i8) {
     let _ = p;
 }
 
-/// Prefetch the first tile of a weight row into L1d. Subsequent tiles are
-/// prefetched one tile ahead inside `apply_ptrs_*` so bulk row lists do not
-/// overflow the CPU's Line Fill Buffers.
+/// Whether rows are prefetched one tile ahead inside `apply_ptrs_*` and
+/// `refresh_rows_*` (x86, so bulk row lists do not overflow the line fill
+/// buffers) instead of whole up front. On Apple Silicon the up-front prefetch
+/// measured about 2% fewer instructions and fewer cycles, so aarch64 keeps it.
+const TILE_AHEAD_PREFETCH: bool = cfg!(target_arch = "x86_64");
+
+/// Prefetch a weight row into L1d: only its first tile where the rest is
+/// prefetched tile-ahead, otherwise the whole row.
 #[inline(always)]
 fn prefetch_row(row: &[u8; L1]) {
-    prefetch_tile_l1(row.as_ptr() as *const i8);
+    let p = row.as_ptr() as *const i8;
+    let tiles = if TILE_AHEAD_PREFETCH { 1 } else { L1 / 128 };
+    for k in 0..tiles {
+        // SAFETY: `k * 128 < L1`, inside the row.
+        prefetch_tile_l1(unsafe { p.add(k * 128) });
+    }
 }
 
-/// L2 prefetch of the first tile for bulk full refreshes (~60-90 rows); the
-/// remaining tiles are prefetched inside `refresh_rows_*`.
+/// L2 prefetch for bulk full refreshes (~60-90 rows = 60-90 KB), so streaming
+/// dozens of one-off threat rows does not evict the layer stack and accumulators
+/// from L1d. Covers the same tiles as `prefetch_row`.
 #[inline(always)]
 fn prefetch_row_l2(row: &[u8; L1]) {
-    prefetch_tile_l2(row.as_ptr() as *const i8);
+    let p = row.as_ptr() as *const i8;
+    let tiles = if TILE_AHEAD_PREFETCH { 1 } else { L1 / 128 };
+    for k in 0..tiles {
+        // SAFETY: `k * 128 < L1`, inside the row.
+        prefetch_tile_l2(unsafe { p.add(k * 128) });
+    }
 }
 
 /// Piece-square features that differ between two piece placements.
@@ -1296,12 +1312,8 @@ fn apply_ptrs_neon_impl<const DELTA: bool>(
                     *r = vld1q_s16(s.add(k * 8));
                 }
             }
-            let has_next = off + TILE < L1;
             for &p in adds {
                 let w = p.add(off);
-                if has_next {
-                    prefetch_tile_l1(w.add(TILE));
-                }
                 for k in 0..TILE / 16 {
                     let v = vld1q_s8(w.add(k * 16));
                     regs[2 * k] = vaddw_s8(regs[2 * k], vget_low_s8(v));
@@ -1310,9 +1322,6 @@ fn apply_ptrs_neon_impl<const DELTA: bool>(
             }
             for &p in subs {
                 let w = p.add(off);
-                if has_next {
-                    prefetch_tile_l1(w.add(TILE));
-                }
                 for k in 0..TILE / 16 {
                     let v = vld1q_s8(w.add(k * 16));
                     regs[2 * k] = vsubw_s8(regs[2 * k], vget_low_s8(v));
@@ -1630,12 +1639,8 @@ fn refresh_rows_neon(cache: &mut Acc, out: &mut Acc, padds: &[*const i8], psubs:
             for (k, r) in regs.iter_mut().enumerate() {
                 *r = vld1q_s16(c.add(k * 8));
             }
-            let has_next = off + TILE < L1;
             for &p in padds {
                 let w = p.add(off);
-                if has_next {
-                    prefetch_tile_l2(w.add(TILE));
-                }
                 for k in 0..TILE / 16 {
                     let v = vld1q_s8(w.add(k * 16));
                     regs[2 * k] = vaddw_s8(regs[2 * k], vget_low_s8(v));
@@ -1644,9 +1649,6 @@ fn refresh_rows_neon(cache: &mut Acc, out: &mut Acc, padds: &[*const i8], psubs:
             }
             for &p in psubs {
                 let w = p.add(off);
-                if has_next {
-                    prefetch_tile_l2(w.add(TILE));
-                }
                 for k in 0..TILE / 16 {
                     let v = vld1q_s8(w.add(k * 16));
                     regs[2 * k] = vsubw_s8(regs[2 * k], vget_low_s8(v));
@@ -1660,9 +1662,6 @@ fn refresh_rows_neon(cache: &mut Acc, out: &mut Acc, padds: &[*const i8], psubs:
             }
             for &p in tadds {
                 let w = p.add(off);
-                if has_next {
-                    prefetch_tile_l2(w.add(TILE));
-                }
                 for k in 0..TILE / 16 {
                     let v = vld1q_s8(w.add(k * 16));
                     regs[2 * k] = vaddw_s8(regs[2 * k], vget_low_s8(v));

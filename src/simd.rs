@@ -100,12 +100,27 @@ fn detect() -> Level {
 }
 
 /// `want` if this CPU (whose best path is `best`) can run it, otherwise `best`.
-fn capped(best: Level, want: Level) -> Level {
+/// `avx_vnni` says whether the CPU has the VEX-encoded AVX-VNNI instructions:
+/// AVX-512 CPUs such as Skylake-X, Ice Lake and Zen 4 rank above `Avx2Vnni`
+/// but lack them, so the ordering alone does not show that path is runnable.
+fn capped(best: Level, want: Level, avx_vnni: bool) -> Level {
     let same_family = want == Level::Scalar || (want.is_arm() && best.is_arm()) || (want.is_x86() && best.is_x86());
-    if same_family && want <= best {
+    let runnable = want != Level::Avx2Vnni || avx_vnni;
+    if same_family && want <= best && runnable {
         want
     } else {
         best
+    }
+}
+
+fn has_avx_vnni() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("avxvnni")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
     }
 }
 
@@ -114,7 +129,7 @@ fn capped(best: Level, want: Level) -> Level {
 fn init() -> Level {
     let best = detect();
     let level = match std::env::var("ESPER_SIMD").ok().as_deref().and_then(Level::from_name) {
-        Some(want) => capped(best, want),
+        Some(want) => capped(best, want, has_avx_vnni()),
         None => best,
     };
     LEVEL.store(level as u8, Ordering::Relaxed);
@@ -178,15 +193,19 @@ mod tests {
 
     #[test]
     fn override_never_exceeds_the_cpu() {
-        assert_eq!(capped(Level::Avx2, Level::Avx512), Level::Avx2);
-        assert_eq!(capped(Level::Avx2Vnni, Level::Avx512), Level::Avx2Vnni);
-        assert_eq!(capped(Level::Avx512Vnni, Level::Avx2Vnni), Level::Avx2Vnni);
-        assert_eq!(capped(Level::Avx512Vnni, Level::Avx2), Level::Avx2);
-        assert_eq!(capped(Level::Avx2, Level::Scalar), Level::Scalar);
-        assert_eq!(capped(Level::Avx2, Level::Neon), Level::Avx2);
-        assert_eq!(capped(Level::NeonDot, Level::Neon), Level::Neon);
-        assert_eq!(capped(Level::NeonDot, Level::Avx2), Level::NeonDot);
-        assert_eq!(capped(Level::Scalar, Level::Avx2), Level::Scalar);
+        assert_eq!(capped(Level::Avx2, Level::Avx512, false), Level::Avx2);
+        assert_eq!(capped(Level::Avx2Vnni, Level::Avx512, true), Level::Avx2Vnni);
+        assert_eq!(capped(Level::Avx2Vnni, Level::Avx2, true), Level::Avx2);
+        assert_eq!(capped(Level::Avx512Vnni, Level::Avx2Vnni, true), Level::Avx2Vnni);
+        // AVX-512 without AVX-VNNI (Skylake-X, Ice Lake, Zen 4) cannot run avx2-vnni.
+        assert_eq!(capped(Level::Avx512Vnni, Level::Avx2Vnni, false), Level::Avx512Vnni);
+        assert_eq!(capped(Level::Avx512, Level::Avx2Vnni, false), Level::Avx512);
+        assert_eq!(capped(Level::Avx512Vnni, Level::Avx2, false), Level::Avx2);
+        assert_eq!(capped(Level::Avx2, Level::Scalar, false), Level::Scalar);
+        assert_eq!(capped(Level::Avx2, Level::Neon, false), Level::Avx2);
+        assert_eq!(capped(Level::NeonDot, Level::Neon, false), Level::Neon);
+        assert_eq!(capped(Level::NeonDot, Level::Avx2, false), Level::NeonDot);
+        assert_eq!(capped(Level::Scalar, Level::Avx2, false), Level::Scalar);
         for l in ALL {
             assert_eq!(Level::from_name(l.name()), Some(l));
             assert_eq!(Level::from_u8(l as u8), l);
