@@ -18,6 +18,9 @@ pub enum Eval {
     /// score for the position before its move, in centipawns from the mover's
     /// point of view.
     BeforeMover(i32),
+    /// The same kind of score from White's point of view, as some GUIs write it
+    /// (much of CCRL). [`parse_game`] tells the two apart game by game.
+    BeforeWhite(i32),
 }
 
 pub struct Game {
@@ -70,6 +73,9 @@ pub struct Reader {
     done: bool,
     /// The index of the next game to hand out.
     next: u64,
+    /// Bytes of the files handed out so far, and the files' total size.
+    handed: u64,
+    total: u64,
 }
 
 impl Reader {
@@ -77,8 +83,10 @@ impl Reader {
     const READ: usize = 8 << 20;
 
     pub fn new(paths: &[String]) -> Result<Reader, String> {
+        let mut total = 0;
         for p in paths {
             std::fs::File::open(p).map_err(|e| format!("cannot open {p}: {e}"))?;
+            total += std::fs::metadata(p).map_or(0, |m| m.len());
         }
         Ok(Reader {
             paths: paths.to_vec().into_iter(),
@@ -89,6 +97,8 @@ impl Reader {
             in_moves: false,
             done: false,
             next: 0,
+            handed: 0,
+            total,
         })
     }
 
@@ -175,6 +185,7 @@ impl Reader {
         ends.shrink_to_fit();
         let first = self.next;
         self.next += n as u64;
+        self.handed += cut as u64;
         Some(Batch { first, data, ends })
     }
 
@@ -183,11 +194,41 @@ impl Reader {
         self.next
     }
 
+    /// How far through the files the games handed out reach, from 0 to 1.
+    pub fn fraction_read(&self) -> f64 {
+        if self.total == 0 { 1.0 } else { (self.handed as f64 / self.total as f64).min(1.0) }
+    }
+
     /// The text of the next game.
     #[cfg(test)]
     pub fn next_game(&mut self) -> Option<String> {
         self.next_batch(0, 1).map(|b| b.game(0).into_owned())
     }
+}
+
+/// The value of tag `name` among the game's tag lines.
+fn tag<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    for line in text.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if !(t.starts_with('[') && t.ends_with(']')) {
+            break; // the movetext: no more tags
+        }
+        let inner = &t[1..t.len() - 1];
+        let (key, rest) = inner.split_once(char::is_whitespace).unwrap_or((inner, ""));
+        if key == name {
+            return Some(rest.trim().trim_matches('"'));
+        }
+    }
+    None
+}
+
+/// Whether both players' rating tags are present and at least `min`.
+pub fn both_rated_at_least(text: &str, min: u32) -> bool {
+    let rated = |name| tag(text, name).and_then(|v| v.parse::<u32>().ok()).is_some_and(|r| r >= min);
+    rated("WhiteElo") && rated("BlackElo")
 }
 
 /// Whether the game has a `Result` tag with a win, loss or draw.
@@ -229,7 +270,12 @@ fn comment_eval(c: &str) -> Option<Eval> {
         let v = c[i + 6..].trim_start().split(|ch: char| ch == ']' || ch.is_whitespace()).next()?;
         return pawns_to_cp(v).map(Eval::AfterWhite);
     }
-    // "+0.35/12 0.5s": a signed number of pawns, then the depth.
+    // "+0.35/12 0.5s": a signed number of pawns, then the depth; some GUIs put
+    // the expected reply first, "(Rd8) +0.71/14 171s".
+    let mut c = c.trim_start();
+    if c.starts_with('(') {
+        c = &c[c.find(')')? + 1..];
+    }
     let first = c.trim_start().split(|ch: char| ch == '/' || ch.is_whitespace()).next()?;
     let body = first.strip_prefix(['+', '-']).unwrap_or(first);
     if body.is_empty() || !body.contains('.') || !body.bytes().all(|c| c.is_ascii_digit() || c == b'.') {
@@ -331,7 +377,52 @@ pub fn parse_game(text: &str) -> Option<Game> {
         }
     }
     let result = result.or(end_result)?;
+    settle_viewpoint(&mut moves);
     (!moves.is_empty()).then_some(Game { start, moves, result, truncated })
+}
+
+/// Search scores written after moves (`BeforeMover`) are from the mover's point
+/// of view in most GUIs but from White's in others, and a file can mix games
+/// from both (CCRL does). Within one game, two engines' consecutive scores
+/// mostly agree in sign when they are White's view and mostly differ when they
+/// are each mover's. Clearly White's view: converted to `BeforeWhite`. Unclear:
+/// dropped, unless every score is within a third of a pawn of zero, where the
+/// reading hardly matters.
+fn settle_viewpoint(moves: &mut [(Move, Option<Eval>)]) {
+    let (mut same, mut opposite, mut any, mut big) = (0, 0, false, false);
+    for w in moves.windows(2) {
+        if let (Some(Eval::BeforeMover(a)), Some(Eval::BeforeMover(b))) = (w[0].1, w[1].1) {
+            if a.abs() >= 30 && b.abs() >= 30 {
+                if (a > 0) == (b > 0) {
+                    same += 1;
+                } else {
+                    opposite += 1;
+                }
+            }
+        }
+    }
+    for (_, e) in moves.iter() {
+        if let Some(Eval::BeforeMover(v)) = e {
+            any = true;
+            big |= v.abs() >= 33;
+        }
+    }
+    if !any {
+        return;
+    }
+    let white_view = same >= 4 && same >= 4 * opposite;
+    let mover_view = opposite >= 4 && opposite >= 4 * same;
+    for (_, e) in moves.iter_mut() {
+        if let Some(Eval::BeforeMover(v)) = *e {
+            *e = if white_view {
+                Some(Eval::BeforeWhite(v))
+            } else if mover_view || !big {
+                *e
+            } else {
+                None
+            };
+        }
+    }
 }
 
 #[cfg(test)]
@@ -356,6 +447,33 @@ mod tests {
     }
 
     #[test]
+    fn tells_white_view_scores_from_mover_view() {
+        crate::bitboard::init();
+        let moves = "1. e4 {A} e5 {B} 2. Nf3 {A} Nc6 {B} 3. Bb5 {A} a6 {B} 4. Ba4 {A} Nf6 {B} 5. O-O {A} Be7 {B}";
+        let game = |a: &str, b: &str| {
+            let text = format!("[Result \"1-0\"]
+
+{} 1-0", moves.replace("{A}", a).replace("{B}", b));
+            parse_game(&text).unwrap().moves.iter().map(|m| m.1).collect::<Vec<_>>()
+        };
+        // Both engines say White is better: White's view.
+        let e = game("{+0.80/20 5s}", "{(d6) +0.75/19 4s}");
+        assert_eq!((e[0], e[1]), (Some(Eval::BeforeWhite(80)), Some(Eval::BeforeWhite(75))));
+        // Each says its own side is worse: the mover's view.
+        let e = game("{+0.80/20 5s}", "{-0.75/19 4s}");
+        assert_eq!((e[0], e[1]), (Some(Eval::BeforeMover(80)), Some(Eval::BeforeMover(-75))));
+        // Small scores either way: kept as they are.
+        let e = game("{+0.10/20 5s}", "{+0.12/19 4s}");
+        assert_eq!(e[1], Some(Eval::BeforeMover(12)));
+        // No telling: dropped.
+        let mixed = "1. e4 {+0.80/20} e5 {+0.70/20} 2. Nf3 {+0.80/20} Nc6 {-0.70/20} 1-0";
+        let g = parse_game(&format!("[Result \"1-0\"]
+
+{mixed}")).unwrap();
+        assert!(g.moves.iter().all(|m| m.1.is_none()));
+    }
+
+    #[test]
     fn handles_results_start_positions_and_bad_moves() {
         crate::bitboard::init();
         assert!(parse_game("[Result \"*\"]\n\n1. e4 e5 *\n").is_none());
@@ -369,6 +487,29 @@ mod tests {
         let g = parse_game("[Result \"1-0\"]\n\n1. e4 e5 2. Nf3 Nc6 3. Bc4 Bc5 4. 0-0 {+M5/20} Nf6 {[%eval #-3]} 1-0").unwrap();
         assert_eq!(g.moves[6].0.to_uci(), "e1g1");
         assert!(g.moves[6].1.is_none() && g.moves[7].1.is_none());
+    }
+
+    #[test]
+    fn filters_by_rating() {
+        let g = "[Event \"x\"]
+[WhiteElo \"2250\"]
+[BlackElo \"2199\"]
+
+1. e4 e5 1-0
+";
+        assert!(both_rated_at_least(g, 2199));
+        assert!(!both_rated_at_least(g, 2200));
+        assert!(!both_rated_at_least("[WhiteElo \"2500\"]
+[BlackElo \"?\"]
+
+1. e4 1-0", 1000));
+        assert!(!both_rated_at_least("[WhiteElo \"2500\"]
+
+1. e4 1-0", 1000));
+        // Only tags count, not text in the movetext.
+        assert!(!both_rated_at_least("[WhiteElo \"2500\"]
+
+1. e4 {[BlackElo \"2500\"]} 1-0", 1000));
     }
 
     #[test]

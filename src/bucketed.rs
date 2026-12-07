@@ -31,6 +31,7 @@
 
 use crate::bitboard::popcount;
 use crate::position::*;
+use crate::simd::{self, Level};
 
 pub const MAGIC: &[u8; 8] = b"ESPRBKT1";
 const L2: usize = 16;
@@ -39,10 +40,10 @@ const OUTPUT_BUCKETS: usize = 8;
 const HEADER: usize = 8 + 4 * 7 + 32;
 /// Internal score units per pawn (search::NORMALIZE_PAWN), over centipawns.
 const INTERNAL_PER_100CP: f32 = 290.0;
-/// Pairwise products of two clipped activations (each up to Q0) are shifted
-/// right by this for the first layer's i16 inputs; with i8 weights a row's sum
-/// stays far inside i32 (1016 * 127 * 4096 < 2^31).
-const PRODUCT_SHIFT: u32 = 6;
+/// Pairwise products of two clipped activations (each up to Q0 <= 255) are
+/// shifted right by this into the first layer's byte inputs (at most 127), as
+/// the embedded network does.
+const PRODUCT_SHIFT: u32 = 9;
 
 pub struct BucketNet {
     hl: usize,
@@ -53,13 +54,14 @@ pub struct BucketNet {
     /// `768 * input_buckets` rows of `hl`.
     ft_w: Vec<i16>,
     ft_b: Vec<i16>,
-    /// Layer 1 weights by input: `[output bucket][input][L2]`, so each nonzero
-    /// input adds one 16-byte row to the bucket's 16 sums.
-    l1_t: Vec<i8>,
+    /// Layer 1 weights by group of four inputs: `[output bucket][group][L2][4]`,
+    /// so each nonzero group adds one 64-byte block to the bucket's 16 sums.
+    l1_g: Vec<i8>,
     l1_b: Vec<f32>,
     /// Per row: converts a layer 1 integer sum to the float the trainer computes.
     l1_mul: Vec<f32>,
-    l2_w: Vec<f32>,
+    /// Layer 2 weights by input: `[output bucket][L2][L3]`.
+    l2_t: Vec<f32>,
     l2_b: Vec<f32>,
     l3_w: Vec<f32>,
     l3_b: Vec<f32>,
@@ -114,17 +116,25 @@ impl BucketNet {
         let ft_w = i16s(take(2 * 768 * ib * hl));
         let ft_b = i16s(take(2 * hl));
         let l1_w: Vec<i8> = take(ob * L2 * hl).iter().map(|&b| b as i8).collect();
-        let mut l1_t = vec![0i8; ob * hl * L2];
+        let mut l1_g = vec![0i8; ob * hl * L2];
         for b in 0..ob {
             for j in 0..L2 {
                 for i in 0..hl {
-                    l1_t[(b * hl + i) * L2 + j] = l1_w[(b * L2 + j) * hl + i];
+                    l1_g[b * hl * L2 + (i / 4) * 4 * L2 + j * 4 + i % 4] = l1_w[(b * L2 + j) * hl + i];
                 }
             }
         }
         let l1_step = f32s(take(4 * ob * L2));
         let l1_b = f32s(take(4 * ob * L2));
         let l2_w = f32s(take(4 * ob * L3 * L2));
+        let mut l2_t = vec![0f32; ob * L3 * L2];
+        for b in 0..ob {
+            for k in 0..L3 {
+                for j in 0..L2 {
+                    l2_t[(b * L2 + j) * L3 + k] = l2_w[(b * L3 + k) * L2 + j];
+                }
+            }
+        }
         let l2_b = f32s(take(4 * ob * L3));
         let l3_w = f32s(take(4 * ob * L3));
         let l3_b = f32s(take(4 * ob));
@@ -136,10 +146,10 @@ impl BucketNet {
             bucket,
             ft_w,
             ft_b,
-            l1_t,
+            l1_g,
             l1_b,
             l1_mul: l1_step.iter().map(|s| s / product_scale).collect(),
-            l2_w,
+            l2_t,
             l2_b,
             l3_w,
             l3_b,
@@ -152,11 +162,6 @@ impl BucketNet {
             "bucketed network, (768x{} -> {})x2 -> {L2} -> {L3} -> 1, {OUTPUT_BUCKETS} output buckets",
             self.input_buckets, self.hl
         )
-    }
-
-    #[inline(always)]
-    fn row(&self, feature: usize) -> &[i16] {
-        &self.ft_w[feature * self.hl..(feature + 1) * self.hl]
     }
 
     /// The perspective's king bucket and mirroring, as one number:
@@ -176,55 +181,16 @@ fn feature(persp: usize, key: usize, pc: u8, sq: usize) -> usize {
     (key >> 1) * 768 + rel * 384 + (piece_type(pc) - 1) * 64 + (sq ^ (56 * persp) ^ flip)
 }
 
+/// `dst = src + rows(adds) - rows(subs)` in one pass (SIMD where the CPU has it).
 #[inline(always)]
-fn add_row(dst: &mut [i16], w: &[i16]) {
-    for (d, w) in dst.iter_mut().zip(w) {
-        *d = d.wrapping_add(*w);
-    }
-}
-
-#[inline(always)]
-fn sub_row(dst: &mut [i16], w: &[i16]) {
-    for (d, w) in dst.iter_mut().zip(w) {
-        *d = d.wrapping_sub(*w);
-    }
-}
-
-// One pass over the accumulator for the usual moves: a quiet move (one row in,
-// one out), a capture (one in, two out) and castling (two in, two out).
-#[inline(always)]
-fn update_1_1(dst: &mut [i16], src: &[i16], a: &[i16], s: &[i16]) {
-    let n = dst.len();
-    let (src, a, s) = (&src[..n], &a[..n], &s[..n]);
-    for i in 0..n {
-        dst[i] = src[i].wrapping_add(a[i]).wrapping_sub(s[i]);
-    }
-}
-
-#[inline(always)]
-fn update_1_2(dst: &mut [i16], src: &[i16], a: &[i16], s1: &[i16], s2: &[i16]) {
-    let n = dst.len();
-    let (src, a, s1, s2) = (&src[..n], &a[..n], &s1[..n], &s2[..n]);
-    for i in 0..n {
-        dst[i] = src[i].wrapping_add(a[i]).wrapping_sub(s1[i]).wrapping_sub(s2[i]);
-    }
-}
-
-#[inline(always)]
-fn update_2_2(dst: &mut [i16], src: &[i16], a1: &[i16], a2: &[i16], s1: &[i16], s2: &[i16]) {
-    let n = dst.len();
-    let (src, a1, a2, s1, s2) = (&src[..n], &a1[..n], &a2[..n], &s1[..n], &s2[..n]);
-    for i in 0..n {
-        dst[i] = src[i].wrapping_add(a1[i]).wrapping_add(a2[i]).wrapping_sub(s1[i]).wrapping_sub(s2[i]);
-    }
+fn apply(dst: &mut [i16], src: &[i16], net: &BucketNet, adds: &[usize], subs: &[usize]) {
+    crate::small::apply(dst, src, &net.ft_w, adds, subs);
 }
 
 /// For each 8-bit mask, the positions of its set bits, in order.
-#[cfg(target_arch = "aarch64")]
 #[repr(align(16))]
 struct NnzTable([[u16; 8]; 256]);
 
-#[cfg(target_arch = "aarch64")]
 static NNZ_TABLE: NnzTable = {
     let mut t = [[0u16; 8]; 256];
     let mut m = 0;
@@ -243,107 +209,355 @@ static NNZ_TABLE: NnzTable = {
     NnzTable(t)
 };
 
-/// Layer 1 inputs from the two accumulators (side to move first): the clipped
-/// halves multiplied pairwise and shifted; also lists the nonzero inputs.
-/// Returns how many there are.
-#[cfg(target_arch = "aarch64")]
-fn activate(us: &[i16], them: &[i16], q0: i32, x: &mut [i16], nnz: &mut [u16]) -> usize {
-    use std::arch::aarch64::*;
-    let half = us.len() / 2;
-    let mut n = 0;
-    // SAFETY: NEON is always present on aarch64; every index is below `hl`,
-    // a multiple of 64, and `x` and `nnz` hold `hl` entries.
-    unsafe {
-        let zero = vdupq_n_s16(0);
-        let max = vdupq_n_s16(q0 as i16);
-        let bits: uint16x8_t = vld1q_u16([1u16, 2, 4, 8, 16, 32, 64, 128].as_ptr());
-        for (h, acc) in [us, them].into_iter().enumerate() {
-            let base = h * half;
-            for k in (0..half).step_by(8) {
-                let a = vminq_s16(vmaxq_s16(vld1q_s16(acc.as_ptr().add(k)), zero), max);
-                let b = vminq_s16(vmaxq_s16(vld1q_s16(acc.as_ptr().add(half + k)), zero), max);
-                let lo = vshrn_n_s32::<6>(vmull_s16(vget_low_s16(a), vget_low_s16(b)));
-                let hi = vshrn_n_s32::<6>(vmull_high_s16(a, b));
-                let r = vcombine_s16(lo, hi);
-                vst1q_s16(x.as_mut_ptr().add(base + k), r);
-                // Branch-free: write all 8 candidate indices, keep as many as are set.
-                let m = vaddvq_u16(vandq_u16(vtstq_s16(r, r), bits)) as usize;
-                let idx = vaddq_u16(vld1q_u16(NNZ_TABLE.0[m].as_ptr()), vdupq_n_u16((base + k) as u16));
-                vst1q_u16(nnz.as_mut_ptr().add(n), idx);
-                n += m.count_ones() as usize;
-            }
-        }
+/// Appends `base + b` for each set bit `b` of the 8-bit `m`. Writes 8 entries
+/// whatever `m` is; the list has room past its end for that.
+#[inline(always)]
+fn push_nnz(nnz: &mut [u16], n: &mut usize, m: usize, base: usize) {
+    let t = &NNZ_TABLE.0[m];
+    let dst = &mut nnz[*n..*n + 8];
+    for k in 0..8 {
+        dst[k] = t[k] + base as u16;
     }
-    n
+    *n += m.count_ones() as usize;
 }
 
-#[cfg(not(target_arch = "aarch64"))]
-fn activate(us: &[i16], them: &[i16], q0: i32, x: &mut [i16], nnz: &mut [u16]) -> usize {
+// ---------------------------------------------------------------------------
+// Kernels. Like the embedded network: the first layer's inputs are bytes
+// (0..=127), visited in groups of four, and a group whose four bytes are all
+// zero is skipped. Every path gives exactly the same result: integer sums are
+// exact, and the float layers add in one fixed order.
+// ---------------------------------------------------------------------------
+
+/// Layer 1 inputs from the two accumulators (side to move first): the clipped
+/// halves multiplied pairwise, `(a * b) >> 9`, as bytes; and the groups of four
+/// inputs that are not all zero. Returns how many groups there are.
+fn activate(us: &[i16], them: &[i16], q0: i32, x: &mut [u8], nnz: &mut [u16]) -> usize {
+    debug_assert!(us.len() == them.len() && us.len() % 64 == 0 && x.len() >= us.len() && nnz.len() >= us.len() / 4 + 8);
+    match simd::level() {
+        // SAFETY: `level()` only reports a path this CPU can run; the lengths
+        // are as asserted above (`hl` is a multiple of 64).
+        #[cfg(target_arch = "x86_64")]
+        Level::Avx512 | Level::Avx512Vnni if us.len() % 128 == 0 => unsafe { x86::activate_avx512(us, them, q0, x, nnz) },
+        #[cfg(target_arch = "x86_64")]
+        Level::Avx2 | Level::Avx2Vnni | Level::Avx512 | Level::Avx512Vnni => unsafe { x86::activate_avx2(us, them, q0, x, nnz) },
+        #[cfg(target_arch = "aarch64")]
+        Level::Neon | Level::NeonDot => unsafe { arm::activate_neon(us, them, q0, x, nnz) },
+        _ => activate_scalar(us, them, q0, x, nnz),
+    }
+}
+
+fn activate_scalar(us: &[i16], them: &[i16], q0: i32, x: &mut [u8], nnz: &mut [u16]) -> usize {
     let half = us.len() / 2;
-    let mut n = 0;
     for (h, acc) in [us, them].into_iter().enumerate() {
         let (a, b) = acc.split_at(half);
         for (k, (&a, &b)) in a.iter().zip(b).enumerate() {
-            let v = ((a as i32).clamp(0, q0) * (b as i32).clamp(0, q0)) >> PRODUCT_SHIFT;
-            x[h * half + k] = v as i16;
-            if v != 0 {
-                nnz[n] = (h * half + k) as u16;
-                n += 1;
-            }
+            x[h * half + k] = (((a as i32).clamp(0, q0) * (b as i32).clamp(0, q0)) >> PRODUCT_SHIFT) as u8;
+        }
+    }
+    let mut n = 0;
+    for (g, q) in x[..us.len()].chunks_exact(4).enumerate() {
+        if q != [0; 4] {
+            nnz[n] = g as u16;
+            n += 1;
         }
     }
     n
 }
 
-/// Layer 1 sums of one output bucket over the nonzero inputs; `w` is the
-/// bucket's `[input][L2]` weights.
-#[cfg(target_arch = "aarch64")]
-fn layer1(x: &[i16], nnz: &[u16], w: &[i8], out: &mut [i32; L2]) {
-    use std::arch::aarch64::*;
-    // SAFETY: NEON is always present on aarch64; every index in `nnz` is an
-    // input below `x.len()`, and `w` holds `x.len() * L2` weights.
-    unsafe {
-        let mut acc = [vdupq_n_s32(0); 8];
-        let mut pairs = nnz.chunks_exact(2);
-        for p in &mut pairs {
-            let (i, k) = (p[0] as usize, p[1] as usize);
-            let (xi, xk) = (*x.get_unchecked(i), *x.get_unchecked(k));
-            let wi = vld1q_s8(w.as_ptr().add(i * L2));
-            let wk = vld1q_s8(w.as_ptr().add(k * L2));
-            let (il, ih) = (vmovl_s8(vget_low_s8(wi)), vmovl_high_s8(wi));
-            let (kl, kh) = (vmovl_s8(vget_low_s8(wk)), vmovl_high_s8(wk));
-            acc[0] = vmlal_n_s16(acc[0], vget_low_s16(il), xi);
-            acc[1] = vmlal_high_n_s16(acc[1], il, xi);
-            acc[2] = vmlal_n_s16(acc[2], vget_low_s16(ih), xi);
-            acc[3] = vmlal_high_n_s16(acc[3], ih, xi);
-            acc[4] = vmlal_n_s16(acc[4], vget_low_s16(kl), xk);
-            acc[5] = vmlal_high_n_s16(acc[5], kl, xk);
-            acc[6] = vmlal_n_s16(acc[6], vget_low_s16(kh), xk);
-            acc[7] = vmlal_high_n_s16(acc[7], kh, xk);
-        }
-        if let [i] = pairs.remainder() {
-            let i = *i as usize;
-            let xi = *x.get_unchecked(i);
-            let wi = vld1q_s8(w.as_ptr().add(i * L2));
-            let (il, ih) = (vmovl_s8(vget_low_s8(wi)), vmovl_high_s8(wi));
-            acc[0] = vmlal_n_s16(acc[0], vget_low_s16(il), xi);
-            acc[1] = vmlal_high_n_s16(acc[1], il, xi);
-            acc[2] = vmlal_n_s16(acc[2], vget_low_s16(ih), xi);
-            acc[3] = vmlal_high_n_s16(acc[3], ih, xi);
-        }
-        for q in 0..4 {
-            vst1q_s32(out.as_mut_ptr().add(4 * q), vaddq_s32(acc[q], acc[q + 4]));
+/// Layer 1 sums of one output bucket over the nonzero groups; `w` is the
+/// bucket's weights by group, `[group][L2][4]`.
+fn layer1(x: &[u8], nnz: &[u16], w: &[i8], out: &mut [i32; L2]) {
+    debug_assert!(nnz.iter().all(|&g| 4 * (g as usize) < x.len()) && w.len() >= x.len() * L2);
+    match simd::level() {
+        // SAFETY: as in `activate`; every group in `nnz` is below `x.len() / 4`,
+        // and `w` holds `x.len() * L2` weights.
+        #[cfg(target_arch = "x86_64")]
+        Level::Avx512Vnni => unsafe { x86::layer1_avx512_vnni(x, nnz, w, out) },
+        #[cfg(target_arch = "x86_64")]
+        Level::Avx512 => unsafe { x86::layer1_avx512(x, nnz, w, out) },
+        #[cfg(target_arch = "x86_64")]
+        Level::Avx2Vnni => unsafe { x86::layer1_avx2_vnni(x, nnz, w, out) },
+        #[cfg(target_arch = "x86_64")]
+        Level::Avx2 => unsafe { x86::layer1_avx2(x, nnz, w, out) },
+        #[cfg(target_arch = "aarch64")]
+        Level::NeonDot => unsafe { arm::layer1_neon_dot(x, nnz, w, out) },
+        _ => layer1_scalar(x, nnz, w, out),
+    }
+}
+
+fn layer1_scalar(x: &[u8], nnz: &[u16], w: &[i8], out: &mut [i32; L2]) {
+    *out = [0; L2];
+    for &g in nnz {
+        let g = g as usize;
+        let (xs, ws) = (&x[4 * g..4 * g + 4], &w[g * 4 * L2..(g + 1) * 4 * L2]);
+        for (o, wj) in out.iter_mut().zip(ws.chunks_exact(4)) {
+            *o += (0..4).map(|t| xs[t] as i32 * wj[t] as i32).sum::<i32>();
         }
     }
 }
 
-#[cfg(not(target_arch = "aarch64"))]
-fn layer1(x: &[i16], nnz: &[u16], w: &[i8], out: &mut [i32; L2]) {
-    *out = [0; L2];
-    for &i in nnz {
-        let i = i as usize;
-        for (o, &w) in out.iter_mut().zip(&w[i * L2..(i + 1) * L2]) {
-            *o += x[i] as i32 * w as i32;
+/// Layers 2 and 3 of one output bucket from the layer 1 sums. `w2` is layer 2
+/// by input, `[L2][L3]`. Each layer 2 output adds its inputs in order; layer 3
+/// adds in eight lanes (lane `l` takes outputs `l, l + 8, ...`) and then the
+/// lanes pairwise. The SIMD path adds in exactly this order.
+#[inline]
+fn tail(sums: &[i32; L2], mul: &[f32], b1: &[f32], w2: &[f32], b2: &[f32], w3: &[f32], b3: f32) -> f32 {
+    debug_assert!(mul.len() >= L2 && b1.len() >= L2 && w2.len() >= L2 * L3 && b2.len() >= L3 && w3.len() >= L3);
+    match simd::level() {
+        // SAFETY: AVX2 is present on these paths; the slices are as asserted.
+        #[cfg(target_arch = "x86_64")]
+        Level::Avx2 | Level::Avx2Vnni | Level::Avx512 | Level::Avx512Vnni => unsafe {
+            x86::tail_avx2(sums, mul, b1, w2, b2, w3, b3)
+        },
+        _ => tail_scalar(sums, mul, b1, w2, b2, w3, b3),
+    }
+}
+
+fn tail_scalar(sums: &[i32; L2], mul: &[f32], b1: &[f32], w2: &[f32], b2: &[f32], w3: &[f32], b3: f32) -> f32 {
+    let mut h1 = [0f32; L2];
+    for j in 0..L2 {
+        let v = (sums[j] as f32 * mul[j] + b1[j]).clamp(0.0, 1.0);
+        h1[j] = v * v;
+    }
+    let mut h2 = [0f32; L3];
+    for (k, o) in h2.iter_mut().enumerate() {
+        let mut s = h1[0] * w2[k];
+        for j in 1..L2 {
+            s = s + h1[j] * w2[j * L3 + k];
+        }
+        let v = (s + b2[k]).clamp(0.0, 1.0);
+        *o = v * v;
+    }
+    let mut lane = [0f32; 8];
+    for (l, p) in lane.iter_mut().enumerate() {
+        *p = h2[l] * w3[l];
+        for r in 1..L3 / 8 {
+            *p = *p + h2[8 * r + l] * w3[8 * r + l];
+        }
+    }
+    let q = [lane[0] + lane[4], lane[1] + lane[5], lane[2] + lane[6], lane[3] + lane[7]];
+    ((q[0] + q[2]) + (q[1] + q[3])) + b3
+}
+
+#[cfg(target_arch = "x86_64")]
+mod x86 {
+    use super::{L2, L3, push_nnz};
+    use std::arch::x86_64::*;
+
+    /// `(a * b) >> 9` for `a`, `b` in 0..=255: `a << 7` still fits an i16, and
+    /// the high half of its product with `b` is the shifted product, exactly.
+    /// `b` is only clipped from above: a negative `b` gives a product that is
+    /// negative or zero, which the saturating pack to bytes turns into zero.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn activate_avx2(us: &[i16], them: &[i16], q0: i32, x: &mut [u8], nnz: &mut [u16]) -> usize {
+        let half = us.len() / 2;
+        let (zero, max) = (_mm256_setzero_si256(), _mm256_set1_epi16(q0 as i16));
+        let clip = |p: *const i16| _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256(p as *const _), zero), max);
+        let xp = x.as_mut_ptr();
+        let mut n = 0;
+        for (h, acc) in [us, them].into_iter().enumerate() {
+            let (p, base) = (acc.as_ptr(), h * half);
+            for k in (0..half).step_by(32) {
+                let top = |p: *const i16| _mm256_min_epi16(_mm256_loadu_si256(p as *const _), max);
+                let r0 = _mm256_mulhi_epi16(_mm256_slli_epi16::<7>(clip(p.add(k))), top(p.add(half + k)));
+                let r1 = _mm256_mulhi_epi16(_mm256_slli_epi16::<7>(clip(p.add(k + 16))), top(p.add(half + k + 16)));
+                // Bytes, in order: the pack interleaves 128-bit halves.
+                let v = _mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_packus_epi16(r0, r1));
+                _mm256_storeu_si256(xp.add(base + k) as *mut _, v);
+                let zeros = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(v, zero))) as usize;
+                push_nnz(nnz, &mut n, !zeros & 0xff, (base + k) / 4);
+            }
+        }
+        n
+    }
+
+    #[target_feature(enable = "avx2,avx512f,avx512bw")]
+    pub unsafe fn activate_avx512(us: &[i16], them: &[i16], q0: i32, x: &mut [u8], nnz: &mut [u16]) -> usize {
+        let half = us.len() / 2;
+        let (zero, max) = (_mm512_setzero_si512(), _mm512_set1_epi16(q0 as i16));
+        let clip = |p: *const i16| _mm512_min_epi16(_mm512_max_epi16(_mm512_loadu_si512(p as *const _), zero), max);
+        let order = _mm512_setr_epi64(0, 2, 4, 6, 1, 3, 5, 7);
+        let xp = x.as_mut_ptr();
+        let mut n = 0;
+        for (h, acc) in [us, them].into_iter().enumerate() {
+            let (p, base) = (acc.as_ptr(), h * half);
+            for k in (0..half).step_by(64) {
+                let top = |p: *const i16| _mm512_min_epi16(_mm512_loadu_si512(p as *const _), max);
+                let r0 = _mm512_mulhi_epi16(_mm512_slli_epi16::<7>(clip(p.add(k))), top(p.add(half + k)));
+                let r1 = _mm512_mulhi_epi16(_mm512_slli_epi16::<7>(clip(p.add(k + 32))), top(p.add(half + k + 32)));
+                let v = _mm512_permutexvar_epi64(order, _mm512_packus_epi16(r0, r1));
+                _mm512_storeu_si512(xp.add(base + k) as *mut _, v);
+                let m = _mm512_test_epi32_mask(v, v) as usize;
+                push_nnz(nnz, &mut n, m & 0xff, (base + k) / 4);
+                push_nnz(nnz, &mut n, m >> 8, (base + k) / 4 + 8);
+            }
+        }
+        n
+    }
+
+    /// The four input bytes of group `g`, in every 32-bit lane.
+    #[inline(always)]
+    unsafe fn group(x: *const u8, g: u16) -> i32 {
+        std::ptr::read_unaligned(x.add(4 * g as usize) as *const i32)
+    }
+
+    macro_rules! layer1_avx2_fn {
+        ($name:ident, $feat:literal, $vnni:literal) => {
+            #[target_feature(enable = $feat)]
+            pub unsafe fn $name(x: &[u8], nnz: &[u16], w: &[i8], out: &mut [i32; L2]) {
+                let (xp, wp) = (x.as_ptr(), w.as_ptr());
+                let ones = _mm256_set1_epi16(1);
+                let dot = |acc: __m256i, i: __m256i, w: *const i8| {
+                    let w = _mm256_loadu_si256(w as *const _);
+                    if $vnni {
+                        _mm256_dpbusd_avx_epi32(acc, i, w)
+                    } else {
+                        _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_maddubs_epi16(i, w), ones))
+                    }
+                };
+                let mut acc = [_mm256_setzero_si256(); 4];
+                let mut pairs = nnz.chunks_exact(2);
+                for p in &mut pairs {
+                    let (i0, i1) = (_mm256_set1_epi32(group(xp, p[0])), _mm256_set1_epi32(group(xp, p[1])));
+                    let (w0, w1) = (wp.add(p[0] as usize * 4 * L2), wp.add(p[1] as usize * 4 * L2));
+                    acc[0] = dot(acc[0], i0, w0);
+                    acc[1] = dot(acc[1], i0, w0.add(32));
+                    acc[2] = dot(acc[2], i1, w1);
+                    acc[3] = dot(acc[3], i1, w1.add(32));
+                }
+                if let [g] = pairs.remainder() {
+                    let (i0, w0) = (_mm256_set1_epi32(group(xp, *g)), wp.add(*g as usize * 4 * L2));
+                    acc[0] = dot(acc[0], i0, w0);
+                    acc[1] = dot(acc[1], i0, w0.add(32));
+                }
+                _mm256_storeu_si256(out.as_mut_ptr() as *mut _, _mm256_add_epi32(acc[0], acc[2]));
+                _mm256_storeu_si256(out.as_mut_ptr().add(8) as *mut _, _mm256_add_epi32(acc[1], acc[3]));
+            }
+        };
+    }
+    layer1_avx2_fn!(layer1_avx2, "avx2", false);
+    layer1_avx2_fn!(layer1_avx2_vnni, "avx2,avxvnni", true);
+
+    macro_rules! layer1_avx512_fn {
+        ($name:ident, $feat:literal, $vnni:literal) => {
+            #[target_feature(enable = $feat)]
+            pub unsafe fn $name(x: &[u8], nnz: &[u16], w: &[i8], out: &mut [i32; L2]) {
+                let (xp, wp) = (x.as_ptr(), w.as_ptr());
+                let ones = _mm512_set1_epi16(1);
+                // One group's 4 inputs times its 16 x 4 weights, added to 16 sums.
+                let dot = |acc: __m512i, g: u16| {
+                    let i = _mm512_set1_epi32(group(xp, g));
+                    let w = _mm512_loadu_si512(wp.add(g as usize * 4 * L2) as *const _);
+                    if $vnni {
+                        _mm512_dpbusd_epi32(acc, i, w)
+                    } else {
+                        _mm512_add_epi32(acc, _mm512_madd_epi16(_mm512_maddubs_epi16(i, w), ones))
+                    }
+                };
+                // Four chains, so one group's add does not wait on the last.
+                let mut acc = [_mm512_setzero_si512(); 4];
+                let mut quads = nnz.chunks_exact(4);
+                for q in &mut quads {
+                    for t in 0..4 {
+                        acc[t] = dot(acc[t], q[t]);
+                    }
+                }
+                for (t, &g) in quads.remainder().iter().enumerate() {
+                    acc[t] = dot(acc[t], g);
+                }
+                let sum = _mm512_add_epi32(_mm512_add_epi32(acc[0], acc[1]), _mm512_add_epi32(acc[2], acc[3]));
+                _mm512_storeu_si512(out.as_mut_ptr() as *mut _, sum);
+            }
+        };
+    }
+    layer1_avx512_fn!(layer1_avx512, "avx2,avx512f,avx512bw", false);
+    layer1_avx512_fn!(layer1_avx512_vnni, "avx2,avx512f,avx512bw,avx512vnni", true);
+
+    /// `tail_scalar`, eight outputs at a time, adding in the same order.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn tail_avx2(sums: &[i32; L2], mul: &[f32], b1: &[f32], w2: &[f32], b2: &[f32], w3: &[f32], b3: f32) -> f32 {
+        let (zero, one) = (_mm256_setzero_ps(), _mm256_set1_ps(1.0));
+        let clip_sq = |v: __m256| {
+            let v = _mm256_min_ps(_mm256_max_ps(v, zero), one);
+            _mm256_mul_ps(v, v)
+        };
+        let mut h1 = [0f32; L2];
+        for q in 0..L2 / 8 {
+            let s = _mm256_cvtepi32_ps(_mm256_loadu_si256(sums.as_ptr().add(8 * q) as *const _));
+            let v = _mm256_add_ps(_mm256_mul_ps(s, _mm256_loadu_ps(mul.as_ptr().add(8 * q))), _mm256_loadu_ps(b1.as_ptr().add(8 * q)));
+            _mm256_storeu_ps(h1.as_mut_ptr().add(8 * q), clip_sq(v));
+        }
+        let mut h2 = [_mm256_setzero_ps(); L3 / 8];
+        for (q, o) in h2.iter_mut().enumerate() {
+            let w = |j: usize| _mm256_loadu_ps(w2.as_ptr().add(j * L3 + 8 * q));
+            let mut s = _mm256_mul_ps(_mm256_set1_ps(h1[0]), w(0));
+            for j in 1..L2 {
+                s = _mm256_add_ps(s, _mm256_mul_ps(_mm256_set1_ps(h1[j]), w(j)));
+            }
+            *o = clip_sq(_mm256_add_ps(s, _mm256_loadu_ps(b2.as_ptr().add(8 * q))));
+        }
+        let mut lane = _mm256_mul_ps(h2[0], _mm256_loadu_ps(w3.as_ptr()));
+        for r in 1..L3 / 8 {
+            lane = _mm256_add_ps(lane, _mm256_mul_ps(h2[r], _mm256_loadu_ps(w3.as_ptr().add(8 * r))));
+        }
+        let q = _mm_add_ps(_mm256_castps256_ps128(lane), _mm256_extractf128_ps::<1>(lane));
+        let r = _mm_add_ps(q, _mm_movehl_ps(q, q));
+        _mm_cvtss_f32(_mm_add_ss(r, _mm_shuffle_ps::<1>(r, r))) + b3
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+mod arm {
+    use super::{L2, push_nnz};
+    use std::arch::aarch64::*;
+
+    #[target_feature(enable = "neon")]
+    pub unsafe fn activate_neon(us: &[i16], them: &[i16], q0: i32, x: &mut [u8], nnz: &mut [u16]) -> usize {
+        let half = us.len() / 2;
+        let (zero, max) = (vdupq_n_s16(0), vdupq_n_s16(q0 as i16));
+        let bits: uint32x4_t = vld1q_u32([1u32, 2, 4, 8].as_ptr());
+        let clip = |p: *const i16| vminq_s16(vmaxq_s16(vld1q_s16(p), zero), max);
+        let xp = x.as_mut_ptr();
+        let mut n = 0;
+        for (h, acc) in [us, them].into_iter().enumerate() {
+            let (p, base) = (acc.as_ptr(), h * half);
+            for k in (0..half).step_by(32) {
+                let mut m = 0;
+                for t in 0..2 {
+                    let mut b = [vdup_n_u8(0); 2];
+                    for (u, b) in b.iter_mut().enumerate() {
+                        let o = k + 16 * t + 8 * u;
+                        let (a, c) = (clip(p.add(o)), clip(p.add(half + o)));
+                        let lo = vshrn_n_s32::<9>(vmull_s16(vget_low_s16(a), vget_low_s16(c)));
+                        let hi = vshrn_n_s32::<9>(vmull_high_s16(a, c));
+                        *b = vqmovun_s16(vcombine_s16(lo, hi));
+                    }
+                    let v = vcombine_u8(b[0], b[1]);
+                    vst1q_u8(xp.add(base + k + 16 * t), v);
+                    let g = vreinterpretq_u32_u8(v);
+                    m |= (vaddvq_u32(vandq_u32(vtstq_u32(g, g), bits)) as usize) << (4 * t);
+                }
+                push_nnz(nnz, &mut n, m, (base + k) / 4);
+            }
+        }
+        n
+    }
+
+    #[target_feature(enable = "neon,dotprod")]
+    pub unsafe fn layer1_neon_dot(x: &[u8], nnz: &[u16], w: &[i8], out: &mut [i32; L2]) {
+        let (xp, wp) = (x.as_ptr(), w.as_ptr());
+        let mut acc = [[vdupq_n_s32(0); 4]; 2];
+        for (t, &g) in nnz.iter().enumerate() {
+            // Inputs are at most 127, so they read the same as signed bytes.
+            let i = vreinterpretq_s8_u32(vld1q_dup_u32(xp.add(4 * g as usize) as *const u32));
+            let wg = wp.add(g as usize * 4 * L2);
+            let a = &mut acc[t & 1];
+            for q in 0..4 {
+                a[q] = vdotq_s32(a[q], vld1q_s8(wg.add(16 * q)), i);
+            }
+        }
+        for q in 0..4 {
+            vst1q_s32(out.as_mut_ptr().add(4 * q), vaddq_s32(acc[0][q], acc[1][q]));
         }
     }
 }
@@ -367,7 +581,7 @@ pub struct BucketState {
     cache: Vec<CacheEntry>,
     keys: usize,
     /// Layer 1 inputs and the indices of the nonzero ones.
-    x: Vec<i16>,
+    x: Vec<u8>,
     nnz: Vec<u16>,
 }
 
@@ -386,7 +600,7 @@ impl BucketState {
             keys,
             x: vec![0; net.hl],
             // Room for a full group of 8 written past the last nonzero input.
-            nnz: vec![0; net.hl + 8],
+            nnz: vec![0; net.hl / 4 + 8],
         }
     }
 
@@ -406,6 +620,8 @@ impl BucketState {
         let key = net.king_key(pos, persp);
         let hl = self.hl;
         let e = &mut self.cache[persp * self.keys + key];
+        let (mut adds, mut subs) = ([0usize; 32], [0usize; 32]);
+        let (mut na, mut ns) = (0, 0);
         for c in 0..2 {
             for pt in PAWN..=KING {
                 let now = pos.by_color[c] & pos.by_type[pt];
@@ -413,22 +629,24 @@ impl BucketState {
                 let pc = make_piece(c, pt);
                 let mut gone = was & !now;
                 while gone != 0 {
-                    let sq = gone.trailing_zeros() as usize;
+                    subs[ns] = feature(persp, key, pc, gone.trailing_zeros() as usize);
+                    ns += 1;
                     gone &= gone - 1;
-                    sub_row(&mut e.acc, net.row(feature(persp, key, pc, sq)));
                 }
                 let mut new = now & !was;
                 while new != 0 {
-                    let sq = new.trailing_zeros() as usize;
+                    adds[na] = feature(persp, key, pc, new.trailing_zeros() as usize);
+                    na += 1;
                     new &= new - 1;
-                    add_row(&mut e.acc, net.row(feature(persp, key, pc, sq)));
                 }
             }
         }
         e.by_color = pos.by_color;
         e.by_type = pos.by_type;
         let at = (ply * 2 + persp) * hl;
-        self.acc[at..at + hl].copy_from_slice(&e.acc);
+        let dst = &mut self.acc[at..at + hl];
+        apply(dst, &e.acc, net, &adds[..na], &subs[..ns]);
+        e.acc.copy_from_slice(dst);
         self.key[ply][persp] = key;
     }
 
@@ -466,17 +684,7 @@ impl BucketState {
                     na += 1;
                 }
             }
-            let row = |f: usize| net.row(f);
-            match (na, ns) {
-                (1, 1) => update_1_1(dst, prev, row(adds[0]), row(subs[0])),
-                (1, 2) => update_1_2(dst, prev, row(adds[0]), row(subs[0]), row(subs[1])),
-                (2, 2) => update_2_2(dst, prev, row(adds[0]), row(adds[1]), row(subs[0]), row(subs[1])),
-                _ => {
-                    dst.copy_from_slice(prev);
-                    adds[..na].iter().for_each(|&f| add_row(dst, row(f)));
-                    subs[..ns].iter().for_each(|&f| sub_row(dst, row(f)));
-                }
-            }
+            apply(dst, prev, net, &adds[..na], &subs[..ns]);
         }
         self.ok[j] = true;
     }
@@ -508,22 +716,17 @@ impl BucketState {
         let them = &self.acc[(ply * 2 + (stm ^ 1)) * hl..(ply * 2 + (stm ^ 1) + 1) * hl];
         let n = activate(us, them, net.q0, &mut self.x, &mut self.nnz);
         let mut sums = [0i32; L2];
-        layer1(&self.x, &self.nnz[..n], &net.l1_t[ob * hl * L2..(ob + 1) * hl * L2], &mut sums);
-        let mut h1 = [0f32; L2];
-        for (j, o) in h1.iter_mut().enumerate() {
-            let row = ob * L2 + j;
-            let v = (sums[j] as f32 * net.l1_mul[row] + net.l1_b[row]).clamp(0.0, 1.0);
-            *o = v * v;
-        }
-        let mut h2 = [0f32; L3];
-        for (k, o) in h2.iter_mut().enumerate() {
-            let row = ob * L3 + k;
-            let w = &net.l2_w[row * L2..(row + 1) * L2];
-            let v = (h1.iter().zip(w).map(|(a, b)| a * b).sum::<f32>() + net.l2_b[row]).clamp(0.0, 1.0);
-            *o = v * v;
-        }
-        let w = &net.l3_w[ob * L3..(ob + 1) * L3];
-        h2.iter().zip(w).map(|(a, b)| a * b).sum::<f32>() + net.l3_b[ob]
+        layer1(&self.x, &self.nnz[..n], &net.l1_g[ob * hl * L2..(ob + 1) * hl * L2], &mut sums);
+        let (r1, r2) = (ob * L2..(ob + 1) * L2, ob * L3..(ob + 1) * L3);
+        tail(
+            &sums,
+            &net.l1_mul[r1.clone()],
+            &net.l1_b[r1],
+            &net.l2_t[ob * L2 * L3..(ob + 1) * L2 * L3],
+            &net.l2_b[r2.clone()],
+            &net.l3_w[r2],
+            net.l3_b[ob],
+        )
     }
 
     /// The network output in centipawns for the position alone.
@@ -664,6 +867,166 @@ mod tests {
             let other = if stm == "w" { "b" } else { "w" };
             let c = Position::from_fen(&format!("{} {other} - - 0 1", flipped.join("/"))).unwrap();
             assert_eq!(s.eval_cp(&net, &a), s.eval_cp(&net, &c), "{fen}");
+        }
+    }
+
+    #[test]
+    fn simd_kernels_match_scalar() {
+        let mut seed = 0x1234_5678_9ABC_DEF1u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for hl in [64, 128, 512, 1024, 2048] {
+            let w: Vec<i8> = (0..hl * L2).map(|_| rnd() as i8).collect();
+            for round in 0..40 {
+                // Mostly in range, some far outside, some exactly at the limits;
+                // some rounds mostly zero, so whole groups are skipped.
+                let sparse = round % 3 == 0;
+                let mut acc = |_| match rnd() % 8 {
+                    _ if sparse && rnd() % 4 != 0 => -5,
+                    0 => i16::MIN,
+                    1 => i16::MAX,
+                    2 => 255,
+                    3 | 4 => (rnd() % 300) as i16 - 40,
+                    _ => rnd() as i16,
+                };
+                let us: Vec<i16> = (0..hl).map(&mut acc).collect();
+                let them: Vec<i16> = (0..hl).map(&mut acc).collect();
+                let q0 = if round % 2 == 0 { 255 } else { 181 };
+                let (mut x0, mut n0) = (vec![0u8; hl], vec![0u16; hl / 4 + 8]);
+                let c0 = activate_scalar(&us, &them, q0, &mut x0, &mut n0);
+                let (mut x1, mut n1) = (vec![0u8; hl], vec![0u16; hl / 4 + 8]);
+                let c1 = activate(&us, &them, q0, &mut x1, &mut n1);
+                assert_eq!((c0, &x0, &n0[..c0]), (c1, &x1, &n1[..c1]), "hl {hl}");
+                assert!(x0.iter().all(|&v| v <= 127));
+                // Every count of nonzero groups, odd and even.
+                for take in [0, 1, 2, 3, 4, 5, 7, c0 / 2, c0] {
+                    let take = take.min(c0);
+                    let (mut a, mut b) = ([0; L2], [0; L2]);
+                    layer1_scalar(&x0, &n0[..take], &w, &mut a);
+                    layer1(&x0, &n0[..take], &w, &mut b);
+                    assert_eq!(a, b, "hl {hl}, {take} groups");
+                }
+            }
+        }
+        // The float layers: bit for bit.
+        let mut f = |r: f32| ((rnd() >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0) as f32 * r;
+        for _ in 0..2000 {
+            let sums: [i32; L2] = std::array::from_fn(|_| (f(1.0) * 200_000.0) as i32);
+            let mul: Vec<f32> = (0..L2).map(|_| f(1.0).abs() / 50_000.0).collect();
+            let b1: Vec<f32> = (0..L2).map(|_| f(0.5)).collect();
+            let w2: Vec<f32> = (0..L2 * L3).map(|_| f(1.0)).collect();
+            let b2: Vec<f32> = (0..L3).map(|_| f(0.5)).collect();
+            let w3: Vec<f32> = (0..L3).map(|_| f(2.0)).collect();
+            let b3 = f(0.5);
+            let a = tail_scalar(&sums, &mul, &b1, &w2, &b2, &w3, b3);
+            let b = tail(&sums, &mul, &b1, &w2, &b2, &w3, b3);
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+    }
+
+    /// Time spent in each part of an evaluation of the real network (set
+    /// ESPER_BUCKET_NET to its file): `cargo test --release profile -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn profile() {
+        use std::time::Instant;
+        crate::bitboard::init();
+        let path = std::env::var("ESPER_BUCKET_NET").expect("ESPER_BUCKET_NET");
+        let net = BucketNet::from_bytes(&std::fs::read(path).unwrap()).unwrap();
+        // Random games: stacks of positions, as search sees them.
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut games = Vec::new();
+        for _ in 0..200 {
+            let mut stack = vec![Position::startpos()];
+            for ply in 0..120 {
+                let moves = legal_moves(&stack[ply]);
+                if moves.is_empty() { break; }
+                seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
+                stack.push(stack[ply].make(moves[(seed % moves.len() as u64) as usize]));
+            }
+            games.push(stack);
+        }
+        let mut st = BucketState::new(&net, 200);
+        let n: usize = games.iter().map(|g| g.len()).sum();
+        let reps = 20;
+        let t = Instant::now();
+        let mut sink = 0i64;
+        for _ in 0..reps {
+            for g in &games {
+                st.reset();
+                for ply in 0..g.len() {
+                    st.push(ply);
+                    sink += st.evaluate(&net, g, ply) as i64;
+                }
+            }
+        }
+        let total = t.elapsed().as_secs_f64() / (reps * n) as f64 * 1e9;
+        // Parts, on the accumulators of the last position of each game.
+        let hl = net.hl;
+        let (mut ta, mut tl, mut tf) = (0f64, 0f64, 0f64);
+        let mut nnz_sum = 0usize;
+        for g in &games {
+            st.reset();
+            let ply = g.len() - 1;
+            for p in 0..=ply { st.push(p); }
+            st.evaluate(&net, g, ply);
+            let pos = &g[ply];
+            let ob = (popcount(pos.by_color[0] | pos.by_color[1]) as usize - 2) / 4;
+            let us = st.acc[(ply * 2 + pos.stm) * hl..(ply * 2 + pos.stm + 1) * hl].to_vec();
+            let them = st.acc[(ply * 2 + (pos.stm ^ 1)) * hl..(ply * 2 + (pos.stm ^ 1) + 1) * hl].to_vec();
+            let k = 2000;
+            let t = Instant::now();
+            let mut c = 0;
+            for _ in 0..k { c = activate(&us, &them, net.q0, &mut st.x, &mut st.nnz); }
+            ta += t.elapsed().as_secs_f64() / k as f64;
+            nnz_sum += c;
+            let w = &net.l1_g[ob * hl * L2..(ob + 1) * hl * L2];
+            let mut sums = [0i32; L2];
+            let t = Instant::now();
+            for _ in 0..k { layer1(&st.x, &st.nnz[..c], w, &mut sums); sink += sums[0] as i64; }
+            tl += t.elapsed().as_secs_f64() / k as f64;
+            let t = Instant::now();
+            for _ in 0..k { sink += st.forward(&net, ply, pos.stm, ob) as i64; }
+            tf += t.elapsed().as_secs_f64() / k as f64;
+        }
+        let m = games.len() as f64;
+        let (ta, tl, tf) = (ta / m * 1e9, tl / m * 1e9, tf / m * 1e9);
+        println!("evaluate (incremental, every ply): {total:.0} ns");
+        println!("  activate {ta:.0} ns, layer1 {tl:.0} ns, layers 2-3 {:.0} ns, forward total {tf:.0} ns", tf - ta - tl);
+        println!("  accumulator updates (rest) about {:.0} ns", total - tf);
+        println!("  nonzero inputs: {:.0} of {hl}  (sink {sink})", nnz_sum as f64 / m);
+    }
+
+    /// Cost of one accumulator update (one perspective, 3 rows) with the rows
+    /// in cache and with rows from all over the table.
+    #[test]
+    #[ignore]
+    fn profile_apply() {
+        use std::time::Instant;
+        let path = std::env::var("ESPER_BUCKET_NET").expect("ESPER_BUCKET_NET");
+        let net = BucketNet::from_bytes(&std::fs::read(path).unwrap()).unwrap();
+        let hl = net.hl;
+        let rows = net.ft_w.len() / hl;
+        let src = net.ft_b.clone();
+        let mut dst = vec![0i16; hl];
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rnd = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed as usize };
+        for (name, span) in [("3 fixed rows", 3), ("64 rows", 64), ("400 rows (0.8 MB)", 400), ("2000 rows (4 MB)", 2000), ("whole table", rows)] {
+            let list: Vec<[usize; 3]> = (0..4096).map(|_| [rnd() % span, rnd() % span, rnd() % span]).collect();
+            let reps = 200;
+            let mut sink = 0i64;
+            let t = Instant::now();
+            for _ in 0..reps {
+                for l in &list {
+                    apply(&mut dst, &src, &net, &l[..1], &l[1..]);
+                    sink += dst[0] as i64;
+                }
+            }
+            println!("{name:20} {:.1} ns per update  ({sink})", t.elapsed().as_secs_f64() * 1e9 / (reps * list.len()) as f64);
         }
     }
 

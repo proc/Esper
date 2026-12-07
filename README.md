@@ -79,7 +79,10 @@ target/release/esper datagen pgn=games.pgn out=data.txt nodes=5000
 
 replays every game that has a result and writes its positions with that result
 (`pgn=` can be repeated or given a comma-separated list; the first `skip=8`
-plies of each game are left out). By default Esper searches each position for
+plies of each game are left out; `min-elo=2200` keeps only games where both
+players are rated 2200 or more; `analysed=skip`, with `score=search`, leaves
+out games that already have evaluations, so a `score=pgn` run and a
+`score=search` run over the same files never write the same game). By default Esper searches each position for
 `nodes` nodes to score it. `score=pgn` instead uses the evaluations recorded in
 the PGN's comments (Lichess's `[%eval 0.35]`, or an engine's `{+0.35/12 …}`) and
 drops positions without one, which needs no searching. Output from PGN files and
@@ -301,7 +304,7 @@ These are typed at the engine prompt (or given on the command line).
 | `epd <file> [ms]` | The same for any EPD file with `bm` or `am` operations |
 | `book` | Lists the book moves for the current position with their weights |
 | `tbprobe` | Shows the tablebase WDL and root DTZ result for the current position |
-| `datagen out=FILE [games=N] [nodes=N] [threads=N] [seed=N] [format=text\|plain] [pgn=FILE] [score=search\|pgn] [skip=N]` | Plays self-play games and appends training positions to FILE (see Training your own network) |
+| `datagen out=FILE [games=N] [nodes=N] [threads=N] [seed=N] [format=text\|plain] [pgn=FILE] [score=search\|pgn] [skip=N] [min-elo=N] [analysed=keep\|skip]` | Plays self-play games and appends training positions to FILE (see Training your own network) |
 | `selftest [games]` | Plays random games and checks incremental NNUE updates against full refreshes |
 | `evalfile <fens.txt>` | Prints the raw network output for each FEN in a file |
 

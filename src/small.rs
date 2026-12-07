@@ -24,6 +24,8 @@
 //! date from the nearest computed ancestor, a few rows per move.
 
 use crate::position::*;
+#[cfg_attr(not(target_arch = "x86_64"), allow(unused_imports))]
+use crate::simd::{self, Level};
 
 pub const MAGIC: &[u8; 8] = b"ESPRNET1";
 const INPUTS: usize = 768;
@@ -88,10 +90,6 @@ impl SmallNet {
         format!("small network, 768 -> {}x2 -> 1", self.hidden)
     }
 
-    #[inline(always)]
-    fn row(&self, feature: usize) -> &[i16] {
-        &self.ft_w[feature * self.hidden..(feature + 1) * self.hidden]
-    }
 }
 
 /// Input index of piece `pc` on `sq`, seen from `persp`.
@@ -129,21 +127,23 @@ impl SmallState {
     fn refresh(&mut self, net: &SmallNet, pos: &Position, ply: usize) {
         let h = self.hidden;
         for persp in 0..2 {
-            let dst = &mut self.acc[(ply * 2 + persp) * h..(ply * 2 + persp + 1) * h];
-            dst.copy_from_slice(&net.ft_b);
+            let mut adds = [0usize; 32];
+            let mut n = 0;
             let mut occ = pos.by_color[WHITE] | pos.by_color[BLACK];
             while occ != 0 {
                 let sq = occ.trailing_zeros() as usize;
                 occ &= occ - 1;
-                for (d, w) in dst.iter_mut().zip(net.row(feature(persp, pos.board[sq], sq))) {
-                    *d = d.wrapping_add(*w);
-                }
+                adds[n] = feature(persp, pos.board[sq], sq);
+                n += 1;
             }
+            let dst = &mut self.acc[(ply * 2 + persp) * h..(ply * 2 + persp + 1) * h];
+            apply(dst, &net.ft_b, &net.ft_w, &adds[..n], &[]);
         }
         self.ok[ply] = true;
     }
 
-    /// Ply `j` from ply `j - 1`: only the squares the move touched differ.
+    /// Ply `j` from ply `j - 1`: only the squares the move touched differ, and
+    /// their rows are applied in the same pass that copies the parent's sums.
     fn step(&mut self, net: &SmallNet, p0: &Position, p1: &Position, j: usize) {
         let h = self.hidden;
         let mut changed = (p0.by_color[0] ^ p1.by_color[0]) | (p0.by_color[1] ^ p1.by_color[1]);
@@ -153,24 +153,26 @@ impl SmallState {
         let (lo, hi) = self.acc.split_at_mut(j * 2 * h);
         let prev = &lo[(j - 1) * 2 * h..];
         for persp in 0..2 {
-            let dst = &mut hi[persp * h..(persp + 1) * h];
-            dst.copy_from_slice(&prev[persp * h..(persp + 1) * h]);
+            // A move changes at most four squares (castling), but any two
+            // positions are handled: neither has more than 32 pieces.
+            let (mut adds, mut subs) = ([0usize; 32], [0usize; 32]);
+            let (mut na, mut ns) = (0, 0);
             let mut c = changed;
             while c != 0 {
                 let sq = c.trailing_zeros() as usize;
                 c &= c - 1;
                 let (old, new) = (p0.board[sq], p1.board[sq]);
                 if old != 0 {
-                    for (d, w) in dst.iter_mut().zip(net.row(feature(persp, old, sq))) {
-                        *d = d.wrapping_sub(*w);
-                    }
+                    subs[ns] = feature(persp, old, sq);
+                    ns += 1;
                 }
                 if new != 0 {
-                    for (d, w) in dst.iter_mut().zip(net.row(feature(persp, new, sq))) {
-                        *d = d.wrapping_add(*w);
-                    }
+                    adds[na] = feature(persp, new, sq);
+                    na += 1;
                 }
             }
+            let dst = &mut hi[persp * h..(persp + 1) * h];
+            apply(dst, &prev[persp * h..(persp + 1) * h], &net.ft_w, &adds[..na], &subs[..ns]);
         }
         self.ok[j] = true;
     }
@@ -193,14 +195,198 @@ impl SmallState {
         let mut sum = 0i64;
         for (half, persp) in [stm, stm ^ 1].into_iter().enumerate() {
             let acc = &self.acc[(ply * 2 + persp) * h..(ply * 2 + persp + 1) * h];
-            let w = &net.out_w[half * h..(half + 1) * h];
-            for (&x, &y) in acc.iter().zip(w) {
-                let v = (x as i32).clamp(0, net.qa);
-                sum += (v * v) as i64 * y as i64;
-            }
+            sum += screlu_dot(acc, &net.out_w[half * h..(half + 1) * h], net.qa);
         }
         let t = sum / net.qa as i64 + net.out_b;
         (t * net.mul / net.div).clamp(-30_000, 30_000) as i32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Kernels. Every path gives exactly the same result: the accumulators wrap as
+// i16 (so the order rows are applied in does not matter) and the output is an
+// exact 64-bit sum. `tools/train.py` checks the engine against its own integer
+// arithmetic, so nothing here may round differently.
+// ---------------------------------------------------------------------------
+
+/// `dst = src + rows(adds) - rows(subs)`, each row `dst.len()` wide in `table`.
+#[inline]
+pub(crate) fn apply(dst: &mut [i16], src: &[i16], table: &[i16], adds: &[usize], subs: &[usize]) {
+    let h = dst.len();
+    debug_assert!(src.len() == h && adds.iter().chain(subs).all(|&f| (f + 1) * h <= table.len()));
+    match simd::level() {
+        // SAFETY: `level()` only reports a path this CPU can run; the rows are in
+        // bounds (each feature index is below 768, and `table` holds 768 rows).
+        #[cfg(target_arch = "x86_64")]
+        Level::Avx512 | Level::Avx512Vnni => unsafe { x86::apply_avx512(dst, src, table, adds, subs) },
+        #[cfg(target_arch = "x86_64")]
+        Level::Avx2 | Level::Avx2Vnni => unsafe { x86::apply_avx2(dst, src, table, adds, subs) },
+        _ => apply_scalar(dst, src, table, adds, subs),
+    }
+}
+
+fn apply_scalar(dst: &mut [i16], src: &[i16], table: &[i16], adds: &[usize], subs: &[usize]) {
+    let h = dst.len();
+    dst.copy_from_slice(src);
+    for &f in adds {
+        for (d, w) in dst.iter_mut().zip(&table[f * h..(f + 1) * h]) {
+            *d = d.wrapping_add(*w);
+        }
+    }
+    for &f in subs {
+        for (d, w) in dst.iter_mut().zip(&table[f * h..(f + 1) * h]) {
+            *d = d.wrapping_sub(*w);
+        }
+    }
+}
+
+/// `sum(clamp(acc, 0, qa)^2 * w)`, exactly.
+#[inline]
+fn screlu_dot(acc: &[i16], w: &[i16], qa: i32) -> i64 {
+    debug_assert_eq!(acc.len(), w.len());
+    match simd::level() {
+        // SAFETY: as in `apply`; both slices have the same length.
+        #[cfg(target_arch = "x86_64")]
+        Level::Avx512 | Level::Avx512Vnni => unsafe { x86::screlu_dot_avx512(acc, w, qa) },
+        #[cfg(target_arch = "x86_64")]
+        Level::Avx2 | Level::Avx2Vnni => unsafe { x86::screlu_dot_avx2(acc, w, qa) },
+        _ => screlu_dot_scalar(acc, w, qa),
+    }
+}
+
+fn screlu_dot_scalar(acc: &[i16], w: &[i16], qa: i32) -> i64 {
+    let mut sum = 0i64;
+    for (&x, &y) in acc.iter().zip(w) {
+        let v = (x as i32).clamp(0, qa);
+        sum += (v * v) as i64 * y as i64;
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+mod x86 {
+    use std::arch::x86_64::*;
+
+    /// Registers of running sums kept per tile: the sums stay in registers while
+    /// every row is applied, and `dst` is written once.
+    const TILE: usize = 8;
+
+    macro_rules! apply_kernel {
+        ($name:ident, $feat:literal, $vec:ty, $lanes:expr, $load:ident, $store:ident, $add:ident, $sub:ident) => {
+            #[target_feature(enable = $feat)]
+            pub unsafe fn $name(dst: &mut [i16], src: &[i16], table: &[i16], adds: &[usize], subs: &[usize]) {
+                const L: usize = $lanes;
+                let h = dst.len();
+                let (d, s, t) = (dst.as_mut_ptr(), src.as_ptr(), table.as_ptr());
+                let mut i = 0;
+                while i + TILE * L <= h {
+                    let mut r: [$vec; TILE] = [std::mem::zeroed(); TILE];
+                    for k in 0..TILE {
+                        r[k] = $load(s.add(i + k * L) as *const _);
+                    }
+                    for &f in adds {
+                        let row = t.add(f * h + i);
+                        for k in 0..TILE {
+                            r[k] = $add(r[k], $load(row.add(k * L) as *const _));
+                        }
+                    }
+                    for &f in subs {
+                        let row = t.add(f * h + i);
+                        for k in 0..TILE {
+                            r[k] = $sub(r[k], $load(row.add(k * L) as *const _));
+                        }
+                    }
+                    for k in 0..TILE {
+                        $store(d.add(i + k * L) as *mut _, r[k]);
+                    }
+                    i += TILE * L;
+                }
+                while i + L <= h {
+                    let mut r = $load(s.add(i) as *const _);
+                    for &f in adds {
+                        r = $add(r, $load(t.add(f * h + i) as *const _));
+                    }
+                    for &f in subs {
+                        r = $sub(r, $load(t.add(f * h + i) as *const _));
+                    }
+                    $store(d.add(i) as *mut _, r);
+                    i += L;
+                }
+                // Widths that are not a multiple of the vector length.
+                while i < h {
+                    let mut v = *s.add(i);
+                    for &f in adds {
+                        v = v.wrapping_add(*t.add(f * h + i));
+                    }
+                    for &f in subs {
+                        v = v.wrapping_sub(*t.add(f * h + i));
+                    }
+                    *d.add(i) = v;
+                    i += 1;
+                }
+            }
+        };
+    }
+
+    apply_kernel!(apply_avx2, "avx2", __m256i, 16, _mm256_loadu_si256, _mm256_storeu_si256, _mm256_add_epi16, _mm256_sub_epi16);
+    apply_kernel!(
+        apply_avx512,
+        "avx512f,avx512bw",
+        __m512i,
+        32,
+        _mm512_loadu_si512,
+        _mm512_storeu_si512,
+        _mm512_add_epi16,
+        _mm512_sub_epi16
+    );
+
+    /// `v * v * y` for 0 <= v <= 255 is at most 255^2 * 32767 < 2^31, so each
+    /// product is exact in i32: `v * y` from the low and high halves of the i16
+    /// product, then times `v`. The products are summed in i64.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn screlu_dot_avx2(acc: &[i16], w: &[i16], qa: i32) -> i64 {
+        let n = acc.len();
+        let (a, b) = (acc.as_ptr(), w.as_ptr());
+        let (zero, top) = (_mm256_setzero_si256(), _mm256_set1_epi16(qa as i16));
+        let (mut s0, mut s1) = (_mm256_setzero_si256(), _mm256_setzero_si256());
+        let mut i = 0;
+        while i + 16 <= n {
+            let v = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256(a.add(i) as *const _), zero), top);
+            let y = _mm256_loadu_si256(b.add(i) as *const _);
+            let (lo, hi) = (_mm256_mullo_epi16(v, y), _mm256_mulhi_epi16(v, y));
+            let p0 = _mm256_mullo_epi32(_mm256_unpacklo_epi16(lo, hi), _mm256_unpacklo_epi16(v, zero));
+            let p1 = _mm256_mullo_epi32(_mm256_unpackhi_epi16(lo, hi), _mm256_unpackhi_epi16(v, zero));
+            s0 = _mm256_add_epi64(s0, _mm256_cvtepi32_epi64(_mm256_castsi256_si128(p0)));
+            s1 = _mm256_add_epi64(s1, _mm256_cvtepi32_epi64(_mm256_extracti128_si256(p0, 1)));
+            s0 = _mm256_add_epi64(s0, _mm256_cvtepi32_epi64(_mm256_castsi256_si128(p1)));
+            s1 = _mm256_add_epi64(s1, _mm256_cvtepi32_epi64(_mm256_extracti128_si256(p1, 1)));
+            i += 16;
+        }
+        let mut lanes = [0i64; 4];
+        _mm256_storeu_si256(lanes.as_mut_ptr() as *mut _, _mm256_add_epi64(s0, s1));
+        lanes.iter().sum::<i64>() + super::screlu_dot_scalar(&acc[i..], &w[i..], qa)
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw")]
+    pub unsafe fn screlu_dot_avx512(acc: &[i16], w: &[i16], qa: i32) -> i64 {
+        let n = acc.len();
+        let (a, b) = (acc.as_ptr(), w.as_ptr());
+        let (zero, top) = (_mm512_setzero_si512(), _mm512_set1_epi16(qa as i16));
+        let (mut s0, mut s1) = (_mm512_setzero_si512(), _mm512_setzero_si512());
+        let mut i = 0;
+        while i + 32 <= n {
+            let v = _mm512_min_epi16(_mm512_max_epi16(_mm512_loadu_si512(a.add(i) as *const _), zero), top);
+            let y = _mm512_loadu_si512(b.add(i) as *const _);
+            let (lo, hi) = (_mm512_mullo_epi16(v, y), _mm512_mulhi_epi16(v, y));
+            let p0 = _mm512_mullo_epi32(_mm512_unpacklo_epi16(lo, hi), _mm512_unpacklo_epi16(v, zero));
+            let p1 = _mm512_mullo_epi32(_mm512_unpackhi_epi16(lo, hi), _mm512_unpackhi_epi16(v, zero));
+            s0 = _mm512_add_epi64(s0, _mm512_cvtepi32_epi64(_mm512_castsi512_si256(p0)));
+            s1 = _mm512_add_epi64(s1, _mm512_cvtepi32_epi64(_mm512_extracti64x4_epi64(p0, 1)));
+            s0 = _mm512_add_epi64(s0, _mm512_cvtepi32_epi64(_mm512_castsi512_si256(p1)));
+            s1 = _mm512_add_epi64(s1, _mm512_cvtepi32_epi64(_mm512_extracti64x4_epi64(p1, 1)));
+            i += 32;
+        }
+        _mm512_reduce_add_epi64(_mm512_add_epi64(s0, s1)) + super::screlu_dot_scalar(&acc[i..], &w[i..], qa)
     }
 }
 
@@ -230,6 +416,51 @@ mod tests {
         }
         d.extend(rnd(5000).to_le_bytes());
         d
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn simd_kernels_match_scalar() {
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let avx2 = std::arch::is_x86_feature_detected!("avx2");
+        let avx512 = std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("avx512bw");
+        for h in [1, 15, 16, 17, 31, 32, 33, 100, 127, 128, 129, 256, 300, 512, 1024] {
+            for round in 0..20 {
+                // Some rounds use only extreme values, to reach the overflow edges.
+                let mut val = || -> i16 {
+                    let r = next();
+                    if round % 4 == 0 { [i16::MIN, i16::MAX, 0, -1, 255, 256][(r % 6) as usize] } else { r as i16 }
+                };
+                let table: Vec<i16> = (0..768 * h).map(|_| val()).collect();
+                let src: Vec<i16> = (0..h).map(|_| val()).collect();
+                let w: Vec<i16> = (0..h).map(|_| val()).collect();
+                let (na, ns) = ((next() % 33) as usize, (next() % 33) as usize);
+                let adds: Vec<usize> = (0..na).map(|_| (next() % 768) as usize).collect();
+                let subs: Vec<usize> = (0..ns).map(|_| (next() % 768) as usize).collect();
+                let qa = [1, 127, 255][round % 3];
+                let mut want = vec![0i16; h];
+                apply_scalar(&mut want, &src, &table, &adds, &subs);
+                let dot = screlu_dot_scalar(&src, &w, qa);
+                let mut got = vec![0i16; h];
+                if avx2 {
+                    unsafe { x86::apply_avx2(&mut got, &src, &table, &adds, &subs) };
+                    assert_eq!(got, want, "avx2 apply, width {h}");
+                    assert_eq!(unsafe { x86::screlu_dot_avx2(&src, &w, qa) }, dot, "avx2 output, width {h}");
+                }
+                if avx512 {
+                    got.fill(0);
+                    unsafe { x86::apply_avx512(&mut got, &src, &table, &adds, &subs) };
+                    assert_eq!(got, want, "avx512 apply, width {h}");
+                    assert_eq!(unsafe { x86::screlu_dot_avx512(&src, &w, qa) }, dot, "avx512 output, width {h}");
+                }
+            }
+        }
     }
 
     #[test]

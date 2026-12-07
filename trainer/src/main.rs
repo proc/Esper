@@ -17,7 +17,7 @@
 
 use bullet::{
     game::{
-        inputs::{ChessBucketsMirrored, get_num_buckets},
+        inputs::{Chess768, ChessBucketsMirrored, get_num_buckets},
         outputs::MaterialCount,
     },
     nn::{
@@ -119,6 +119,47 @@ macro_rules! make_trainer {
     }};
 }
 
+/// The small network (src/small.rs, "ESPRNET1"), the same design `tools/train.py`
+/// trains: 768 -> H per perspective, squared clipped ReLU -> 1. Trained here
+/// with `arch=small` to compare bullet with train.py on equal terms.
+const SMALL_MAGIC: &[u8; 8] = b"ESPRNET1";
+const QA: i16 = 255;
+const QB: i16 = 64;
+
+macro_rules! make_small_trainer {
+    ($hl:expr) => {{
+        let hl: usize = $hl;
+        ValueTrainerBuilder::default()
+            .dual_perspective()
+            .optimiser(AdamW)
+            .inputs(Chess768)
+            .save_format(&[
+                SavedFormat::id("l0w").round().quantise::<i16>(QA),
+                SavedFormat::id("l0b").round().quantise::<i16>(QA),
+                SavedFormat::id("l1w").round().quantise::<i16>(QB),
+                SavedFormat::id("l1b").round().quantise::<i16>(QA * QB),
+            ])
+            .loss_fn(|output, target| output.sigmoid().squared_error(target))
+            .build(|builder, stm_inputs, ntm_inputs| {
+                let l0 = builder.new_affine("l0", 768, hl);
+                let l1 = builder.new_affine("l1", 2 * hl, 1);
+                let hidden = l0.forward(stm_inputs).screlu().concat(l0.forward(ntm_inputs).screlu());
+                l1.forward(hidden)
+            })
+    }};
+}
+
+/// `arch=bucketed` (the default) or `arch=small`, and its default width.
+fn arch(kv: &HashMap<String, String>) -> Result<(bool, usize), String> {
+    let small = match kv.get("arch").map(String::as_str) {
+        None | Some("bucketed") => false,
+        Some("small") => true,
+        Some(a) => return Err(format!("unknown arch={a}: bucketed or small")),
+    };
+    let hl = get(kv, "hidden", if small { 256 } else { 1024 })?;
+    Ok((small, hl))
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
@@ -139,7 +180,9 @@ const USAGE: &str = "usage:
   esper-trainer train data=FILE[,FILE...] [out=DIR] [superbatches=400] [batches=6104] [hidden=1024]
                       [lr=0.001] [final-lr=LR*0.3^5] [wdl=0.75] [threads=4] [save=10] [resume=CHECKPOINT start=N]
   esper-trainer pack CHECKPOINT OUT.esprnet [hidden=1024]
-  esper-trainer eval CHECKPOINT [hidden=1024] FEN...   (bullet's own float evaluation, centipawns)";
+  esper-trainer eval CHECKPOINT [hidden=1024] FEN...   (bullet's own float evaluation, centipawns)
+
+  arch=small with train, pack or eval: the small network instead (768 -> hidden, default 256, x2 -> 1)";
 
 /// Splits `key=value` arguments from plain ones.
 fn parse(args: &[String]) -> (HashMap<String, String>, Vec<String>) {
@@ -284,7 +327,7 @@ fn train(args: &[String]) -> Result<(), String> {
     let out: String = get(&kv, "out", "checkpoints".to_string())?;
     let superbatches: usize = get(&kv, "superbatches", 400)?;
     let batches: usize = get(&kv, "batches", 6104)?;
-    let hl: usize = get(&kv, "hidden", 1024)?;
+    let (small, hl) = arch(&kv)?;
     let initial_lr: f32 = get(&kv, "lr", 0.001)?;
     let final_lr: f32 = get(&kv, "final-lr", initial_lr * 0.3f32.powi(5))?;
     let wdl: f32 = get(&kv, "wdl", 0.75)?;
@@ -295,10 +338,6 @@ fn train(args: &[String]) -> Result<(), String> {
         return Err("hidden must be a multiple of 64".into());
     }
 
-    let mut trainer = make_trainer!(hl);
-    if let Some(ckpt) = kv.get("resume") {
-        trainer.load_from_checkpoint(ckpt);
-    }
     let schedule = TrainingSchedule {
         net_id: "esper".to_string(),
         eval_scale: SCALE as f32,
@@ -315,16 +354,31 @@ fn train(args: &[String]) -> Result<(), String> {
     let settings = LocalSettings { threads, test_set: None, output_directory: &out, batch_queue_size: 32 };
     let paths: Vec<&str> = data.iter().map(String::as_str).collect();
     let loader = DirectSequentialDataLoader::new(&paths);
-    trainer.run(&schedule, &settings, &loader);
+    if small {
+        let mut trainer = make_small_trainer!(hl);
+        if let Some(ckpt) = kv.get("resume") {
+            trainer.load_from_checkpoint(ckpt);
+        }
+        trainer.run(&schedule, &settings, &loader);
+    } else {
+        let mut trainer = make_trainer!(hl);
+        if let Some(ckpt) = kv.get("resume") {
+            trainer.load_from_checkpoint(ckpt);
+        }
+        trainer.run(&schedule, &settings, &loader);
+    }
     Ok(())
 }
 
 fn pack(args: &[String]) -> Result<(), String> {
     let (kv, rest) = parse(args);
     let [ckpt, out] = &rest[..] else { return Err(USAGE.to_string()) };
-    let hl: usize = get(&kv, "hidden", 1024)?;
+    let (small, hl) = arch(&kv)?;
     let q = format!("{ckpt}/quantised.bin");
     let body = std::fs::read(&q).map_err(|e| format!("{q}: {e}"))?;
+    if small {
+        return pack_small(&body, &q, hl, out);
+    }
     let ft = 2 * 768 * INPUT_BUCKETS * hl + 2 * hl;
     let rows = OUTPUT_BUCKETS * L2;
     let rest = 4 * (rows + OUTPUT_BUCKETS * L3 * L2 + OUTPUT_BUCKETS * L3 + OUTPUT_BUCKETS * L3 + OUTPUT_BUCKETS);
@@ -363,14 +417,40 @@ fn pack(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// The small network's file: header, then bullet's i16 layers as they are,
+/// except the output bias, which the engine reads as an i32.
+fn pack_small(body: &[u8], q: &str, hl: usize, out: &str) -> Result<(), String> {
+    let need = 2 * (768 * hl + hl + 2 * hl + 1);
+    if body.len() < need {
+        return Err(format!("{q}: {} bytes, a small hidden={hl} network needs {need}; wrong hidden=?", body.len()));
+    }
+    let mut d = SMALL_MAGIC.to_vec();
+    for v in [hl, QA as usize, QB as usize, SCALE as usize] {
+        d.extend((v as u32).to_le_bytes());
+    }
+    d.extend(&body[..need - 2]);
+    let bias = i16::from_le_bytes([body[need - 2], body[need - 1]]) as i32;
+    d.extend(bias.to_le_bytes());
+    std::fs::write(out, &d).map_err(|e| format!("{out}: {e}"))?;
+    println!("wrote {out}: {} bytes", d.len());
+    Ok(())
+}
+
 fn eval(args: &[String]) -> Result<(), String> {
     let (kv, rest) = parse(args);
     let Some((ckpt, fens)) = rest.split_first() else { return Err(USAGE.to_string()) };
-    let hl: usize = get(&kv, "hidden", 1024)?;
-    let mut trainer = make_trainer!(hl);
-    trainer.optimiser.load_weights_from_file(&format!("{ckpt}/optimiser_state/weights.bin")).map_err(|e| format!("{e:?}"))?;
-    for fen in fens {
-        let v = trainer.eval(&format!("{fen} | 0 | 0.5"));
+    let (small, hl) = arch(&kv)?;
+    let weights = format!("{ckpt}/optimiser_state/weights.bin");
+    let evals: Vec<f32> = if small {
+        let mut trainer = make_small_trainer!(hl);
+        trainer.optimiser.load_weights_from_file(&weights).map_err(|e| format!("{e:?}"))?;
+        fens.iter().map(|fen| trainer.eval(&format!("{fen} | 0 | 0.5"))).collect()
+    } else {
+        let mut trainer = make_trainer!(hl);
+        trainer.optimiser.load_weights_from_file(&weights).map_err(|e| format!("{e:?}"))?;
+        fens.iter().map(|fen| trainer.eval(&format!("{fen} | 0 | 0.5"))).collect()
+    };
+    for (v, fen) in evals.iter().zip(fens) {
         println!("{:.3}\t{fen}", v * SCALE as f32);
     }
     Ok(())

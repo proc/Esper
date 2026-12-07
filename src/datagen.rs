@@ -38,7 +38,11 @@
 //! evaluations recorded in the PGN's comments (`[%eval 0.35]`, or an engine's
 //! `{+0.35/12 ...}`) and drops positions without one, which needs no searching.
 //! The first `skip` plies of each game (default 8) are left out: opening
-//! positions repeat across games and their scores say little.
+//! positions repeat across games and their scores say little. `min-elo=N`
+//! keeps only games whose `WhiteElo` and `BlackElo` tags are both at least N
+//! (a game without them is left out). `analysed=skip`, with `score=search`,
+//! leaves out games that already carry evaluations `score=pgn` would use, so
+//! the two kinds of run over the same files never write the same game.
 //!
 //! A PGN run records how far it has got in `<out>.progress`. Run again with the
 //! same files and settings, it carries on with the next game (or does nothing
@@ -69,6 +73,10 @@ pub struct Config {
     pub pgn_scores: bool,
     /// Plies left out at the start of each PGN game.
     pub skip: usize,
+    /// PGN games are kept only when both players are rated at least this.
+    pub min_elo: u32,
+    /// Leave out PGN games that have evaluations in their comments.
+    pub skip_analysed: bool,
 }
 
 impl Config {
@@ -89,6 +97,8 @@ impl Config {
             pgn: Vec::new(),
             pgn_scores: false,
             skip: 8,
+            min_elo: 0,
+            skip_analysed: false,
         };
         let mut games_given = false;
         for a in args {
@@ -107,6 +117,12 @@ impl Config {
                     _ => return Err(format!("score is search or pgn, got {v}")),
                 },
                 "skip" => c.skip = num()? as usize,
+                "min-elo" => c.min_elo = num()?.min(u32::MAX as u64) as u32,
+                "analysed" => match v {
+                    "keep" => c.skip_analysed = false,
+                    "skip" => c.skip_analysed = true,
+                    _ => return Err(format!("analysed is keep or skip, got {v}")),
+                },
                 "nodes" => c.nodes = num()?.max(1),
                 "threads" => c.threads = (num()? as usize).clamp(1, 512),
                 "seed" => c.seed = num()?,
@@ -120,8 +136,14 @@ impl Config {
         }
         if c.out.is_empty() {
             return Err("usage: datagen out=FILE [games=N] [nodes=N] [threads=N] [seed=N] [format=text|plain] \
-                        [pgn=FILE[,FILE...]] [score=search|pgn] [skip=N]"
+                        [pgn=FILE[,FILE...]] [score=search|pgn] [skip=N] [min-elo=N] [analysed=keep|skip]"
                 .to_string());
+        }
+        if c.skip_analysed && (c.pgn_scores || c.pgn.is_empty()) {
+            return Err("analysed=skip needs pgn=FILE and score=search: it keeps only the games without evaluations".into());
+        }
+        if c.min_elo > 0 && c.pgn.is_empty() {
+            return Err("min-elo needs pgn=FILE".into());
         }
         // Every game of the PGN files unless a limit was asked for.
         if !c.pgn.is_empty() && !games_given {
@@ -238,6 +260,7 @@ impl Worker {
                 let score = if from_pgn {
                     let before = match eval {
                         Some(Eval::BeforeMover(cp)) => Some(cp),
+                        Some(Eval::BeforeWhite(cp)) => Some(if pos.stm == WHITE { cp } else { -cp }),
                         _ => None,
                     };
                     // A Lichess evaluation belongs to the position after the previous move.
@@ -348,7 +371,7 @@ impl Progress {
     /// The progress record for this run and the number of games already done.
     fn open(cfg: &Config) -> (Progress, u64) {
         let sizes: Vec<u64> = cfg.pgn.iter().map(|p| std::fs::metadata(p).map_or(0, |m| m.len())).collect();
-        let key = format!(
+        let mut key = format!(
             "pgn={:?} sizes={:?} score={} nodes={} skip={} format={}",
             cfg.pgn,
             sizes,
@@ -357,6 +380,13 @@ impl Progress {
             cfg.skip,
             if cfg.plain { "plain" } else { "text" }
         );
+        // Only when set, so records written before the option existed still match.
+        if cfg.min_elo > 0 {
+            key.push_str(&format!(" min-elo={}", cfg.min_elo));
+        }
+        if cfg.skip_analysed {
+            key.push_str(" analysed=skip");
+        }
         let path = format!("{}.progress", cfg.out);
         let mut done = 0;
         let mut others = Vec::new();
@@ -442,10 +472,13 @@ impl Output {
     }
 }
 
-/// Bytes of PGN games a thread takes from the reader at a time.
+/// Bytes of PGN games a thread takes from the reader at a time: a lot when the
+/// scores come from the PGN and a game takes microseconds, a few games when
+/// every position is searched, so that all threads have work even on a small file.
 const PGN_BATCH: usize = 4 << 20;
-/// A PGN run reports its progress every this many games.
-const PGN_REPORT: u64 = 100_000;
+const PGN_BATCH_SEARCH: usize = 16 << 10;
+/// A PGN run reports its progress this often, in milliseconds.
+const PGN_REPORT_MS: u64 = 5_000;
 
 /// Play `cfg.games` games (or replay the PGN files' games) on `cfg.threads`
 /// threads, appending to `cfg.out`.
@@ -472,6 +505,10 @@ pub fn run(net: Arc<Network>, cfg: &Config) -> Result<(), String> {
     // Games skipped (no result, unreadable) and games cut short by a move the
     // parser could not read.
     let (skipped, truncated) = (AtomicU64::new(0), AtomicU64::new(0));
+    // Games left out by `min-elo`.
+    let rated_below = AtomicU64::new(0);
+    // Games left out by `analysed=skip`.
+    let analysed = AtomicU64::new(0);
     let mut progress = None;
     let mut resumed = 0;
     // The PGN reader, and the index of the game after the last one to hand out.
@@ -498,6 +535,8 @@ pub fn run(net: Arc<Network>, cfg: &Config) -> Result<(), String> {
     });
     let failed = Mutex::new(None::<String>);
     let start = Instant::now();
+    // When the next PGN progress line is due, in milliseconds from `start`.
+    let report_due = AtomicU64::new(PGN_REPORT_MS);
     if reader.is_some() {
         let how = if cfg.pgn_scores { "scores from the PGN".to_string() } else { format!("{} nodes per position", cfg.nodes) };
         println!("datagen: games from {}, {how}, {} thread(s), appending to {}", cfg.pgn.join(", "), cfg.threads, cfg.out);
@@ -516,7 +555,8 @@ pub fn run(net: Arc<Network>, cfg: &Config) -> Result<(), String> {
     std::thread::scope(|scope| {
         for id in 0..cfg.threads {
             let (net, out, started, games, positions, failed) = (net.clone(), &out, &started, &games, &positions, &failed);
-            let (reader, skipped, truncated) = (&reader, &skipped, &truncated);
+            let (reader, skipped, truncated, rated_below, analysed, report_due) =
+                (&reader, &skipped, &truncated, &rated_below, &analysed, &report_due);
             // The search recurses deeply; give it the room the engine's own threads get.
             let spawned = std::thread::Builder::new().stack_size(64 << 20).spawn_scoped(scope, move || {
                 let tt = Arc::new(TT::new(16));
@@ -535,13 +575,17 @@ pub fn run(net: Arc<Network>, cfg: &Config) -> Result<(), String> {
                         let batch = {
                             let mut r = reader.lock().unwrap();
                             let left = r.1.saturating_sub(r.0.next_index());
-                            r.0.next_batch(PGN_BATCH, left)
+                            r.0.next_batch(if cfg.pgn_scores { PGN_BATCH } else { PGN_BATCH_SEARCH }, left)
                         };
                         let Some(batch) = batch else { return };
                         let mut text = String::new();
                         let (mut counted, mut written) = (0u64, 0u64);
                         for i in 0..batch.len() {
                             let game = batch.game(i);
+                            if cfg.min_elo > 0 && !crate::pgn::both_rated_at_least(&game, cfg.min_elo) {
+                                rated_below.fetch_add(1, Relaxed);
+                                continue;
+                            }
                             // Without an evaluation in its comments a game gives no
                             // positions when the scores come from the PGN: do not
                             // replay it. With a result it is a game that counts.
@@ -550,6 +594,9 @@ pub fn run(net: Arc<Network>, cfg: &Config) -> Result<(), String> {
                                 continue;
                             }
                             match crate::pgn::parse_game(&game) {
+                                Some(g) if cfg.skip_analysed && g.moves.iter().any(|m| m.1.is_some()) => {
+                                    analysed.fetch_add(1, Relaxed);
+                                }
                                 Some(g) => {
                                     truncated.fetch_add(g.truncated as u64, Relaxed);
                                     for r in &w.replay(&g, cfg.pgn_scores, cfg.skip, cfg.plain) {
@@ -571,9 +618,19 @@ pub fn run(net: Arc<Network>, cfg: &Config) -> Result<(), String> {
                         }
                         let p = positions.fetch_add(written, Relaxed) + written;
                         let g = games.fetch_add(counted, Relaxed) + counted;
-                        if g / PGN_REPORT != (g - counted) / PGN_REPORT {
-                            let secs = start.elapsed().as_secs_f64().max(1e-9);
-                            println!("datagen: {g} games, {p} positions, {:.0} games/s", g as f64 / secs);
+                        let (now, due) = (start.elapsed().as_millis() as u64, report_due.load(Relaxed));
+                        // One thread wins the right to print each report.
+                        if now >= due && report_due.compare_exchange(due, now + PGN_REPORT_MS, Relaxed, Relaxed).is_ok() {
+                            let (read, through) = {
+                                let r = reader.lock().unwrap();
+                                (r.0.next_index(), r.0.fraction_read())
+                            };
+                            let secs = (now as f64 / 1000.0).max(1e-9);
+                            println!(
+                                "datagen: {:.3}% of the files, {read} games read, {g} used, {p} positions ({:.0}/s)",
+                                100.0 * through,
+                                p as f64 / secs
+                            );
                         }
                     }
                     return;
@@ -632,6 +689,12 @@ pub fn run(net: Arc<Network>, cfg: &Config) -> Result<(), String> {
             skipped.load(Relaxed),
             truncated.load(Relaxed)
         );
+        if cfg.min_elo > 0 {
+            println!("datagen: {} games left out by min-elo={}", rated_below.load(Relaxed), cfg.min_elo);
+        }
+        if cfg.skip_analysed {
+            println!("datagen: {} games left out by analysed=skip (they have evaluations)", analysed.load(Relaxed));
+        }
     }
     Ok(())
 }
