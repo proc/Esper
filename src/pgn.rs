@@ -7,7 +7,6 @@
 
 use crate::movegen::parse_san;
 use crate::position::*;
-use std::io::BufRead;
 
 /// An evaluation found in the comment after a move.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -31,58 +30,191 @@ pub struct Game {
     pub truncated: bool,
 }
 
-/// Hands out the text of one game at a time from a list of PGN files.
+/// Games handed out together: game `i` of the batch is
+/// `data[ends[i - 1]..ends[i]]` (from 0 for the first), and is game
+/// `first + i` of the files.
+pub struct Batch {
+    pub first: u64,
+    pub data: Vec<u8>,
+    pub ends: Vec<usize>,
+}
+
+impl Batch {
+    pub fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    /// The text of game `i` of the batch.
+    pub fn game(&self, i: usize) -> std::borrow::Cow<'_, str> {
+        let start = if i == 0 { 0 } else { self.ends[i - 1] };
+        String::from_utf8_lossy(&self.data[start..self.ends[i]])
+    }
+}
+
+/// Hands out the games of a list of PGN files, read as if the files were one.
+/// A game is its tag lines and its movetext; it ends where a tag line follows
+/// movetext. The files are read in large blocks and split into games without
+/// copying each line, since one reader feeds every thread.
 pub struct Reader {
     paths: std::vec::IntoIter<String>,
-    file: Option<std::io::BufReader<std::fs::File>>,
-    /// The first line of the next game, read while finishing the previous one.
-    pending: Option<String>,
+    file: Option<std::fs::File>,
+    /// Bytes read but not handed out yet; they start at the start of a game.
+    buf: Vec<u8>,
+    /// Where the scan for game ends has got to in `buf`: always a line start.
+    scanned: usize,
+    /// The ends, in `buf`, of the complete games found so far.
+    ends: Vec<usize>,
+    /// The game being scanned has movetext, so the next tag line starts another.
+    in_moves: bool,
+    /// Every file has been read to its end.
+    done: bool,
+    /// The index of the next game to hand out.
+    next: u64,
 }
 
 impl Reader {
+    /// Bytes read from a file at a time.
+    const READ: usize = 8 << 20;
+
     pub fn new(paths: &[String]) -> Result<Reader, String> {
         for p in paths {
             std::fs::File::open(p).map_err(|e| format!("cannot open {p}: {e}"))?;
         }
-        Ok(Reader { paths: paths.to_vec().into_iter(), file: None, pending: None })
+        Ok(Reader {
+            paths: paths.to_vec().into_iter(),
+            file: None,
+            buf: Vec::new(),
+            scanned: 0,
+            ends: Vec::new(),
+            in_moves: false,
+            done: false,
+            next: 0,
+        })
     }
 
-    fn next_line(&mut self) -> Option<String> {
-        if let Some(l) = self.pending.take() {
-            return Some(l);
-        }
+    /// Read the next block into `buf`; false once every file is read.
+    fn fill(&mut self) -> bool {
+        use std::io::Read;
         loop {
             if self.file.is_none() {
-                let path = self.paths.next()?;
-                self.file = std::fs::File::open(path).ok().map(std::io::BufReader::new);
+                let Some(path) = self.paths.next() else {
+                    self.done = true;
+                    return false;
+                };
+                self.file = std::fs::File::open(path).ok();
                 continue;
             }
-            let mut bytes = Vec::new();
-            match self.file.as_mut().unwrap().read_until(b'\n', &mut bytes) {
-                Ok(n) if n > 0 => return Some(String::from_utf8_lossy(&bytes).into_owned()),
-                // End of this file (or a read error): move on to the next one.
-                _ => self.file = None,
+            let at = self.buf.len();
+            self.buf.resize(at + Self::READ, 0);
+            let n = self.file.as_mut().unwrap().read(&mut self.buf[at..]).unwrap_or(0);
+            self.buf.truncate(at + n);
+            if n > 0 {
+                return true;
+            }
+            // End of this file (or a read error): the next file starts a new line.
+            self.file = None;
+            if self.buf.last().is_some_and(|&b| b != b'\n') {
+                self.buf.push(b'\n');
             }
         }
     }
 
-    /// The text of the next game: its tag lines and its movetext.
-    pub fn next_game(&mut self) -> Option<String> {
-        let mut text = String::new();
-        let mut in_moves = false;
-        while let Some(line) = self.next_line() {
-            let is_tag = line.trim_start().starts_with('[') && line.trim_end().ends_with(']');
-            if is_tag && in_moves {
-                self.pending = Some(line);
+    /// Find the ends of the games in `buf` until `want` games are complete,
+    /// reading more as needed; fewer only at the end of the files.
+    fn scan(&mut self, want: usize) {
+        while self.ends.len() < want {
+            let rest = &self.buf[self.scanned..];
+            let Some(nl) = rest.iter().position(|&b| b == b'\n') else {
+                if self.done || !self.fill() {
+                    // The last game, unless only blank lines are left.
+                    let start = self.ends.last().copied().unwrap_or(0);
+                    if self.buf[start..].iter().any(|b| !b.is_ascii_whitespace()) {
+                        self.ends.push(self.buf.len());
+                    }
+                    self.scanned = self.buf.len();
+                    return;
+                }
+                continue;
+            };
+            let line = rest[..nl].trim_ascii();
+            let is_tag = line.first() == Some(&b'[') && line.last() == Some(&b']');
+            if is_tag && self.in_moves {
+                self.ends.push(self.scanned);
+                self.in_moves = false;
+            } else if !is_tag && !line.is_empty() {
+                self.in_moves = true;
+            }
+            self.scanned += nl + 1;
+        }
+    }
+
+    /// The next games: as many as fill about `bytes`, at least one and at most
+    /// `max`. `None` at the end of the files.
+    pub fn next_batch(&mut self, bytes: usize, max: u64) -> Option<Batch> {
+        if max == 0 {
+            return None;
+        }
+        loop {
+            let enough = self.ends.last().is_some_and(|&e| e >= bytes) || self.ends.len() as u64 >= max;
+            if enough || (self.done && self.scanned == self.buf.len()) {
                 break;
             }
-            if !is_tag && !line.trim().is_empty() {
-                in_moves = true;
-            }
-            text.push_str(&line);
+            self.scan(self.ends.len() + 1);
         }
-        (!text.trim().is_empty()).then_some(text)
+        let n = self.ends.len().min(max as usize);
+        if n == 0 {
+            return None;
+        }
+        let cut = self.ends[n - 1];
+        let mut ends: Vec<usize> = self.ends.drain(..n).collect();
+        let data = self.buf.drain(..cut).collect::<Vec<u8>>();
+        for e in &mut self.ends {
+            *e -= cut;
+        }
+        self.scanned -= cut;
+        ends.shrink_to_fit();
+        let first = self.next;
+        self.next += n as u64;
+        Some(Batch { first, data, ends })
     }
+
+    /// The index of the next game to hand out.
+    pub fn next_index(&self) -> u64 {
+        self.next
+    }
+
+    /// The text of the next game.
+    #[cfg(test)]
+    pub fn next_game(&mut self) -> Option<String> {
+        self.next_batch(0, 1).map(|b| b.game(0).into_owned())
+    }
+}
+
+/// Whether the game has a `Result` tag with a win, loss or draw.
+pub fn has_result_tag(text: &str) -> bool {
+    ["[Result \"1-0\"]", "[Result \"0-1\"]", "[Result \"1/2-1/2\"]"].iter().any(|t| text.contains(t))
+}
+
+/// Whether some comment in the game might hold an evaluation that
+/// [`parse_game`] reads, judged without parsing the game: a `[%eval`, or a
+/// comment starting with a sign or a digit. False means it certainly has none.
+pub fn may_have_eval(text: &str) -> bool {
+    if text.contains("[%eval") {
+        return true;
+    }
+    let b = text.as_bytes();
+    let mut i = 0;
+    while let Some(o) = b[i..].iter().position(|&c| c == b'{') {
+        i += o + 1;
+        let mut j = i;
+        while j < b.len() && b[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if j < b.len() && (b[j].is_ascii_digit() || b[j] == b'+' || b[j] == b'-') {
+            return true;
+        }
+    }
+    false
 }
 
 /// The value of a number of pawns as centipawns, or `None` for a mate score.
@@ -240,6 +372,15 @@ mod tests {
     }
 
     #[test]
+    fn spots_games_without_evaluations() {
+        assert!(may_have_eval("1. e4 { [%clk 0:05:00] [%eval 0.2] } e5"));
+        assert!(may_have_eval("1. e4 {+0.30/12 0.5s} e5"));
+        assert!(may_have_eval("1. e4 { -1.5/3 } e5"));
+        assert!(!may_have_eval("1. e4 { [%clk 0:05:00] } e5 {book} 1-0"));
+        assert!(!may_have_eval("1. e4 e5 1-0 {"));
+    }
+
+    #[test]
     fn splits_a_file_into_games() {
         let dir = std::env::temp_dir().join(format!("esper-pgn-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -251,6 +392,32 @@ mod tests {
         assert!(r.next_game().is_none());
         assert!(a.contains("1. e4") && !a.contains("d4"));
         assert!(b.contains("2. c4") && b.contains("Event"));
+        // Batches: the same games, whatever the batch size, across files, and
+        // a last file without a final newline.
+        let p2 = dir.join("three.pgn");
+        std::fs::write(&p2, "[Result \"1/2-1/2\"]
+
+1. c4 c5 1/2-1/2").unwrap();
+        let paths = [path.to_string_lossy().into_owned(), p2.to_string_lossy().into_owned()];
+        let mut r = Reader::new(&paths).unwrap();
+        let mut one = Vec::new();
+        while let Some(g) = r.next_game() {
+            one.push(g);
+        }
+        assert_eq!(one.len(), 3);
+        assert!(one[2].contains("1. c4"));
+        for bytes in [0, 1, 40, 1 << 20] {
+            let mut r = Reader::new(&paths).unwrap();
+            let mut all = Vec::new();
+            while let Some(b) = r.next_batch(bytes, u64::MAX) {
+                assert_eq!(b.first, all.len() as u64);
+                all.extend((0..b.len()).map(|i| b.game(i).into_owned()));
+            }
+            assert_eq!(all, one);
+        }
+        let mut r = Reader::new(&paths).unwrap();
+        assert_eq!(r.next_batch(1 << 20, 2).unwrap().len(), 2);
+        assert_eq!(r.next_index(), 2);
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(Reader::new(&["/nonexistent/x.pgn".to_string()]).is_err());
     }

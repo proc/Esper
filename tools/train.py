@@ -335,9 +335,29 @@ def decode(rec):
     return feats, rec["stm"].copy(), rec["score"].copy(), rec["result"].copy()
 
 
-def feed(q, stop, data, train, epoch, first_group, group_chunks, batch, seed):
-    """Put an epoch's batches on `q`, from group `first_group` on: ("batch", arrays),
-    ("group", groups finished) after each group's last batch, then ("end", None)."""
+def decode_on(raw):
+    """The records in `raw`, a [B, 32] uint8 tensor, decoded where the tensor is
+    (the GPU, in training) as `decode` does: (feats, stm, score, result)."""
+    raw = raw.long()
+    n = raw.shape[0]
+    shifts = torch.arange(64, device=raw.device)
+    occ = (raw[:, 0:8] << (8 * shifts[:8])).sum(1)
+    bits = (occ.unsqueeze(1) >> shifts) & 1
+    pcs = raw[:, 8:24]
+    nib = torch.stack([pcs & 15, pcs >> 4], dim=2).reshape(n, 32)
+    order = (torch.cumsum(bits, dim=1) - 1).clamp(0, 31)
+    piece = torch.gather(nib, 1, order)
+    feats = torch.where(bits == 1, piece * 64 + shifts, torch.full_like(piece, PAD))
+    score = raw[:, 24] | (raw[:, 25] << 8)
+    score = torch.where(score >= 32768, score - 65536, score)
+    return feats, raw[:, 27], score, raw[:, 26]
+
+
+def feed(q, stop, data, train, epoch, first_group, group_chunks, batch, seed, pin):
+    """Put an epoch's positions on `q`, from group `first_group` on, a group at a
+    time: ("positions", records as an [N, 32] uint8 tensor, to be cut into batches
+    of `batch` in order; pinned when `pin`, for one quick copy to the GPU), then
+    ("group", groups finished), and at the end ("end", None)."""
 
     def put(item):
         while not stop.is_set():
@@ -361,8 +381,8 @@ def feed(q, stop, data, train, epoch, first_group, group_chunks, batch, seed):
                 buf = np.concatenate([carry, buf])
             # Positions short of a whole batch join the next group's.
             whole = len(buf) if g == len(groups) - 1 else len(buf) // batch * batch
-            for i in range(0, whole, batch):
-                put(("batch", decode(buf[i : i + batch])))
+            t = torch.from_numpy(buf[:whole].view(np.uint8).reshape(whole, REC.itemsize))
+            put(("positions", t.pin_memory() if pin else t))
             carry = buf[whole:] if whole < len(buf) else None
             put(("group", g + 1))
         put(("end", None))
@@ -396,6 +416,9 @@ def make_net(hidden):
             """`feats`: white-view indices [B, 64], PAD where empty; `stm`: 0 white, 1 black."""
             b = feats.shape[0]
 
+            # A dense one-hot row times the weights: on a GPU this beats summing
+            # the pieces' weights (embedding_bag), whose backward pass piles
+            # every position's updates onto the same 768 rows.
             def side(idx):
                 x = torch.zeros(b, INPUTS + 1, device=feats.device)
                 x.scatter_(1, idx, 1.0)
@@ -514,7 +537,9 @@ def verify(engine, net_path, q, scale, feats, stm):
         fens_path = f.name
     try:
         script = f"setoption name EvalFile value {os.path.abspath(net_path)}\nevalfile {fens_path}\nquit\n"
-        out = subprocess.run([engine], input=script, capture_output=True, text=True, timeout=120).stdout
+        # A relative path with forward slashes does not start on Windows.
+        exe = os.path.abspath(engine) if os.path.exists(engine) else engine
+        out = subprocess.run([exe], input=script, capture_output=True, text=True, timeout=120).stdout
     except (OSError, subprocess.TimeoutExpired) as e:
         sys.exit(f"verification FAILED: could not run {engine}: {e}")
     finally:
@@ -653,9 +678,9 @@ def main():
         torch.save(state, ckpt_path + ".tmp")
         os.replace(ckpt_path + ".tmp", ckpt_path)
 
-    def batch_loss(arrays):
-        f, s, sc, res = (torch.from_numpy(a).to(device) for a in arrays)
-        f, s = f.long(), s.long()
+    def batch_loss(raw):
+        """The loss on records `raw` ([B, 32] uint8, on any device)."""
+        f, s, sc, res = decode_on(raw.to(device, non_blocking=True))
         sc, res = sc.float(), res.float() / 2.0
         # The data is from White's side; the network scores the side to move.
         black = s == 1
@@ -670,7 +695,8 @@ def main():
         with torch.no_grad():
             for i in range(0, len(val_rec), args.batch):
                 part = val_rec[i : i + args.batch]
-                total += batch_loss(decode(part)).item() * len(part)
+                raw = torch.from_numpy(part.view(np.uint8).reshape(len(part), REC.itemsize))
+                total += batch_loss(raw).item() * len(part)
         net.train()
         return total / len(val_rec)
 
@@ -690,10 +716,10 @@ def main():
     epoch, groups_done = first, first_group
     try:
         for epoch in range(first, args.epochs + 1):
-            q = queue.Queue(maxsize=8)
+            q = queue.Queue(maxsize=2)
             threading.Thread(
                 target=feed,
-                args=(q, stop, data, train, epoch, first_group, group_chunks, args.batch, args.seed),
+                args=(q, stop, data, train, epoch, first_group, group_chunks, args.batch, args.seed, device == "cuda"),
                 daemon=True,
             ).start()
             # Positions of the whole run trained on so far, for the learning rate.
@@ -704,19 +730,23 @@ def main():
             groups_done = first_group
             while True:
                 kind, item = q.get()
-                if kind == "batch":
-                    for group in opt.param_groups:
-                        group["lr"] = rate(done)
-                    loss = batch_loss(item)
-                    opt.zero_grad(set_to_none=True)
-                    loss.backward()
-                    opt.step()
-                    with torch.no_grad():
-                        net.ft.weight.clamp_(-FT_CLIP, FT_CLIP)
-                    n = len(item[1])
-                    total += loss.detach() * n
-                    count += n
-                    done += n
+                if kind == "positions":
+                    # One copy of the group to the device, then batches cut there.
+                    item = item.to(device, non_blocking=True)
+                    for i in range(0, item.shape[0], args.batch):
+                        part = item[i : i + args.batch]
+                        for group in opt.param_groups:
+                            group["lr"] = rate(done)
+                        loss = batch_loss(part)
+                        opt.zero_grad(set_to_none=True)
+                        loss.backward()
+                        opt.step()
+                        with torch.no_grad():
+                            net.ft.weight.clamp_(-FT_CLIP, FT_CLIP)
+                        n = part.shape[0]
+                        total += loss.detach() * n
+                        count += n
+                        done += n
                 elif kind == "group":
                     groups_done = item
                     now = time.time()

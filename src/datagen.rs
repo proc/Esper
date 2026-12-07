@@ -222,8 +222,12 @@ impl Worker {
     /// positions that will be written are searched.
     fn replay(&mut self, game: &crate::pgn::Game, from_pgn: bool, skip: usize, plain: bool) -> Vec<Record> {
         use crate::pgn::Eval;
-        self.tt.clear();
-        self.pool.clear();
+        // Only a search uses these; clearing them for every game when the scores
+        // come from the PGN costs far more than the rest of the game's work.
+        if !from_pgn {
+            self.tt.clear();
+            self.pool.clear();
+        }
         let mut pos = game.start;
         let mut keys = vec![pos.key];
         let mut kept = Vec::new();
@@ -380,41 +384,68 @@ impl Progress {
     }
 }
 
-/// The output file. Each game is written with one call and nothing is buffered
-/// here, so stopping the run loses at most the games still being worked on and
-/// never leaves half a game behind in a buffer.
+/// The output file. A self-play game is written with one call as soon as it is
+/// finished. PGN games, which come far faster, are collected in file order and
+/// written together with their progress record about once a second, so a stop
+/// loses at most that second's games, which the next run then does again. Half
+/// a game is never left behind.
 struct Output {
     file: std::fs::File,
     /// PGN runs write games in file order so progress is a single number.
     progress: Option<Progress>,
+    /// The index of the next PGN game to add to `ready`.
     next: u64,
-    pending: std::collections::BTreeMap<u64, String>,
+    /// Finished PGN batches waiting for earlier ones: first game, text, games.
+    pending: std::collections::BTreeMap<u64, (String, u64)>,
+    /// PGN games `0..next` not yet written, in file order.
+    ready: String,
+    /// The `next` of the last progress record written.
+    saved: u64,
+    flushed: Instant,
 }
 
 impl Output {
-    /// Write a finished game: at once for self-play, in file order for a PGN
-    /// game (`index` is its position in the PGN files).
-    fn submit(&mut self, index: Option<u64>, text: String) -> std::io::Result<()> {
-        let (Some(index), Some(progress)) = (index, &self.progress) else {
+    /// Bytes of PGN output collected before they are written regardless of time.
+    const BATCH_BYTES: usize = 8 << 20;
+
+    /// Hand in finished games: a self-play game is written at once; `count` PGN
+    /// games starting with game `index` of the files go out in file order.
+    fn submit(&mut self, index: Option<u64>, text: String, count: u64) -> std::io::Result<()> {
+        let (Some(index), Some(_)) = (index, &self.progress) else {
             return self.file.write_all(text.as_bytes());
         };
-        self.pending.insert(index, text);
-        let mut ready = String::new();
-        let mut next = self.next;
-        while let Some(t) = self.pending.remove(&next) {
-            ready.push_str(&t);
-            next += 1;
+        self.pending.insert(index, (text, count));
+        while let Some((t, n)) = self.pending.remove(&self.next) {
+            self.ready.push_str(&t);
+            self.next += n;
         }
-        if next != self.next {
-            // Progress first: a stop between the two steps then drops a game
-            // rather than writing it twice.
-            progress.save(next)?;
-            self.file.write_all(ready.as_bytes())?;
-            self.next = next;
+        if self.ready.len() >= Self::BATCH_BYTES || self.flushed.elapsed().as_secs_f64() >= 1.0 {
+            self.flush()?;
         }
         Ok(())
     }
+
+    /// Write the collected PGN games and record that games `0..next` are done.
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.flushed = Instant::now();
+        let Some(progress) = &self.progress else { return Ok(()) };
+        if self.next == self.saved {
+            return Ok(());
+        }
+        // Progress first: a stop between the two steps then drops games rather
+        // than writing them twice.
+        progress.save(self.next)?;
+        self.file.write_all(self.ready.as_bytes())?;
+        self.ready.clear();
+        self.saved = self.next;
+        Ok(())
+    }
 }
+
+/// Bytes of PGN games a thread takes from the reader at a time.
+const PGN_BATCH: usize = 4 << 20;
+/// A PGN run reports its progress every this many games.
+const PGN_REPORT: u64 = 100_000;
 
 /// Play `cfg.games` games (or replay the PGN files' games) on `cfg.threads`
 /// threads, appending to `cfg.out`.
@@ -443,19 +474,28 @@ pub fn run(net: Arc<Network>, cfg: &Config) -> Result<(), String> {
     let (skipped, truncated) = (AtomicU64::new(0), AtomicU64::new(0));
     let mut progress = None;
     let mut resumed = 0;
-    // The PGN reader and the index of the next game it will hand out.
+    // The PGN reader, and the index of the game after the last one to hand out.
     let reader = if cfg.pgn.is_empty() {
         None
     } else {
         let mut r = crate::pgn::Reader::new(&cfg.pgn)?;
         let (p, done) = Progress::open(cfg);
-        while resumed < done && r.next_game().is_some() {
-            resumed += 1;
+        while resumed < done {
+            let Some(b) = r.next_batch(PGN_BATCH, done - resumed) else { break };
+            resumed += b.len() as u64;
         }
         progress = Some(p);
-        Some(Mutex::new((r, resumed)))
+        Some(Mutex::new((r, resumed.saturating_add(cfg.games))))
     };
-    let out = Mutex::new(Output { file, progress, next: resumed, pending: Default::default() });
+    let out = Mutex::new(Output {
+        file,
+        progress,
+        next: resumed,
+        pending: Default::default(),
+        ready: String::new(),
+        saved: resumed,
+        flushed: Instant::now(),
+    });
     let failed = Mutex::new(None::<String>);
     let start = Instant::now();
     if reader.is_some() {
@@ -489,34 +529,61 @@ pub fn run(net: Arc<Network>, cfg: &Config) -> Result<(), String> {
                     rng: Rng(seed | 1),
                     nodes: cfg.nodes,
                 };
-                while started.fetch_add(1, Relaxed) < cfg.games {
-                    // The game's index in the PGN files, its positions and White's
-                    // result; no positions for a PGN game that cannot be used.
-                    let (index, kept, result, counted) = if let Some(reader) = reader {
-                        let (index, text) = {
+                if let Some(reader) = reader {
+                    // PGN games, a batch at a time: one lock for thousands of games.
+                    while started.load(Relaxed) < u64::MAX / 2 {
+                        let batch = {
                             let mut r = reader.lock().unwrap();
-                            let Some(text) = r.0.next_game() else { return };
-                            r.1 += 1;
-                            (r.1 - 1, text)
+                            let left = r.1.saturating_sub(r.0.next_index());
+                            r.0.next_batch(PGN_BATCH, left)
                         };
-                        match crate::pgn::parse_game(&text) {
-                            Some(game) => {
-                                truncated.fetch_add(game.truncated as u64, Relaxed);
-                                (Some(index), w.replay(&game, cfg.pgn_scores, cfg.skip, cfg.plain), game.result, true)
+                        let Some(batch) = batch else { return };
+                        let mut text = String::new();
+                        let (mut counted, mut written) = (0u64, 0u64);
+                        for i in 0..batch.len() {
+                            let game = batch.game(i);
+                            // Without an evaluation in its comments a game gives no
+                            // positions when the scores come from the PGN: do not
+                            // replay it. With a result it is a game that counts.
+                            if cfg.pgn_scores && crate::pgn::has_result_tag(&game) && !crate::pgn::may_have_eval(&game) {
+                                counted += 1;
+                                continue;
                             }
-                            None => {
-                                skipped.fetch_add(1, Relaxed);
-                                (Some(index), Vec::new(), 0.5, false)
+                            match crate::pgn::parse_game(&game) {
+                                Some(g) => {
+                                    truncated.fetch_add(g.truncated as u64, Relaxed);
+                                    for r in &w.replay(&g, cfg.pgn_scores, cfg.skip, cfg.plain) {
+                                        let at = text.len();
+                                        r.write(cfg.plain, g.result, &mut text);
+                                        written += (text.len() > at) as u64;
+                                    }
+                                    counted += 1;
+                                }
+                                None => {
+                                    skipped.fetch_add(1, Relaxed);
+                                }
                             }
                         }
-                    } else {
-                        // An unusable opening does not use up one of the requested games.
-                        let (kept, result) = loop {
-                            if let Some(g) = w.play() {
-                                break g;
-                            }
-                        };
-                        (None, kept, result, true)
+                        if let Err(e) = out.lock().unwrap().submit(Some(batch.first), text, batch.len() as u64) {
+                            *failed.lock().unwrap() = Some(format!("cannot write {}: {e}", cfg.out));
+                            started.store(u64::MAX / 2, Relaxed);
+                            return;
+                        }
+                        let p = positions.fetch_add(written, Relaxed) + written;
+                        let g = games.fetch_add(counted, Relaxed) + counted;
+                        if g / PGN_REPORT != (g - counted) / PGN_REPORT {
+                            let secs = start.elapsed().as_secs_f64().max(1e-9);
+                            println!("datagen: {g} games, {p} positions, {:.0} games/s", g as f64 / secs);
+                        }
+                    }
+                    return;
+                }
+                while started.fetch_add(1, Relaxed) < cfg.games {
+                    // An unusable opening does not use up one of the requested games.
+                    let (kept, result) = loop {
+                        if let Some(g) = w.play() {
+                            break g;
+                        }
                     };
                     let mut text = String::with_capacity(kept.len() * 110);
                     let mut written = 0u64;
@@ -525,13 +592,10 @@ pub fn run(net: Arc<Network>, cfg: &Config) -> Result<(), String> {
                         r.write(cfg.plain, result, &mut text);
                         written += (text.len() > at) as u64;
                     }
-                    if let Err(e) = out.lock().unwrap().submit(index, text) {
+                    if let Err(e) = out.lock().unwrap().submit(None, text, 1) {
                         *failed.lock().unwrap() = Some(format!("cannot write {}: {e}", cfg.out));
                         started.store(u64::MAX / 2, Relaxed);
                         return;
-                    }
-                    if !counted {
-                        continue;
                     }
                     let p = positions.fetch_add(written, Relaxed) + written;
                     let g = games.fetch_add(1, Relaxed) + 1;
@@ -549,6 +613,7 @@ pub fn run(net: Arc<Network>, cfg: &Config) -> Result<(), String> {
     if let Some(e) = failed.into_inner().unwrap() {
         return Err(e);
     }
+    out.into_inner().unwrap().flush().map_err(cannot_write)?;
     println!(
         "datagen: done, {} games and {} positions in {:.0} s",
         games.load(Relaxed),

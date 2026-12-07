@@ -10,3 +10,5 @@ web/esper.wasm
 web/*.esprnet
 .claude/*
 /trainer/target
+/training
+/testdata

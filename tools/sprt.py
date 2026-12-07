@@ -233,6 +233,8 @@ def main():
     ap.add_argument("--report", type=float, default=30.0,
                     help="print a progress line every this many seconds (default 30; 0: only every 20 games)")
     args = ap.parse_args()
+    # A relative path with forward slashes does not start on Windows.
+    args.new, args.base = (os.path.abspath(e) if os.path.exists(e) else e for e in (args.new, args.base))
 
     base_s, inc_s = (float(x) for x in args.tc.split("+"))
 

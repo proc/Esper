@@ -85,11 +85,11 @@ the PGN's comments (Lichess's `[%eval 0.35]`, or an engine's `{+0.35/12 …}`) a
 drops positions without one, which needs no searching. Output from PGN files and
 from self-play can be appended to the same file.
 
-A run can be stopped at any time. Each finished game is written at once, so
-nothing but the games in progress is lost. A PGN run records how far it got in
-`<out>.progress` and, run again with the same files and settings, carries on
-with the next game instead of writing the earlier ones twice (delete that file
-to start over). Self-play uses a new random seed each run, so a second run adds
+A run can be stopped at any time. Each finished self-play game is written at
+once, so nothing but the games in progress is lost. A PGN run writes its games
+about once a second and records how far it got in `<out>.progress`; run again
+with the same files and settings, it carries on from there instead of writing
+the earlier games twice (delete that file to start over). Self-play uses a new random seed each run, so a second run adds
 different games; `seed=N` makes a run repeatable.
 
 ### A small network of your own
