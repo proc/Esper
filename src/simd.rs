@@ -22,10 +22,12 @@ pub enum Level {
     /// NEON with the dot-product instructions.
     NeonDot = 2,
     Avx2 = 3,
+    /// AVX2 with 256-bit VNNI (Alder Lake / Raptor Lake / Arrow Lake).
+    Avx2Vnni = 4,
     /// AVX-512 F and BW.
-    Avx512 = 4,
+    Avx512 = 5,
     /// AVX-512 with VNNI.
-    Avx512Vnni = 5,
+    Avx512Vnni = 6,
 }
 
 impl Level {
@@ -35,6 +37,7 @@ impl Level {
             Level::Neon => "neon",
             Level::NeonDot => "neon-dot",
             Level::Avx2 => "avx2",
+            Level::Avx2Vnni => "avx2-vnni",
             Level::Avx512 => "avx512",
             Level::Avx512Vnni => "avx512-vnni",
         }
@@ -53,11 +56,12 @@ impl Level {
     }
 
     fn is_x86(self) -> bool {
-        matches!(self, Level::Avx2 | Level::Avx512 | Level::Avx512Vnni)
+        matches!(self, Level::Avx2 | Level::Avx2Vnni | Level::Avx512 | Level::Avx512Vnni)
     }
 }
 
-const ALL: [Level; 6] = [Level::Scalar, Level::Neon, Level::NeonDot, Level::Avx2, Level::Avx512, Level::Avx512Vnni];
+const ALL: [Level; 7] =
+    [Level::Scalar, Level::Neon, Level::NeonDot, Level::Avx2, Level::Avx2Vnni, Level::Avx512, Level::Avx512Vnni];
 
 const UNSET: u8 = u8::MAX;
 static LEVEL: AtomicU8 = AtomicU8::new(UNSET);
@@ -81,6 +85,8 @@ fn detect() -> Level {
             Level::Avx512Vnni
         } else if avx512 {
             Level::Avx512
+        } else if avx2 && std::arch::is_x86_feature_detected!("avxvnni") {
+            Level::Avx2Vnni
         } else if avx2 {
             Level::Avx2
         } else {
@@ -173,6 +179,8 @@ mod tests {
     #[test]
     fn override_never_exceeds_the_cpu() {
         assert_eq!(capped(Level::Avx2, Level::Avx512), Level::Avx2);
+        assert_eq!(capped(Level::Avx2Vnni, Level::Avx512), Level::Avx2Vnni);
+        assert_eq!(capped(Level::Avx512Vnni, Level::Avx2Vnni), Level::Avx2Vnni);
         assert_eq!(capped(Level::Avx512Vnni, Level::Avx2), Level::Avx2);
         assert_eq!(capped(Level::Avx2, Level::Scalar), Level::Scalar);
         assert_eq!(capped(Level::Avx2, Level::Neon), Level::Avx2);

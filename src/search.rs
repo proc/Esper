@@ -32,7 +32,8 @@ const CAPTURE_HIST_LIMIT: i32 = 10692;
 const CONT_HIST_LIMIT: i32 = 30000;
 const PAWN_HIST_LIMIT: i32 = 8192;
 /// Pawn-history entries per thread (Stockfish's PAWN_HISTORY_BASE_SIZE).
-const PAWN_HIST_SIZE: usize = 8192;
+/// Number of pawn-structure buckets per thread-scale unit in `pawn_hist`.
+const PAWN_HIST_SIZE: usize = 2048;
 const LOW_PLY_SIZE: usize = 5;
 /// Quiet moves scoring at or below this are tried after everything else.
 const GOOD_QUIET_THRESHOLD: i32 = -14000;
@@ -464,11 +465,16 @@ fn hist_update(h: &mut i16, bonus: i32, limit: i32) {
 
 /// `hist_update` on a table shared between threads. Racing updates may be lost,
 /// which costs nothing measurable; relaxed atomics compile to plain loads and stores.
+/// Skipping the store when the value is unchanged avoids unnecessary cache-line
+/// invalidations (RFO traffic) across cores on saturated entries.
 #[inline(always)]
 fn hist_update_at(h: &AtomicI16, bonus: i32, limit: i32) {
-    let mut v = h.load(Relaxed);
+    let old = h.load(Relaxed);
+    let mut v = old;
     hist_update(&mut v, bonus, limit);
-    h.store(v, Relaxed);
+    if v != old {
+        h.store(v, Relaxed);
+    }
 }
 
 #[inline(always)]
@@ -672,9 +678,11 @@ const PAWN_HIST_FILL: i16 = -1292;
 const CORR_FILL: i16 = -5;
 
 impl SharedHist {
-    /// Tables sized for `threads` threads, as Stockfish sizes its shared ones.
+    /// Tables sized for `threads` threads (capped so the working set stays
+    /// L3/SLC-friendly on high thread counts instead of blowing out to hundreds
+    /// of megabytes).
     pub fn new(threads: usize) -> SharedHist {
-        let scale = threads.max(1).next_power_of_two();
+        let scale = threads.max(1).next_power_of_two().min(4);
         let pawn_entries = PAWN_HIST_SIZE * scale;
         let corr_size = CORR_SIZE * scale;
         SharedHist {
@@ -1081,7 +1089,7 @@ impl Picker {
 
         let pawn_base = s.pawn_hist_base(pos);
         let killers = s.ss[ply].killers;
-        let counter = s.counter_move(ply);
+        let counter = if KILLERS { s.counter_move(ply) } else { Move::NONE };
         let [t0, t1, t2] = self.tried;
         let mut out = at;
         for i in at..gen_end {
@@ -1965,13 +1973,13 @@ impl Searcher {
     }
 
     #[inline(always)]
-    fn make(&mut self, ply: usize, m: Move) {
+    fn make(&mut self, ply: usize, m: Move, may_check: bool) {
         let pc = self.pos[ply].board[m.from()] as usize;
         self.ss[ply].mv = m;
         self.ss[ply].cont = pc * 64 + m.to();
         self.ss[ply].cont_block = 2 * self.pos[ply].in_check() as usize + m.is_capture_stage() as usize;
         let (lo, hi) = self.pos.split_at_mut(ply + 1);
-        lo[ply].make_into(m, &mut hi[0]);
+        lo[ply].make_into_checked(m, may_check, &mut hi[0]);
         let key = self.pos[ply + 1].key;
         let f = m.flag();
         if !EARLY_TT_PREFETCH || f == FLAG_EP || f == FLAG_KCASTLE || f == FLAG_QCASTLE || m.is_promo() {
@@ -1990,7 +1998,8 @@ impl Searcher {
         self.ss[ply].mv = Move::NONE;
         self.ss[ply].cont = NO_CONT;
         self.ss[ply].cap_att = false;
-        self.pos[ply + 1] = self.pos[ply].make_null();
+        let (lo, hi) = self.pos.split_at_mut(ply + 1);
+        lo[ply].make_null_into(&mut hi[0]);
         let key = self.pos[ply + 1].key;
         self.tt.prefetch(self.pos[ply + 1].tt_key());
         if SF_CORRECTION {
@@ -2135,16 +2144,13 @@ impl Searcher {
         if self.id != 0 {
             return;
         }
-        if self.shared.telemetry.0.load(Relaxed) && !self.silent {
-            let ms = self.start.elapsed().as_millis() as u64;
-            if ms >= self.telem_last + 100 {
-                self.print_telemetry("tick", ms);
-            }
+        let elapsed = self.start.elapsed().as_millis() as u64;
+        if self.shared.telemetry.0.load(Relaxed) && !self.silent && elapsed >= self.telem_last + 100 {
+            self.print_telemetry("tick", elapsed);
         }
         if self.shared.pondering.0.load(Relaxed) {
             return;
         }
-        let elapsed = self.start.elapsed().as_millis() as u64;
         let mut stop = (self.time_managed && elapsed >= self.hard_ms)
             || self.movetime.is_some_and(|mt| elapsed >= mt)
             || (self.completed_depth > 0
@@ -2166,7 +2172,7 @@ impl Searcher {
     fn qsearch<const PV: bool>(&mut self, ply: usize, mut alpha: i32, beta: i32) -> i32 {
         let pv_node = PV;
         self.pv_len[ply] = 0;
-        if self.nodes & 1023 == 0 {
+        if self.nodes & 2047 == 0 {
             if self.telem {
                 self.publish_activity(ply, true);
             }
@@ -2263,8 +2269,10 @@ impl Searcher {
                 continue;
             }
             move_count += 1;
+            let mut may_check = true;
             if best > -MATE_BOUND {
                 let gives_check = pos.gives_check(m);
+                may_check = gives_check;
                 if !gives_check && Some(m.to()) != prev_to && futility_base > -MATE_BOUND {
                     if move_count > 2 {
                         continue;
@@ -2297,7 +2305,7 @@ impl Searcher {
                     self.prefetch_after(&pos, peeked);
                 }
             }
-            self.make(ply, m);
+            self.make(ply, m, may_check);
             let score = -self.qsearch::<PV>(ply + 1, -beta, -alpha);
             self.unmake();
             if self.stopped {
@@ -2354,7 +2362,7 @@ impl Searcher {
         // Only a PV search starts at the root.
         let root = PV && ply == 0;
         self.pv_len[ply] = 0;
-        if self.nodes & 1023 == 0 {
+        if self.nodes & 2047 == 0 {
             if self.telem {
                 self.publish_activity(ply, false);
             }
@@ -2719,7 +2727,7 @@ impl Searcher {
                     }
                     self.prefetch_after(&pos, m);
                     unsafe { &mut *ssp }.cap_att = (self.threat_info(ply).all >> m.to()) & 1 != 0;
-                    self.make(ply, m);
+                    self.make(ply, m, true);
                     let mut v = -self.qsearch::<false>(ply + 1, -pc_beta, -pc_beta + 1);
                     if v >= pc_beta && pc_depth > 0 {
                         v = -self.search::<false>(ply + 1, -pc_beta, -pc_beta + 1, pc_depth, !cut_node);
@@ -2753,7 +2761,7 @@ impl Searcher {
                     tried += 1;
                     self.prefetch_after(&pos, m);
                     unsafe { &mut *ssp }.cap_att = m.is_capture_stage() && (self.threat_info(ply).all >> m.to()) & 1 != 0;
-                    self.make(ply, m);
+                    self.make(ply, m, true);
                     let v = -self.search::<false>(ply + 1, -beta, -beta + 1, depth - 4, false);
                     self.unmake();
                     if self.stopped {
@@ -3004,7 +3012,7 @@ impl Searcher {
             };
             unsafe { &mut *ssp }.stat_score = stat_score;
             unsafe { &mut *ssp }.cap_att = capture && to_att != 0;
-            self.make(ply, m);
+            self.make(ply, m, gives_check);
             debug_assert_eq!(gives_check, self.pos[ply + 1].checkers != 0);
             let mut new_depth = new_depth_base + ext;
             let nodes_before = self.nodes;
@@ -3468,6 +3476,21 @@ impl Searcher {
         self.fail_high_recovery = 0;
 
         for depth in 1..=max_depth {
+            // Lazy SMP depth skipping: spread helper threads across depths instead
+            // of having every helper search the exact same depth in lockstep.
+            if !main && depth > 1 {
+                let mut at_or_past = 0usize;
+                for i in 0..self.threads {
+                    if i != self.id && self.shared.depths[i].0.load(Relaxed) as i32 >= depth {
+                        at_or_past += 1;
+                    }
+                }
+                if (at_or_past >= 1 && (self.id + depth as usize) % 2 == 0)
+                    || at_or_past >= (self.threads / 2).max(2)
+                {
+                    continue;
+                }
+            }
             for rs in &mut self.root_stats {
                 rs.prev_score = rs.score;
             }
@@ -3803,13 +3826,36 @@ pub struct ThreadPool {
     pub main: Box<Searcher>,
     helpers: Vec<WorkerHandle>,
     threads: usize,
+    main_local_threads: usize,
 }
 
 impl ThreadPool {
     pub fn new(threads: usize, net: Arc<Network>, tt: Arc<TT>, shared: Arc<Shared>) -> ThreadPool {
-        let hist = Arc::new(SharedHist::new(if SHARED_HISTORY { threads } else { 1 }));
-        let thread_hist = |id: usize| if SHARED_HISTORY || id == 0 { hist.clone() } else { Arc::new(SharedHist::new(1)) };
+        let numa = crate::mem::numa_nodes();
+        let num_nodes = numa.len().max(1);
+        // Count how many search threads belong to each NUMA node.
+        let mut node_counts = vec![0usize; num_nodes];
+        for id in 0..threads {
+            node_counts[id % num_nodes] += 1;
+        }
+        // Allocate one SharedHist per NUMA node when SHARED_HISTORY is on.
+        let node_hists: Vec<Arc<SharedHist>> = if SHARED_HISTORY {
+            node_counts.iter().map(|&c| Arc::new(SharedHist::new(c.max(1)))).collect()
+        } else {
+            Vec::new()
+        };
+        let thread_hist = |id: usize| {
+            if SHARED_HISTORY {
+                node_hists[id % num_nodes].clone()
+            } else {
+                Arc::new(SharedHist::new(1))
+            }
+        };
+        if num_nodes > 1 {
+            crate::mem::pin_to_cpus(&numa[0]);
+        }
         let main = Searcher::new(0, threads, net.clone(), tt.clone(), shared.clone(), thread_hist(0));
+        let main_local_threads = node_counts[0].max(1);
         let mut helpers = Vec::with_capacity(threads.saturating_sub(1));
         for id in 1..threads {
             let state = Arc::new((
@@ -3823,9 +3869,16 @@ impl ThreadPool {
             let tt = tt.clone();
             let shared = shared.clone();
             let hist = thread_hist(id);
+            let node_idx = id % num_nodes;
+            let local_id = id / num_nodes;
+            let local_threads = node_counts[node_idx].max(1);
+            let pin_cpus = if num_nodes > 1 { numa[node_idx].clone() } else { Vec::new() };
             let join = std::thread::Builder::new()
                 .stack_size(16 * 1024 * 1024)
                 .spawn(move || {
+                    if !pin_cpus.is_empty() {
+                        crate::mem::pin_to_cpus(&pin_cpus);
+                    }
                     let mut searcher = Searcher::new(id, threads, net, tt, shared, hist);
                     let mut last_gen = 0;
                     loop {
@@ -3850,7 +3903,7 @@ impl ThreadPool {
                             }
                             WorkerJob::Clear => {
                                 if SHARED_HISTORY {
-                                    searcher.clear_slice(id, threads);
+                                    searcher.clear_slice(local_id, local_threads);
                                 } else {
                                     searcher.clear_slice(0, 1);
                                 }
@@ -3876,7 +3929,7 @@ impl ThreadPool {
                 .expect("failed to spawn search worker thread");
             helpers.push(WorkerHandle { state, done_flag, join: Some(join) });
         }
-        ThreadPool { main, helpers, threads }
+        ThreadPool { main, helpers, threads, main_local_threads }
     }
 
     fn dispatch(&self, mut make_job: impl FnMut(usize) -> WorkerJob) {
@@ -3915,7 +3968,7 @@ impl ThreadPool {
 
     pub fn clear(&mut self) {
         self.dispatch(|_| WorkerJob::Clear);
-        self.main.clear_slice(0, if SHARED_HISTORY { self.threads } else { 1 });
+        self.main.clear_slice(0, if SHARED_HISTORY { self.main_local_threads } else { 1 });
         let _ = self.wait_helpers();
     }
 
@@ -3941,7 +3994,11 @@ impl ThreadPool {
         contempt: i32,
         shared: &Arc<Shared>,
     ) -> (Move, Move, u64) {
-        for n in shared.nodes[..self.threads].iter().chain(&shared.tb_hits[..self.threads]) {
+        for n in shared.nodes[..self.threads]
+            .iter()
+            .chain(&shared.tb_hits[..self.threads])
+            .chain(&shared.depths[..self.threads])
+        {
             n.0.store(0, Relaxed);
         }
         shared.best_move_changes.0.store(0, Relaxed);

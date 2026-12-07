@@ -408,10 +408,15 @@ impl Position {
     }
 
     fn update_check_info(&mut self) {
+        self.update_check_info_opt(true);
+    }
+
+    #[inline(always)]
+    fn update_check_info_opt(&mut self, may_check: bool) {
         let us = self.stm;
         let them = us ^ 1;
         let occ = self.occ();
-        self.checkers = self.attackers_to(self.king_sq(us), occ) & self.by_color[them];
+        self.checkers = if may_check { self.attackers_to(self.king_sq(us), occ) & self.by_color[them] } else { 0 };
         let t = tables();
         let orth = self.by_type[ROOK] | self.by_type[QUEEN];
         let diag = self.by_type[BISHOP] | self.by_type[QUEEN];
@@ -435,10 +440,11 @@ impl Position {
         }
     }
 
-    /// Play a (legal) move and return the resulting position.
     /// Apply a legal move directly into `dst`, avoiding a return-by-value copy.
+    /// When `may_check` is false, the caller guarantees `m` does not give check
+    /// so `attackers_to` is skipped.
     #[inline(always)]
-    pub fn make_into(&self, m: Move, dst: &mut Position) {
+    pub fn make_into_checked(&self, m: Move, may_check: bool, dst: &mut Position) {
         if m.is_castle() {
             *dst = self.make_castle(m);
             return;
@@ -494,13 +500,16 @@ impl Position {
         if us == BLACK {
             dst.fullmove = dst.fullmove.saturating_add(1);
         }
-        dst.update_check_info();
+        dst.update_check_info_opt(may_check);
     }
 
     pub fn make(&self, m: Move) -> Position {
-        let mut p = *self;
-        self.make_into(m, &mut p);
-        p
+        let mut p = std::mem::MaybeUninit::<Position>::uninit();
+        // SAFETY: `make_into_checked` overwrites `*dst` unconditionally before reading it.
+        unsafe {
+            self.make_into_checked(m, true, &mut *p.as_mut_ptr());
+            p.assume_init()
+        }
     }
 
     /// `make` for castling, kept out of line. King and rook are both lifted
@@ -637,18 +646,21 @@ impl Position {
         m.to_uci()
     }
 
-    pub fn make_null(&self) -> Position {
-        let mut p = *self;
-        p.key ^= ZOBRIST.side;
+    #[inline(always)]
+    pub fn make_null_into(&self, dst: &mut Position) {
+        debug_assert_eq!(self.checkers, 0);
+        *dst = *self;
+        dst.key ^= ZOBRIST.side;
         if self.ep != NO_SQ {
-            p.key ^= ZOBRIST.ep[(self.ep & 7) as usize];
-            p.ep = NO_SQ;
+            dst.key ^= ZOBRIST.ep[(self.ep & 7) as usize];
+            dst.ep = NO_SQ;
         }
-        p.stm ^= 1;
+        dst.stm ^= 1;
         // The fifty-move counter is left alone, as in Stockfish.
-        p.plies_from_null = 0;
-        p.update_check_info();
-        p
+        dst.plies_from_null = 0;
+        // Pieces, blockers, and pinners do not change on a null move, and
+        // passing the turn cannot give check (null move is never played in check).
+        dst.checkers = 0;
     }
 
     /// Castling (standard or Chess960): the king goes to the g- or c-file and

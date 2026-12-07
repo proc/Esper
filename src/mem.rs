@@ -8,7 +8,7 @@
 //! their usual allocations.
 
 /// Whether large-page allocations are worth using on this platform.
-pub const ENABLED: bool = cfg!(target_os = "linux");
+pub const ENABLED: bool = cfg!(any(target_os = "linux", target_os = "windows"));
 
 #[cfg(unix)]
 const HUGE: usize = 2 * 1024 * 1024;
@@ -45,8 +45,24 @@ mod sys {
     }
 }
 
+#[cfg(target_os = "windows")]
+mod win {
+    use core::ffi::c_void;
+    pub const MEM_COMMIT: u32 = 0x1000;
+    pub const MEM_RESERVE: u32 = 0x2000;
+    pub const MEM_LARGE_PAGES: u32 = 0x2000_0000;
+    pub const MEM_RELEASE: u32 = 0x8000;
+    pub const PAGE_READWRITE: u32 = 0x04;
+    extern "system" {
+        pub fn VirtualAlloc(addr: *mut c_void, size: usize, alloc_type: u32, protect: u32) -> *mut c_void;
+        pub fn VirtualFree(addr: *mut c_void, size: usize, free_type: u32) -> i32;
+        pub fn GetLargePageMinimum() -> usize;
+    }
+}
+
 impl LargeAlloc {
-    /// `len` zeroed bytes aligned to 2 MB, or `None` if the mapping fails.
+    /// `len` zeroed bytes aligned to 2 MB (or Windows's large-page minimum), or
+    /// `None` if the mapping fails.
     #[cfg(unix)]
     pub fn new(len: usize) -> Option<LargeAlloc> {
         use core::ffi::c_void;
@@ -78,7 +94,32 @@ impl LargeAlloc {
         Some(LargeAlloc { ptr, len, map, map_len })
     }
 
-    #[cfg(not(unix))]
+    #[cfg(target_os = "windows")]
+    pub fn new(len: usize) -> Option<LargeAlloc> {
+        // SAFETY: `GetLargePageMinimum` has no preconditions; returns 0 if unsupported.
+        let page = unsafe { win::GetLargePageMinimum() };
+        if page == 0 {
+            return None;
+        }
+        let len = len.max(1).div_ceil(page) * page;
+        // SAFETY: allocates zeroed large-page memory; returns null if the process
+        // lacks `SeLockMemoryPrivilege` or physical contiguous memory.
+        let p = unsafe {
+            win::VirtualAlloc(
+                core::ptr::null_mut(),
+                len,
+                win::MEM_COMMIT | win::MEM_RESERVE | win::MEM_LARGE_PAGES,
+                win::PAGE_READWRITE,
+            )
+        };
+        if p.is_null() {
+            return None;
+        }
+        let ptr = p as *mut u8;
+        Some(LargeAlloc { ptr, len, map: ptr, map_len: len })
+    }
+
+    #[cfg(not(any(unix, target_os = "windows")))]
     pub fn new(_len: usize) -> Option<LargeAlloc> {
         None
     }
@@ -113,8 +154,98 @@ impl Drop for LargeAlloc {
         unsafe {
             sys::munmap(self.map as *mut core::ffi::c_void, self.map_len);
         }
+        #[cfg(target_os = "windows")]
+        // SAFETY: releases the mapping returned by `VirtualAlloc`.
+        unsafe {
+            win::VirtualFree(self.map as *mut core::ffi::c_void, 0, win::MEM_RELEASE);
+        }
         let _ = (self.map, self.map_len);
     }
+}
+
+/// Parse a Linux sysfs CPU list such as `"0-7,16-23"` into sorted CPU IDs.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_cpulist(s: &str) -> Vec<usize> {
+    let mut out = Vec::new();
+    for part in s.trim().split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if let Some((a, b)) = part.split_once('-') {
+            if let (Ok(lo), Ok(hi)) = (a.parse::<usize>(), b.parse::<usize>()) {
+                if lo <= hi && hi - lo < 4096 {
+                    out.extend(lo..=hi);
+                }
+            }
+        } else if let Ok(c) = part.parse::<usize>() {
+            out.push(c);
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Discover NUMA nodes as lists of logical CPU IDs. Returns a single empty
+/// group on non-Linux or single-node systems.
+pub fn numa_nodes() -> Vec<Vec<usize>> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut nodes: Vec<(usize, Vec<usize>)> = Vec::new();
+        if let Ok(entries) = std::fs::read_dir("/sys/devices/system/node") {
+            for e in entries.flatten() {
+                let name = e.file_name();
+                let Some(s) = name.to_str() else { continue };
+                let Some(rest) = s.strip_prefix("node") else { continue };
+                let Ok(id) = rest.parse::<usize>() else { continue };
+                let path = e.path().join("cpulist");
+                if let Ok(text) = std::fs::read_to_string(path) {
+                    let cpus = parse_cpulist(&text);
+                    if !cpus.is_empty() {
+                        nodes.push((id, cpus));
+                    }
+                }
+            }
+        }
+        nodes.sort_by_key(|(id, _)| *id);
+        if nodes.len() > 1 {
+            return nodes.into_iter().map(|(_, cpus)| cpus).collect();
+        }
+    }
+    vec![Vec::new()]
+}
+
+/// Pin the calling thread to `cpus` on Linux (no-op if empty or on other OSes).
+pub fn pin_to_cpus(cpus: &[usize]) {
+    #[cfg(target_os = "linux")]
+    {
+        if cpus.is_empty() {
+            return;
+        }
+        // Standard glibc cpu_set_t is 128 bytes (1024 CPUs).
+        const WORDS: usize = 1024 / 64;
+        let mut mask = [0u64; WORDS];
+        let mut any = false;
+        for &c in cpus {
+            if c < 1024 {
+                mask[c / 64] |= 1u64 << (c % 64);
+                any = true;
+            }
+        }
+        if !any {
+            return;
+        }
+        extern "C" {
+            fn sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const u64) -> i32;
+        }
+        // SAFETY: `mask` is `WORDS * 8 = 128` bytes, matching `cpusetsize`.
+        unsafe {
+            sched_setaffinity(0, core::mem::size_of_val(&mask), mask.as_ptr());
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = cpus;
 }
 
 #[cfg(all(test, unix))]

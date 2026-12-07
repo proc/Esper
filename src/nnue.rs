@@ -642,111 +642,72 @@ impl<const N: usize> IdxSink for IdxList16<N> {
     }
 }
 
+/// Prefetch a single 128-byte tile into L1d (1 cache line on Apple Silicon,
+/// 2 cache lines on 64-byte CPUs).
 #[inline(always)]
-fn prefetch_row(row: &[u8; L1]) {
+fn prefetch_tile_l1(p: *const i8) {
     #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
     unsafe {
-        std::arch::asm!(
-            "prfm pldl1keep, [{p}]",
-            "prfm pldl1keep, [{p}, #128]",
-            "prfm pldl1keep, [{p}, #256]",
-            "prfm pldl1keep, [{p}, #384]",
-            "prfm pldl1keep, [{p}, #512]",
-            "prfm pldl1keep, [{p}, #640]",
-            "prfm pldl1keep, [{p}, #768]",
-            "prfm pldl1keep, [{p}, #896]",
-            p = in(reg) row.as_ptr(),
-            options(nostack, preserves_flags, readonly),
-        );
+        std::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) p, options(nostack, preserves_flags, readonly));
     }
     #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
     unsafe {
         std::arch::asm!(
             "prfm pldl1keep, [{p}]",
             "prfm pldl1keep, [{p}, #64]",
-            "prfm pldl1keep, [{p}, #128]",
-            "prfm pldl1keep, [{p}, #192]",
-            "prfm pldl1keep, [{p}, #256]",
-            "prfm pldl1keep, [{p}, #320]",
-            "prfm pldl1keep, [{p}, #384]",
-            "prfm pldl1keep, [{p}, #448]",
-            "prfm pldl1keep, [{p}, #512]",
-            "prfm pldl1keep, [{p}, #576]",
-            "prfm pldl1keep, [{p}, #640]",
-            "prfm pldl1keep, [{p}, #704]",
-            "prfm pldl1keep, [{p}, #768]",
-            "prfm pldl1keep, [{p}, #832]",
-            "prfm pldl1keep, [{p}, #896]",
-            "prfm pldl1keep, [{p}, #960]",
-            p = in(reg) row.as_ptr(),
+            p = in(reg) p,
             options(nostack, preserves_flags, readonly),
         );
     }
     #[cfg(target_arch = "x86_64")]
     unsafe {
         use std::arch::x86_64::*;
-        let p = row.as_ptr() as *const i8;
-        for k in 0..L1 / 64 {
-            _mm_prefetch(p.add(k * 64), _MM_HINT_T0);
-        }
+        _mm_prefetch(p, _MM_HINT_T0);
+        _mm_prefetch(p.add(64), _MM_HINT_T0);
     }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    let _ = row;
+    let _ = p;
 }
 
-/// L2 prefetch for bulk full refreshes (~60-90 rows = 60-90 KB), so streaming
-/// dozens of one-off threat rows does not evict the layer stack and accumulators
-/// from L1d.
+/// Prefetch a single 128-byte tile into L2.
 #[inline(always)]
-fn prefetch_row_l2(row: &[u8; L1]) {
+fn prefetch_tile_l2(p: *const i8) {
     #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
     unsafe {
-        std::arch::asm!(
-            "prfm pldl2keep, [{p}]",
-            "prfm pldl2keep, [{p}, #128]",
-            "prfm pldl2keep, [{p}, #256]",
-            "prfm pldl2keep, [{p}, #384]",
-            "prfm pldl2keep, [{p}, #512]",
-            "prfm pldl2keep, [{p}, #640]",
-            "prfm pldl2keep, [{p}, #768]",
-            "prfm pldl2keep, [{p}, #896]",
-            p = in(reg) row.as_ptr(),
-            options(nostack, preserves_flags, readonly),
-        );
+        std::arch::asm!("prfm pldl2keep, [{p}]", p = in(reg) p, options(nostack, preserves_flags, readonly));
     }
     #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
     unsafe {
         std::arch::asm!(
             "prfm pldl2keep, [{p}]",
             "prfm pldl2keep, [{p}, #64]",
-            "prfm pldl2keep, [{p}, #128]",
-            "prfm pldl2keep, [{p}, #192]",
-            "prfm pldl2keep, [{p}, #256]",
-            "prfm pldl2keep, [{p}, #320]",
-            "prfm pldl2keep, [{p}, #384]",
-            "prfm pldl2keep, [{p}, #448]",
-            "prfm pldl2keep, [{p}, #512]",
-            "prfm pldl2keep, [{p}, #576]",
-            "prfm pldl2keep, [{p}, #640]",
-            "prfm pldl2keep, [{p}, #704]",
-            "prfm pldl2keep, [{p}, #768]",
-            "prfm pldl2keep, [{p}, #832]",
-            "prfm pldl2keep, [{p}, #896]",
-            "prfm pldl2keep, [{p}, #960]",
-            p = in(reg) row.as_ptr(),
+            p = in(reg) p,
             options(nostack, preserves_flags, readonly),
         );
     }
     #[cfg(target_arch = "x86_64")]
     unsafe {
         use std::arch::x86_64::*;
-        let p = row.as_ptr() as *const i8;
-        for k in 0..L1 / 64 {
-            _mm_prefetch(p.add(k * 64), _MM_HINT_T1);
-        }
+        _mm_prefetch(p, _MM_HINT_T1);
+        _mm_prefetch(p.add(64), _MM_HINT_T1);
     }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    let _ = row;
+    let _ = p;
+}
+
+/// Prefetch the first tile of a weight row into L1d. Subsequent tiles are
+/// prefetched one tile ahead inside `apply_ptrs_*` so bulk row lists do not
+/// overflow the CPU's Line Fill Buffers.
+#[inline(always)]
+fn prefetch_row(row: &[u8; L1]) {
+    prefetch_tile_l1(row.as_ptr() as *const i8);
+}
+
+/// L2 prefetch of the first tile for bulk full refreshes (~60-90 rows); the
+/// remaining tiles are prefetched inside `refresh_rows_*`.
+#[inline(always)]
+fn prefetch_row_l2(row: &[u8; L1]) {
+    prefetch_tile_l2(row.as_ptr() as *const i8);
 }
 
 /// Piece-square features that differ between two piece placements.
@@ -1335,8 +1296,12 @@ fn apply_ptrs_neon_impl<const DELTA: bool>(
                     *r = vld1q_s16(s.add(k * 8));
                 }
             }
+            let has_next = off + TILE < L1;
             for &p in adds {
                 let w = p.add(off);
+                if has_next {
+                    prefetch_tile_l1(w.add(TILE));
+                }
                 for k in 0..TILE / 16 {
                     let v = vld1q_s8(w.add(k * 16));
                     regs[2 * k] = vaddw_s8(regs[2 * k], vget_low_s8(v));
@@ -1345,6 +1310,9 @@ fn apply_ptrs_neon_impl<const DELTA: bool>(
             }
             for &p in subs {
                 let w = p.add(off);
+                if has_next {
+                    prefetch_tile_l1(w.add(TILE));
+                }
                 for k in 0..TILE / 16 {
                     let v = vld1q_s8(w.add(k * 16));
                     regs[2 * k] = vsubw_s8(regs[2 * k], vget_low_s8(v));
@@ -1403,8 +1371,12 @@ unsafe fn apply_ptrs_avx2_impl<const DELTA: bool>(
                     *r = _mm256_loadu_si256(s.add(k * 16) as *const __m256i);
                 }
             }
+            let has_next = off + TILE < L1;
             for &p in adds {
                 let w = p.add(off);
+                if has_next {
+                    prefetch_tile_l1(w.add(TILE));
+                }
                 for (k, r) in regs.iter_mut().enumerate() {
                     let v = _mm256_cvtepi8_epi16(_mm_loadu_si128(w.add(k * 16) as *const __m128i));
                     *r = _mm256_add_epi16(*r, v);
@@ -1412,6 +1384,9 @@ unsafe fn apply_ptrs_avx2_impl<const DELTA: bool>(
             }
             for &p in subs {
                 let w = p.add(off);
+                if has_next {
+                    prefetch_tile_l1(w.add(TILE));
+                }
                 for (k, r) in regs.iter_mut().enumerate() {
                     let v = _mm256_cvtepi8_epi16(_mm_loadu_si128(w.add(k * 16) as *const __m128i));
                     *r = _mm256_sub_epi16(*r, v);
@@ -1471,8 +1446,14 @@ unsafe fn apply_ptrs_avx512_impl<const DELTA: bool>(
                     *r = _mm512_loadu_si512(s.add(k * 32) as *const _);
                 }
             }
+            let has_next = off + TILE < L1;
             for &p in adds {
                 let w = p.add(off);
+                if has_next {
+                    for t in 0..TILE / 128 {
+                        prefetch_tile_l1(w.add(TILE + t * 128));
+                    }
+                }
                 for (k, r) in regs.iter_mut().enumerate() {
                     let v = _mm512_cvtepi8_epi16(_mm256_loadu_si256(w.add(k * 32) as *const __m256i));
                     *r = _mm512_add_epi16(*r, v);
@@ -1480,6 +1461,11 @@ unsafe fn apply_ptrs_avx512_impl<const DELTA: bool>(
             }
             for &p in subs {
                 let w = p.add(off);
+                if has_next {
+                    for t in 0..TILE / 128 {
+                        prefetch_tile_l1(w.add(TILE + t * 128));
+                    }
+                }
                 for (k, r) in regs.iter_mut().enumerate() {
                     let v = _mm512_cvtepi8_epi16(_mm256_loadu_si256(w.add(k * 32) as *const __m256i));
                     *r = _mm512_sub_epi16(*r, v);
@@ -1644,8 +1630,12 @@ fn refresh_rows_neon(cache: &mut Acc, out: &mut Acc, padds: &[*const i8], psubs:
             for (k, r) in regs.iter_mut().enumerate() {
                 *r = vld1q_s16(c.add(k * 8));
             }
+            let has_next = off + TILE < L1;
             for &p in padds {
                 let w = p.add(off);
+                if has_next {
+                    prefetch_tile_l2(w.add(TILE));
+                }
                 for k in 0..TILE / 16 {
                     let v = vld1q_s8(w.add(k * 16));
                     regs[2 * k] = vaddw_s8(regs[2 * k], vget_low_s8(v));
@@ -1654,6 +1644,9 @@ fn refresh_rows_neon(cache: &mut Acc, out: &mut Acc, padds: &[*const i8], psubs:
             }
             for &p in psubs {
                 let w = p.add(off);
+                if has_next {
+                    prefetch_tile_l2(w.add(TILE));
+                }
                 for k in 0..TILE / 16 {
                     let v = vld1q_s8(w.add(k * 16));
                     regs[2 * k] = vsubw_s8(regs[2 * k], vget_low_s8(v));
@@ -1667,6 +1660,9 @@ fn refresh_rows_neon(cache: &mut Acc, out: &mut Acc, padds: &[*const i8], psubs:
             }
             for &p in tadds {
                 let w = p.add(off);
+                if has_next {
+                    prefetch_tile_l2(w.add(TILE));
+                }
                 for k in 0..TILE / 16 {
                     let v = vld1q_s8(w.add(k * 16));
                     regs[2 * k] = vaddw_s8(regs[2 * k], vget_low_s8(v));
@@ -1696,8 +1692,12 @@ unsafe fn refresh_rows_avx2(cache: &mut Acc, out: &mut Acc, padds: &[*const i8],
             for (k, r) in regs.iter_mut().enumerate() {
                 *r = _mm256_loadu_si256(c.add(k * 16) as *const __m256i);
             }
+            let has_next = off + TILE < L1;
             for &p in padds {
                 let w = p.add(off);
+                if has_next {
+                    prefetch_tile_l2(w.add(TILE));
+                }
                 for (k, r) in regs.iter_mut().enumerate() {
                     let v = _mm256_cvtepi8_epi16(_mm_loadu_si128(w.add(k * 16) as *const __m128i));
                     *r = _mm256_add_epi16(*r, v);
@@ -1705,6 +1705,9 @@ unsafe fn refresh_rows_avx2(cache: &mut Acc, out: &mut Acc, padds: &[*const i8],
             }
             for &p in psubs {
                 let w = p.add(off);
+                if has_next {
+                    prefetch_tile_l2(w.add(TILE));
+                }
                 for (k, r) in regs.iter_mut().enumerate() {
                     let v = _mm256_cvtepi8_epi16(_mm_loadu_si128(w.add(k * 16) as *const __m128i));
                     *r = _mm256_sub_epi16(*r, v);
@@ -1717,6 +1720,9 @@ unsafe fn refresh_rows_avx2(cache: &mut Acc, out: &mut Acc, padds: &[*const i8],
             }
             for &p in tadds {
                 let w = p.add(off);
+                if has_next {
+                    prefetch_tile_l2(w.add(TILE));
+                }
                 for (k, r) in regs.iter_mut().enumerate() {
                     let v = _mm256_cvtepi8_epi16(_mm_loadu_si128(w.add(k * 16) as *const __m128i));
                     *r = _mm256_add_epi16(*r, v);
@@ -1745,8 +1751,14 @@ unsafe fn refresh_rows_avx512(cache: &mut Acc, out: &mut Acc, padds: &[*const i8
             for (k, r) in regs.iter_mut().enumerate() {
                 *r = _mm512_loadu_si512(c.add(k * 32) as *const _);
             }
+            let has_next = off + TILE < L1;
             for &p in padds {
                 let w = p.add(off);
+                if has_next {
+                    for t in 0..TILE / 128 {
+                        prefetch_tile_l2(w.add(TILE + t * 128));
+                    }
+                }
                 for (k, r) in regs.iter_mut().enumerate() {
                     let v = _mm512_cvtepi8_epi16(_mm256_loadu_si256(w.add(k * 32) as *const __m256i));
                     *r = _mm512_add_epi16(*r, v);
@@ -1754,6 +1766,11 @@ unsafe fn refresh_rows_avx512(cache: &mut Acc, out: &mut Acc, padds: &[*const i8
             }
             for &p in psubs {
                 let w = p.add(off);
+                if has_next {
+                    for t in 0..TILE / 128 {
+                        prefetch_tile_l2(w.add(TILE + t * 128));
+                    }
+                }
                 for (k, r) in regs.iter_mut().enumerate() {
                     let v = _mm512_cvtepi8_epi16(_mm256_loadu_si256(w.add(k * 32) as *const __m256i));
                     *r = _mm512_sub_epi16(*r, v);
@@ -1766,6 +1783,11 @@ unsafe fn refresh_rows_avx512(cache: &mut Acc, out: &mut Acc, padds: &[*const i8
             }
             for &p in tadds {
                 let w = p.add(off);
+                if has_next {
+                    for t in 0..TILE / 128 {
+                        prefetch_tile_l2(w.add(TILE + t * 128));
+                    }
+                }
                 for (k, r) in regs.iter_mut().enumerate() {
                     let v = _mm512_cvtepi8_epi16(_mm256_loadu_si256(w.add(k * 32) as *const __m256i));
                     *r = _mm512_add_epi16(*r, v);
@@ -2649,19 +2671,25 @@ unsafe fn transform_avx512(
     const H: usize = L1 / 2;
     let a = acc.0.as_ptr();
     let zero = _mm512_setzero_si512();
-    let zero256 = _mm256_setzero_si256();
     let max = _mm512_set1_epi16(255);
     let ld = |p: *const i16| _mm512_loadu_si512(p as *const _);
-    for j in (0..H).step_by(32) {
-        let x = ld(a.add(j));
-        let y = ld(a.add(j + H));
-        let x = _mm512_min_epi16(_mm512_max_epi16(x, zero), max);
-        let y = _mm512_min_epi16(_mm512_max_epi16(y, zero), max);
-        let p = _mm512_srli_epi16::<9>(_mm512_mullo_epi16(x, y));
-        let v = _mm512_cvtepi16_epi8(p);
-        _mm256_storeu_si256(out.as_mut_ptr().add(j) as *mut __m256i, v);
-        let mask = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(v, zero256))) as usize;
-        push_nnz8(mask, base_group + (j / 4) as u16, nnz, n_nnz);
+    for j in (0..H).step_by(64) {
+        let x0 = _mm512_min_epi16(_mm512_max_epi16(ld(a.add(j)), zero), max);
+        let y0 = _mm512_min_epi16(_mm512_max_epi16(ld(a.add(j + H)), zero), max);
+        let p0 = _mm512_srli_epi16::<9>(_mm512_mullo_epi16(x0, y0));
+        let v0 = _mm512_cvtepi16_epi8(p0);
+
+        let x1 = _mm512_min_epi16(_mm512_max_epi16(ld(a.add(j + 32)), zero), max);
+        let y1 = _mm512_min_epi16(_mm512_max_epi16(ld(a.add(j + 32 + H)), zero), max);
+        let p1 = _mm512_srli_epi16::<9>(_mm512_mullo_epi16(x1, y1));
+        let v1 = _mm512_cvtepi16_epi8(p1);
+
+        let v = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(v0), v1);
+        _mm512_storeu_si512(out.as_mut_ptr().add(j) as *mut _, v);
+        let mask = _mm512_test_epi32_mask(v, v) as usize;
+        let grp = base_group + (j / 4) as u16;
+        push_nnz8(mask & 0xFF, grp, nnz, n_nnz);
+        push_nnz8(mask >> 8, grp + 8, nnz, n_nnz);
     }
 }
 
@@ -2713,25 +2741,38 @@ unsafe fn dot_neon_dot(a: &[u8], w: &[i8]) -> i32 {
     vaddvq_s32(vaddq_s32(acc0, acc1))
 }
 
+/// AVX2 dot product, with (`$vnni`) or without 256-bit AVX-VNNI.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[inline]
-unsafe fn dot_avx2(a: &[u8], w: &[i8]) -> i32 {
-    use std::arch::x86_64::*;
-    debug_assert!(a.len() == w.len() && a.len() % 64 == 0);
-    let ones = _mm256_set1_epi16(1);
-    let mut acc = _mm256_setzero_si256();
-    for i in (0..a.len()).step_by(32) {
-        let x = _mm256_loadu_si256(a.as_ptr().add(i) as *const __m256i);
-        let y = _mm256_loadu_si256(w.as_ptr().add(i) as *const __m256i);
-        // 2 * 127 * 128 fits i16, so the pairwise sum never saturates.
-        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_maddubs_epi16(x, y), ones));
-    }
-    let s = _mm_add_epi32(_mm256_castsi256_si128(acc), _mm256_extracti128_si256::<1>(acc));
-    let s = _mm_add_epi32(s, _mm_shuffle_epi32::<0b0100_1110>(s));
-    let s = _mm_add_epi32(s, _mm_shuffle_epi32::<0b1011_0001>(s));
-    _mm_cvtsi128_si32(s)
+macro_rules! dot_avx2_fn {
+    ($name:ident, $features:literal, $vnni:literal) => {
+        #[target_feature(enable = $features)]
+        #[inline]
+        unsafe fn $name(a: &[u8], w: &[i8]) -> i32 {
+            use std::arch::x86_64::*;
+            debug_assert!(a.len() == w.len() && a.len() % 64 == 0);
+            let ones = _mm256_set1_epi16(1);
+            let mut acc = _mm256_setzero_si256();
+            for i in (0..a.len()).step_by(32) {
+                let x = _mm256_loadu_si256(a.as_ptr().add(i) as *const __m256i);
+                let y = _mm256_loadu_si256(w.as_ptr().add(i) as *const __m256i);
+                if $vnni {
+                    acc = _mm256_dpbusd_epi32(acc, x, y);
+                } else {
+                    // 2 * 127 * 128 fits i16, so the pairwise sum never saturates.
+                    acc = _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_maddubs_epi16(x, y), ones));
+                }
+            }
+            let s = _mm_add_epi32(_mm256_castsi256_si128(acc), _mm256_extracti128_si256::<1>(acc));
+            let s = _mm_add_epi32(s, _mm_shuffle_epi32::<0b0100_1110>(s));
+            let s = _mm_add_epi32(s, _mm_shuffle_epi32::<0b1011_0001>(s));
+            _mm_cvtsi128_si32(s)
+        }
+    };
 }
+#[cfg(target_arch = "x86_64")]
+dot_avx2_fn!(dot_avx2, "avx2", false);
+#[cfg(target_arch = "x86_64")]
+dot_avx2_fn!(dot_avx2_vnni, "avx2,avxvnni", true);
 
 /// AVX-512 dot product and second layer, with (`$vnni`) or without the VNNI
 /// dot-product instruction.
@@ -2923,37 +2964,50 @@ unsafe fn layer1_neon_dot(s: &LayerStack, act: &[u8; 2 * L2]) -> [i32; L3] {
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[inline]
-unsafe fn layer1_avx2(s: &LayerStack, act: &[u8; 2 * L2]) -> [i32; L3] {
-    use std::arch::x86_64::*;
-    // Input-group-major weights (`w1c`), unrolled 2x into two accumulator banks:
-    // broadcasts each 4-byte activation group once and accumulates all 32 outputs
-    // in registers with zero horizontal reductions.
-    let ones = _mm256_set1_epi16(1);
-    let mut acc0 = [_mm256_setzero_si256(); L3 / 8];
-    let mut acc1 = [_mm256_setzero_si256(); L3 / 8];
-    for (k, a) in acc0.iter_mut().enumerate() {
-        *a = _mm256_loadu_si256(s.b1.as_ptr().add(k * 8) as *const __m256i);
-    }
-    for c in (0..2 * L2 / 4).step_by(2) {
-        let in0 = _mm256_set1_epi32(std::ptr::read_unaligned(act.as_ptr().add(c * 4) as *const i32));
-        let in1 = _mm256_set1_epi32(std::ptr::read_unaligned(act.as_ptr().add((c + 1) * 4) as *const i32));
-        let w0 = s.w1c.get_unchecked(c).as_ptr();
-        let w1 = s.w1c.get_unchecked(c + 1).as_ptr();
-        for k in 0..L3 / 8 {
-            let wv0 = _mm256_loadu_si256(w0.add(k * 32) as *const __m256i);
-            let wv1 = _mm256_loadu_si256(w1.add(k * 32) as *const __m256i);
-            acc0[k] = _mm256_add_epi32(acc0[k], _mm256_madd_epi16(_mm256_maddubs_epi16(in0, wv0), ones));
-            acc1[k] = _mm256_add_epi32(acc1[k], _mm256_madd_epi16(_mm256_maddubs_epi16(in1, wv1), ones));
+macro_rules! layer1_avx2_fn {
+    ($name:ident, $features:literal, $vnni:literal) => {
+        #[target_feature(enable = $features)]
+        #[inline]
+        unsafe fn $name(s: &LayerStack, act: &[u8; 2 * L2]) -> [i32; L3] {
+            use std::arch::x86_64::*;
+            // Input-group-major weights (`w1c`), unrolled 2x into two accumulator banks:
+            // broadcasts each 4-byte activation group once and accumulates all 32 outputs
+            // in registers with zero horizontal reductions.
+            let ones = _mm256_set1_epi16(1);
+            let mut acc0 = [_mm256_setzero_si256(); L3 / 8];
+            let mut acc1 = [_mm256_setzero_si256(); L3 / 8];
+            for (k, a) in acc0.iter_mut().enumerate() {
+                *a = _mm256_loadu_si256(s.b1.as_ptr().add(k * 8) as *const __m256i);
+            }
+            for c in (0..2 * L2 / 4).step_by(2) {
+                let in0 = _mm256_set1_epi32(std::ptr::read_unaligned(act.as_ptr().add(c * 4) as *const i32));
+                let in1 = _mm256_set1_epi32(std::ptr::read_unaligned(act.as_ptr().add((c + 1) * 4) as *const i32));
+                let w0 = s.w1c.get_unchecked(c).as_ptr();
+                let w1 = s.w1c.get_unchecked(c + 1).as_ptr();
+                for k in 0..L3 / 8 {
+                    let wv0 = _mm256_loadu_si256(w0.add(k * 32) as *const __m256i);
+                    let wv1 = _mm256_loadu_si256(w1.add(k * 32) as *const __m256i);
+                    if $vnni {
+                        acc0[k] = _mm256_dpbusd_epi32(acc0[k], in0, wv0);
+                        acc1[k] = _mm256_dpbusd_epi32(acc1[k], in1, wv1);
+                    } else {
+                        acc0[k] = _mm256_add_epi32(acc0[k], _mm256_madd_epi16(_mm256_maddubs_epi16(in0, wv0), ones));
+                        acc1[k] = _mm256_add_epi32(acc1[k], _mm256_madd_epi16(_mm256_maddubs_epi16(in1, wv1), ones));
+                    }
+                }
+            }
+            let mut h = [0i32; L3];
+            for k in 0..L3 / 8 {
+                _mm256_storeu_si256(h.as_mut_ptr().add(k * 8) as *mut __m256i, _mm256_add_epi32(acc0[k], acc1[k]));
+            }
+            h
         }
-    }
-    let mut h = [0i32; L3];
-    for k in 0..L3 / 8 {
-        _mm256_storeu_si256(h.as_mut_ptr().add(k * 8) as *mut __m256i, _mm256_add_epi32(acc0[k], acc1[k]));
-    }
-    h
+    };
 }
+#[cfg(target_arch = "x86_64")]
+layer1_avx2_fn!(layer1_avx2, "avx2", false);
+#[cfg(target_arch = "x86_64")]
+layer1_avx2_fn!(layer1_avx2_vnni, "avx2,avxvnni", true);
 
 #[inline(always)]
 unsafe fn layer1_scalar(s: &LayerStack, act: &[u8; 2 * L2]) -> [i32; L3] {
@@ -3035,45 +3089,62 @@ unsafe fn layer0_neon_dot(s: &LayerStack, ft: &[u8; L1], _nnz: &[u16], bits: &Bi
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[inline]
-unsafe fn layer0_avx2(s: &LayerStack, ft: &[u8; L1], nnz: &[u16], _bits: &Bits) -> [i32; L2] {
-    use std::arch::x86_64::*;
-    let ones = _mm256_set1_epi16(1);
-    let mut acc0 = [_mm256_setzero_si256(); L2 / 8];
-    let mut acc1 = [_mm256_setzero_si256(); L2 / 8];
-    for (k, a) in acc0.iter_mut().enumerate() {
-        *a = _mm256_loadu_si256(s.b0.as_ptr().add(k * 8) as *const __m256i);
-    }
-    let mut chunks = nnz.chunks_exact(2);
-    for pair in &mut chunks {
-        let (c0, c1) = (pair[0] as usize, pair[1] as usize);
-        let in0 = _mm256_set1_epi32(std::ptr::read_unaligned(ft.as_ptr().add(c0 * 4) as *const i32));
-        let in1 = _mm256_set1_epi32(std::ptr::read_unaligned(ft.as_ptr().add(c1 * 4) as *const i32));
-        let w0 = s.w0.get_unchecked(c0).as_ptr();
-        let w1 = s.w0.get_unchecked(c1).as_ptr();
-        for k in 0..L2 / 8 {
-            let wv0 = _mm256_loadu_si256(w0.add(k * 32) as *const __m256i);
-            let wv1 = _mm256_loadu_si256(w1.add(k * 32) as *const __m256i);
-            acc0[k] = _mm256_add_epi32(acc0[k], _mm256_madd_epi16(_mm256_maddubs_epi16(in0, wv0), ones));
-            acc1[k] = _mm256_add_epi32(acc1[k], _mm256_madd_epi16(_mm256_maddubs_epi16(in1, wv1), ones));
+macro_rules! layer0_avx2_fn {
+    ($name:ident, $features:literal, $vnni:literal) => {
+        #[target_feature(enable = $features)]
+        #[inline]
+        unsafe fn $name(s: &LayerStack, ft: &[u8; L1], nnz: &[u16], _bits: &Bits) -> [i32; L2] {
+            use std::arch::x86_64::*;
+            let ones = _mm256_set1_epi16(1);
+            let mut acc0 = [_mm256_setzero_si256(); L2 / 8];
+            let mut acc1 = [_mm256_setzero_si256(); L2 / 8];
+            for (k, a) in acc0.iter_mut().enumerate() {
+                *a = _mm256_loadu_si256(s.b0.as_ptr().add(k * 8) as *const __m256i);
+            }
+            let mut chunks = nnz.chunks_exact(2);
+            for pair in &mut chunks {
+                let (c0, c1) = (pair[0] as usize, pair[1] as usize);
+                let in0 = _mm256_set1_epi32(std::ptr::read_unaligned(ft.as_ptr().add(c0 * 4) as *const i32));
+                let in1 = _mm256_set1_epi32(std::ptr::read_unaligned(ft.as_ptr().add(c1 * 4) as *const i32));
+                let w0 = s.w0.get_unchecked(c0).as_ptr();
+                let w1 = s.w0.get_unchecked(c1).as_ptr();
+                for k in 0..L2 / 8 {
+                    let wv0 = _mm256_loadu_si256(w0.add(k * 32) as *const __m256i);
+                    let wv1 = _mm256_loadu_si256(w1.add(k * 32) as *const __m256i);
+                    if $vnni {
+                        acc0[k] = _mm256_dpbusd_epi32(acc0[k], in0, wv0);
+                        acc1[k] = _mm256_dpbusd_epi32(acc1[k], in1, wv1);
+                    } else {
+                        acc0[k] = _mm256_add_epi32(acc0[k], _mm256_madd_epi16(_mm256_maddubs_epi16(in0, wv0), ones));
+                        acc1[k] = _mm256_add_epi32(acc1[k], _mm256_madd_epi16(_mm256_maddubs_epi16(in1, wv1), ones));
+                    }
+                }
+            }
+            for &c in chunks.remainder() {
+                let c = c as usize;
+                let in0 = _mm256_set1_epi32(std::ptr::read_unaligned(ft.as_ptr().add(c * 4) as *const i32));
+                let w0 = s.w0.get_unchecked(c).as_ptr();
+                for (k, a) in acc0.iter_mut().enumerate() {
+                    let wv0 = _mm256_loadu_si256(w0.add(k * 32) as *const __m256i);
+                    if $vnni {
+                        *a = _mm256_dpbusd_epi32(*a, in0, wv0);
+                    } else {
+                        *a = _mm256_add_epi32(*a, _mm256_madd_epi16(_mm256_maddubs_epi16(in0, wv0), ones));
+                    }
+                }
+            }
+            let mut h0 = [0i32; L2];
+            for k in 0..L2 / 8 {
+                _mm256_storeu_si256(h0.as_mut_ptr().add(k * 8) as *mut __m256i, _mm256_add_epi32(acc0[k], acc1[k]));
+            }
+            h0
         }
-    }
-    for &c in chunks.remainder() {
-        let c = c as usize;
-        let in0 = _mm256_set1_epi32(std::ptr::read_unaligned(ft.as_ptr().add(c * 4) as *const i32));
-        let w0 = s.w0.get_unchecked(c).as_ptr();
-        for (k, a) in acc0.iter_mut().enumerate() {
-            let wv0 = _mm256_loadu_si256(w0.add(k * 32) as *const __m256i);
-            *a = _mm256_add_epi32(*a, _mm256_madd_epi16(_mm256_maddubs_epi16(in0, wv0), ones));
-        }
-    }
-    let mut h0 = [0i32; L2];
-    for k in 0..L2 / 8 {
-        _mm256_storeu_si256(h0.as_mut_ptr().add(k * 8) as *mut __m256i, _mm256_add_epi32(acc0[k], acc1[k]));
-    }
-    h0
+    };
 }
+#[cfg(target_arch = "x86_64")]
+layer0_avx2_fn!(layer0_avx2, "avx2", false);
+#[cfg(target_arch = "x86_64")]
+layer0_avx2_fn!(layer0_avx2_vnni, "avx2,avxvnni", true);
 
 /// AVX-512, with (`$vnni`) or without the VNNI dot-product instruction.
 #[cfg(target_arch = "x86_64")]
@@ -3221,6 +3292,11 @@ forward_fn!(
 );
 forward_fn!(
     #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,avxvnni")]
+    forward_avx2_vnni: transform_avx2, layer0_avx2_vnni, activate_avx2, layer1_avx2_vnni, dot_avx2_vnni
+);
+forward_fn!(
+    #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
     forward_avx2: transform_avx2, layer0_avx2, activate_avx2, layer1_avx2, dot_avx2
 );
@@ -3243,6 +3319,7 @@ fn forward(us: &Acc, them: &Acc, s: &LayerStack) -> i32 {
         match level {
             Level::Avx512Vnni => return forward_avx512_vnni(us, them, s),
             Level::Avx512 => return forward_avx512(us, them, s),
+            Level::Avx2Vnni => return forward_avx2_vnni(us, them, s),
             Level::Avx2 => return forward_avx2(us, them, s),
             _ => {}
         }
