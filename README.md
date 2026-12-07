@@ -175,6 +175,22 @@ rate falls along a cosine to `lr * 0.3^5` by the last superbatch. A checkpoint
 is saved every `save=10` superbatches, and `resume=checkpoints/esper-100
 start=101` carries on from one. An M1 Max trains about 240,000 positions a
 second, so a superbatch takes about 7 minutes and 200 of them about a day.
+
+Stockfish's own training data (`.binpack` files, published on Hugging Face) can
+be trained on as it is, with no converting or shuffling first:
+
+```bash
+trainer/target/release/esper-trainer train binpack=data/ out=checkpoints superbatches=200
+```
+
+`binpack=` takes files or a directory of `.binpack` files, in place of `data=`.
+Positions are filtered as they are read (not the first 16 plies, not in check,
+not where the move played is a capture or promotion, no mate scores) and
+shuffled `buffer-mb=4096` megabytes at a time. Stockfish scores positions in
+its own units, about 2.7 to one of Esper's centipawns (by how often a score
+goes on to win), so they are divided by `units-per-cp=2.7`. `arch=small` with `train`, `pack`
+and `eval` trains the small network of the previous section instead.
+
 Then:
 
 ```bash

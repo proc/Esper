@@ -814,6 +814,160 @@ impl BucketState {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Reordering the hidden units of a network file.
+//
+// Layer 1 skips its inputs four at a time, so it only gains from the many zero
+// inputs when zeros share a group. Which units are nonzero together depends on
+// the trained weights; this puts units that are, on sample positions, into the
+// same groups. Unit `k` of the first half and `k` of the second are multiplied
+// together, and the product is input `k` for the side to move and `half + k`
+// for the other side, so a pair moves as one and the same order serves both.
+// The network computes exactly what it did before.
+// ---------------------------------------------------------------------------
+
+/// Layer 1 groups (of four inputs) that are not all zero, per evaluation, on
+/// the sample positions: before and after reordering.
+pub struct Reordered {
+    pub file: Vec<u8>,
+    pub groups_before: f64,
+    pub groups_after: f64,
+    pub groups_total: usize,
+}
+
+/// `data` (a bucketed network file) with its hidden units reordered for
+/// `positions`, checked to evaluate every one of them exactly as before.
+pub fn reorder(data: &[u8], positions: &[Position]) -> Result<Reordered, String> {
+    let net = BucketNet::from_bytes(data)?;
+    if positions.is_empty() {
+        return Err("no positions to measure on".into());
+    }
+    let (hl, half) = (net.hl, net.hl / 2);
+    // One bit per (position, side) for each product: was it nonzero?
+    let words = (2 * positions.len()).div_ceil(64);
+    let mut on = vec![0u64; half * words];
+    let mut state = BucketState::new(&net, 2);
+    let mut before = Vec::with_capacity(positions.len());
+    for (p, pos) in positions.iter().enumerate() {
+        state.reset();
+        before.push(state.evaluate(&net, std::slice::from_ref(pos), 0));
+        for side in 0..2 {
+            let bit = 2 * p + side;
+            for k in 0..half {
+                if state.x[side * half + k] != 0 {
+                    on[k * words + bit / 64] |= 1 << (bit % 64);
+                }
+            }
+        }
+    }
+    let row = |k: usize| &on[k * words..(k + 1) * words];
+    let count3 = |a: &[u64], b: &[u64], c: &[u64]| -> Vec<u64> { (0..words).map(|w| a[w] | b[w] | c[w]).collect() };
+    let with = |rest: &[u64], k: usize| -> u64 { rest.iter().zip(row(k)).map(|(r, x)| (r | x).count_ones() as u64).sum() };
+    let total = |order: &[usize]| -> u64 {
+        order.chunks_exact(4).map(|g| with(&count3(row(g[0]), row(g[1]), row(g[2])), g[3])).sum()
+    };
+    let identity: Vec<usize> = (0..half).collect();
+    let cost_before = total(&identity);
+
+    // Start with the rarely nonzero units together, then swap units between
+    // groups for as long as a swap lowers the number of nonzero groups.
+    let mut order = identity.clone();
+    order.sort_by_key(|&k| row(k).iter().map(|w| w.count_ones() as u64).sum::<u64>());
+    // `rest[i]`: the other three members of unit `order[i]`'s group, or-ed.
+    let rest_of = |order: &[usize], i: usize| -> Vec<u64> {
+        let g = i / 4 * 4;
+        let o: Vec<usize> = (g..g + 4).filter(|&j| j != i).map(|j| order[j]).collect();
+        count3(row(o[0]), row(o[1]), row(o[2]))
+    };
+    let mut rest: Vec<Vec<u64>> = (0..half).map(|i| rest_of(&order, i)).collect();
+    let mut cost: Vec<u64> = (0..half / 4).map(|g| with(&rest[4 * g], order[4 * g])).collect();
+    for _sweep in 0..40 {
+        let mut improved = false;
+        for i in 0..half {
+            for j in (i / 4 * 4 + 4)..half {
+                let (gi, gj) = (i / 4, j / 4);
+                let (ci, cj) = (with(&rest[i], order[j]), with(&rest[j], order[i]));
+                if ci + cj < cost[gi] + cost[gj] {
+                    order.swap(i, j);
+                    (cost[gi], cost[gj]) = (ci, cj);
+                    for g in [gi, gj] {
+                        for m in 4 * g..4 * g + 4 {
+                            rest[m] = rest_of(&order, m);
+                        }
+                    }
+                    improved = true;
+                }
+            }
+        }
+        if !improved {
+            break;
+        }
+    }
+    let cost_after: u64 = cost.iter().sum();
+
+    // New unit `n` is old unit `order[n]`, in both halves of every row.
+    let old = |n: usize| if n < half { order[n] } else { half + order[n - half] };
+    let mut file = data.to_vec();
+    let mut at = HEADER;
+    for (rows, size) in [(768 * net.input_buckets + 1, 2), (OUTPUT_BUCKETS * L2, 1)] {
+        for _ in 0..rows {
+            for n in 0..hl {
+                let from = at + old(n) * size;
+                file[at + n * size..at + (n + 1) * size].copy_from_slice(&data[from..from + size]);
+            }
+            at += hl * size;
+        }
+    }
+    let new_net = BucketNet::from_bytes(&file)?;
+    let mut state = BucketState::new(&new_net, 2);
+    for (pos, &was) in positions.iter().zip(&before) {
+        state.reset();
+        if state.evaluate(&new_net, std::slice::from_ref(pos), 0) != was {
+            return Err(format!("the reordered network evaluates {} differently", pos.to_fen()));
+        }
+    }
+    let per_eval = |c: u64| c as f64 / positions.len() as f64;
+    Ok(Reordered { file, groups_before: per_eval(cost_before), groups_after: per_eval(cost_after), groups_total: hl / 4 })
+}
+
+/// `reordernet IN OUT POSITIONS [samples=20000]`: writes `IN` reordered for
+/// positions taken evenly from the first part of a datagen text file.
+pub fn reorder_command(args: &[&str]) -> Result<String, String> {
+    use std::io::BufRead;
+    let [input, output, sample_file, rest @ ..] = args else {
+        return Err("usage: reordernet IN.esprnet OUT.esprnet POSITIONS.txt [samples]".into());
+    };
+    let samples: usize = match rest.first() {
+        Some(v) => v.parse().map_err(|_| format!("samples needs a number, got {v}"))?,
+        None => 20_000,
+    };
+    let data = std::fs::read(input).map_err(|e| format!("{input}: {e}"))?;
+    if !BucketNet::is_bucketed_file(&data) {
+        return Err(format!("{input}: not a bucketed network file"));
+    }
+    // Every 25th line: nearby lines are consecutive positions of one game.
+    let file = std::fs::File::open(sample_file).map_err(|e| format!("{sample_file}: {e}"))?;
+    let mut positions = Vec::with_capacity(samples);
+    for line in std::io::BufReader::new(file).lines().step_by(25) {
+        let line = line.map_err(|e| format!("{sample_file}: {e}"))?;
+        if let Ok(pos) = Position::from_fen(line.split('|').next().unwrap_or("").trim()) {
+            positions.push(pos);
+        }
+        if positions.len() == samples {
+            break;
+        }
+    }
+    let r = reorder(&data, &positions)?;
+    std::fs::write(output, &r.file).map_err(|e| format!("{output}: {e}"))?;
+    Ok(format!(
+        "{} positions; nonzero groups per evaluation {:.1} -> {:.1} of {}; evaluations unchanged; wrote {output}",
+        positions.len(),
+        r.groups_before,
+        r.groups_after,
+        r.groups_total
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1109,6 +1263,38 @@ mod tests {
                 }
             }
             println!("{name:20} {:.1} ns per update  ({sink})", t.elapsed().as_secs_f64() * 1e9 / (reps * list.len()) as f64);
+        }
+    }
+
+    #[test]
+    fn reordering_keeps_every_evaluation() {
+        crate::bitboard::init();
+        let data = random_net(128);
+        let mut positions = Vec::new();
+        let mut seed = 0x51ED_2701_F3A9_B1C5u64;
+        for _ in 0..12 {
+            let mut pos = Position::startpos();
+            for _ in 0..60 {
+                let moves = legal_moves(&pos);
+                if moves.is_empty() {
+                    break;
+                }
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                pos = pos.make(moves[(seed % moves.len() as u64) as usize]);
+                positions.push(pos.clone());
+            }
+        }
+        let (fit, held_out) = positions.split_at(positions.len() / 2);
+        let r = reorder(&data, fit).unwrap();
+        assert!(r.file != data && r.file.len() == data.len());
+        assert!(r.groups_after <= r.groups_before);
+        // Positions it was not fitted on evaluate the same too, stepped or fresh.
+        let (a, b) = (BucketNet::from_bytes(&data).unwrap(), BucketNet::from_bytes(&r.file).unwrap());
+        let (mut sa, mut sb) = (BucketState::new(&a, 2), BucketState::new(&b, 2));
+        for pos in held_out {
+            assert_eq!(sa.eval_cp(&a, pos).to_bits(), sb.eval_cp(&b, pos).to_bits(), "{}", pos.to_fen());
         }
     }
 

@@ -41,6 +41,7 @@ import random
 import sys
 import threading
 import time
+import traceback
 from concurrent.futures import ThreadPoolExecutor
 
 import chess
@@ -136,6 +137,10 @@ def generate_openings(engine_path, count, seed, plies=8, max_eval=120):
 
 # --------------------------------------------------------------------- games
 
+# Engines that are running, so `run` can end any that are left at exit.
+ENGINES = set()
+
+
 class Player:
     def __init__(self, path, options):
         self.path, self.options = path, options
@@ -143,18 +148,18 @@ class Player:
 
     def start(self):
         self.engine = chess.engine.SimpleEngine.popen_uci(self.path)
+        ENGINES.add(self.engine)
         self.engine.configure(self.options)
 
     def restart(self):
-        try:
-            self.engine.quit()
-        except Exception:
-            pass
+        self.quit()
+        ENGINES.discard(self.engine)
         self.start()
 
     def quit(self):
         try:
             self.engine.quit()
+            ENGINES.discard(self.engine)
         except Exception:
             pass
 
@@ -393,5 +398,39 @@ def main():
         print(f"WARNING: {forfeits} games lost on time", file=sys.stderr)
 
 
+def run():
+    """Runs the match, then ends the process without waiting for threads.
+
+    python-chess gives every engine a thread with its own event loop. On Windows
+    that loop's shutdown can wait forever after the engine has gone (seen with
+    Python 3.15), which left this script alive long after it printed its result.
+    """
+    code = 0
+    try:
+        main()
+    except SystemExit as e:
+        if isinstance(e.code, str):
+            print(e.code, file=sys.stderr)
+            code = 1
+        else:
+            code = e.code or 0
+    except KeyboardInterrupt:
+        print("interrupted", file=sys.stderr)
+        code = 130
+    except BaseException:
+        traceback.print_exc()
+        code = 1
+    finally:
+        # Engines that were not told to quit (an interrupt, an error) go too.
+        for engine in list(ENGINES):
+            try:
+                engine.protocol.transport.kill()
+            except Exception:
+                pass
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(code)
+
+
 if __name__ == "__main__":
-    main()
+    run()

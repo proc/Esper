@@ -1324,6 +1324,10 @@ impl Engine {
                     Err(e) => println!("info string datagen: {e}"),
                 }
             }
+            "reordernet" => match crate::bucketed::reorder_command(args) {
+                Ok(done) => println!("info string reordernet: {done}"),
+                Err(e) => println!("info string reordernet: {e}"),
+            },
             "bench" => self.bench(args.first().and_then(|s| s.parse().ok()).unwrap_or(13)),
             "smpbench" => {
                 let depth = args.first().and_then(|s| s.parse().ok()).unwrap_or(12);

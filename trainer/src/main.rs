@@ -29,7 +29,13 @@ use bullet::{
         schedule::{TrainingSchedule, TrainingSteps, lr, wdl},
         settings::LocalSettings,
     },
-    value::{ValueTrainerBuilder, loader::DirectSequentialDataLoader},
+    value::{
+        ValueTrainerBuilder,
+        loader::{
+            DirectSequentialDataLoader, SfBinpackLoader,
+            sfbinpack::{MoveType, PieceType, TrainingDataEntry},
+        },
+    },
 };
 use bulletformat::ChessBoard;
 use std::collections::HashMap;
@@ -179,6 +185,10 @@ const USAGE: &str = "usage:
   esper-trainer convert out=FILE IN...          datagen text or train.py .packed -> bulletformat
   esper-trainer train data=FILE[,FILE...] [out=DIR] [superbatches=400] [batches=6104] [hidden=1024]
                       [lr=0.001] [final-lr=LR*0.3^5] [wdl=0.75] [threads=4] [save=10] [resume=CHECKPOINT start=N]
+  esper-trainer train binpack=FILE_OR_DIR[,...] [buffer-mb=4096] [units-per-cp=2.7] ...
+                      Stockfish .binpack data instead of data= (a directory means every .binpack
+                      file in it; positions are filtered and shuffled buffer-mb megabytes at a
+                      time as they are read; a score of units-per-cp counts as one centipawn)
   esper-trainer pack CHECKPOINT OUT.esprnet [hidden=1024]
   esper-trainer eval CHECKPOINT [hidden=1024] FEN...   (bullet's own float evaluation, centipawns)
 
@@ -316,13 +326,49 @@ fn train(args: &[String]) -> Result<(), String> {
     if !rest.is_empty() {
         return Err(format!("unexpected arguments: {rest:?}"));
     }
-    let data: Vec<String> =
-        kv.get("data").ok_or("train needs data=FILE")?.split(',').map(str::to_string).collect();
+    let list = |k: &str| -> Vec<String> {
+        kv.get(k).map(|v| v.split(',').filter(|p| !p.is_empty()).map(str::to_string).collect()).unwrap_or_default()
+    };
+    let (data, mut binpacks) = (list("data"), Vec::new());
     for d in &data {
         let len = std::fs::metadata(d).map_err(|e| format!("{d}: {e}"))?.len();
         if len == 0 || len % 32 != 0 {
             return Err(format!("{d}: not a bulletformat file ({len} bytes)"));
         }
+    }
+    for p in list("binpack") {
+        let meta = std::fs::metadata(&p).map_err(|e| format!("{p}: {e}"))?;
+        if meta.is_dir() {
+            let mut found: Vec<String> = std::fs::read_dir(&p)
+                .map_err(|e| format!("{p}: {e}"))?
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|f| f.extension().is_some_and(|x| x == "binpack"))
+                .map(|f| f.to_string_lossy().into_owned())
+                .collect();
+            if found.is_empty() {
+                return Err(format!("{p}: no .binpack files in this directory"));
+            }
+            found.sort();
+            binpacks.extend(found);
+        } else if meta.len() == 0 {
+            return Err(format!("{p}: empty file"));
+        } else {
+            binpacks.push(p);
+        }
+    }
+    match (data.is_empty(), binpacks.is_empty()) {
+        (true, true) => return Err("train needs data=FILE or binpack=FILE".into()),
+        (false, false) => return Err("train takes data= or binpack=, not both".into()),
+        _ => {}
+    }
+    let buffer_mb: usize = get(&kv, "buffer-mb", 4096)?;
+    // Stockfish's data is scored in its internal units, not centipawns: a
+    // score of about 270 there wins as often as 100 centipawns in Esper's own
+    // games and in CCRL's (measured on the 2023 test80 files). Dividing by this
+    // keeps the network's output in the centipawns the search expects.
+    let units_per_cp: f32 = get(&kv, "units-per-cp", if binpacks.is_empty() { 1.0 } else { BINPACK_UNITS_PER_CP })?;
+    if !(0.1..=100.0).contains(&units_per_cp) {
+        return Err(format!("units-per-cp out of range: {units_per_cp}"));
     }
     let out: String = get(&kv, "out", "checkpoints".to_string())?;
     let superbatches: usize = get(&kv, "superbatches", 400)?;
@@ -340,7 +386,7 @@ fn train(args: &[String]) -> Result<(), String> {
 
     let schedule = TrainingSchedule {
         net_id: "esper".to_string(),
-        eval_scale: SCALE as f32,
+        eval_scale: SCALE as f32 * units_per_cp,
         steps: TrainingSteps {
             batch_size: 16_384,
             batches_per_superbatch: batches,
@@ -352,22 +398,49 @@ fn train(args: &[String]) -> Result<(), String> {
         save_rate,
     };
     let settings = LocalSettings { threads, test_set: None, output_directory: &out, batch_queue_size: 32 };
-    let paths: Vec<&str> = data.iter().map(String::as_str).collect();
-    let loader = DirectSequentialDataLoader::new(&paths);
-    if small {
-        let mut trainer = make_small_trainer!(hl);
-        if let Some(ckpt) = kv.get("resume") {
-            trainer.load_from_checkpoint(ckpt);
-        }
-        trainer.run(&schedule, &settings, &loader);
+    // The two networks and the two kinds of data are four different types.
+    macro_rules! run {
+        ($loader:expr) => {{
+            let loader = $loader;
+            if small {
+                let mut trainer = make_small_trainer!(hl);
+                if let Some(ckpt) = kv.get("resume") {
+                    trainer.load_from_checkpoint(ckpt);
+                }
+                trainer.run(&schedule, &settings, &loader);
+            } else {
+                let mut trainer = make_trainer!(hl);
+                if let Some(ckpt) = kv.get("resume") {
+                    trainer.load_from_checkpoint(ckpt);
+                }
+                trainer.run(&schedule, &settings, &loader);
+            }
+        }};
+    }
+    if binpacks.is_empty() {
+        let paths: Vec<&str> = data.iter().map(String::as_str).collect();
+        run!(DirectSequentialDataLoader::new(&paths));
     } else {
-        let mut trainer = make_trainer!(hl);
-        if let Some(ckpt) = kv.get("resume") {
-            trainer.load_from_checkpoint(ckpt);
-        }
-        trainer.run(&schedule, &settings, &loader);
+        println!("{} binpack file(s), the first {}", binpacks.len(), binpacks[0]);
+        let paths: Vec<&str> = binpacks.iter().map(String::as_str).collect();
+        run!(SfBinpackLoader::new_concat_multiple(&paths, buffer_mb, threads, keep_binpack_entry));
     }
     Ok(())
+}
+
+/// Stockfish internal score units per centipawn of Esper's, for `binpack=` data.
+const BINPACK_UNITS_PER_CP: f32 = 2.7;
+
+/// Which binpack positions are trained on: the usual choice for Stockfish data,
+/// and what `esper datagen` keeps of its own games. Not the opening, not a
+/// position in check or one where the move played is a capture or promotion
+/// (their scores are not quiet), and no missing or mate scores.
+fn keep_binpack_entry(entry: &TrainingDataEntry) -> bool {
+    entry.ply >= 16
+        && !entry.pos.is_checked(entry.pos.side_to_move())
+        && entry.score.unsigned_abs() <= 10_000
+        && entry.mv.mtype() == MoveType::Normal
+        && entry.pos.piece_at(entry.mv.to()).piece_type() == PieceType::None
 }
 
 fn pack(args: &[String]) -> Result<(), String> {
