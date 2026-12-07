@@ -63,12 +63,30 @@ gen=target/pgo-gen/$host/release/esper
 "$gen" bench 14 > /dev/null
 "$gen" -t 4 bench 13 > /dev/null
 "$gen" perftbench > /dev/null
+# Networks loaded with EvalFile run other code (src/small.rs, src/bucketed.rs).
+# Trained on the embedded network alone, that code is optimised as never run:
+# the king-bucketed network then searched 2.4 times slower than in a plain
+# build. So also train on every network file in the repository, or on the
+# files named in PGO_NETS (separated by spaces; empty for none).
+shopt -s nullglob
+if [ -n "${PGO_NETS+set}" ]; then
+    read -r -a nets <<< "$PGO_NETS"
+else
+    nets=(*.esprnet)
+fi
+bench_net() { printf 'setoption name EvalFile value %s\nbench %s\nquit\n' "$1" "$2" | "$gen" > /dev/null; }
+for net in ${nets[@]+"${nets[@]}"}; do
+    bench_net "$net" 13
+done
 # Also exercise the SIMD paths below this machine's best, so the paths other
 # CPUs will take are not left optimised as never-run code. A path this CPU
 # cannot run (or a build that fixes the path at compile time) is skipped.
 for level in avx512 avx2 neon; do
     if ESPER_SIMD=$level "$gen" uci | grep -q "SIMD path: $level\$"; then
         ESPER_SIMD=$level "$gen" bench 12 > /dev/null
+        for net in ${nets[@]+"${nets[@]}"}; do
+            ESPER_SIMD=$level bench_net "$net" 12
+        done
     fi
 done
 

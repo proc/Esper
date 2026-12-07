@@ -24,7 +24,7 @@
 //! date from the nearest computed ancestor, a few rows per move.
 
 use crate::position::*;
-#[cfg_attr(not(target_arch = "x86_64"), allow(unused_imports))]
+#[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(unused_imports))]
 use crate::simd::{self, Level};
 
 pub const MAGIC: &[u8; 8] = b"ESPRNET1";
@@ -221,6 +221,8 @@ pub(crate) fn apply(dst: &mut [i16], src: &[i16], table: &[i16], adds: &[usize],
         Level::Avx512 | Level::Avx512Vnni => unsafe { x86::apply_avx512(dst, src, table, adds, subs) },
         #[cfg(target_arch = "x86_64")]
         Level::Avx2 | Level::Avx2Vnni => unsafe { x86::apply_avx2(dst, src, table, adds, subs) },
+        #[cfg(target_arch = "aarch64")]
+        Level::Neon | Level::NeonDot => unsafe { arm::apply_neon(dst, src, table, adds, subs) },
         _ => apply_scalar(dst, src, table, adds, subs),
     }
 }
@@ -250,6 +252,8 @@ fn screlu_dot(acc: &[i16], w: &[i16], qa: i32) -> i64 {
         Level::Avx512 | Level::Avx512Vnni => unsafe { x86::screlu_dot_avx512(acc, w, qa) },
         #[cfg(target_arch = "x86_64")]
         Level::Avx2 | Level::Avx2Vnni => unsafe { x86::screlu_dot_avx2(acc, w, qa) },
+        #[cfg(target_arch = "aarch64")]
+        Level::Neon | Level::NeonDot => unsafe { arm::screlu_dot_neon(acc, w, qa) },
         _ => screlu_dot_scalar(acc, w, qa),
     }
 }
@@ -263,77 +267,79 @@ fn screlu_dot_scalar(acc: &[i16], w: &[i16], qa: i32) -> i64 {
     sum
 }
 
+/// The row update for one vector type. Running sums are kept in `$tile`
+/// registers per tile: the sums stay in registers while every row is applied,
+/// and `dst` is written once.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+macro_rules! apply_kernel {
+    ($name:ident, $feat:literal, $vec:ty, $lanes:expr, $tile:expr, $load:ident, $store:ident, $add:ident, $sub:ident) => {
+        #[target_feature(enable = $feat)]
+        pub unsafe fn $name(dst: &mut [i16], src: &[i16], table: &[i16], adds: &[usize], subs: &[usize]) {
+            const L: usize = $lanes;
+            const TILE: usize = $tile;
+            let h = dst.len();
+            let (d, s, t) = (dst.as_mut_ptr(), src.as_ptr(), table.as_ptr());
+            let mut i = 0;
+            while i + TILE * L <= h {
+                let mut r: [$vec; TILE] = [std::mem::zeroed(); TILE];
+                for k in 0..TILE {
+                    r[k] = $load(s.add(i + k * L) as *const _);
+                }
+                for &f in adds {
+                    let row = t.add(f * h + i);
+                    for k in 0..TILE {
+                        r[k] = $add(r[k], $load(row.add(k * L) as *const _));
+                    }
+                }
+                for &f in subs {
+                    let row = t.add(f * h + i);
+                    for k in 0..TILE {
+                        r[k] = $sub(r[k], $load(row.add(k * L) as *const _));
+                    }
+                }
+                for k in 0..TILE {
+                    $store(d.add(i + k * L) as *mut _, r[k]);
+                }
+                i += TILE * L;
+            }
+            while i + L <= h {
+                let mut r = $load(s.add(i) as *const _);
+                for &f in adds {
+                    r = $add(r, $load(t.add(f * h + i) as *const _));
+                }
+                for &f in subs {
+                    r = $sub(r, $load(t.add(f * h + i) as *const _));
+                }
+                $store(d.add(i) as *mut _, r);
+                i += L;
+            }
+            // Widths that are not a multiple of the vector length.
+            while i < h {
+                let mut v = *s.add(i);
+                for &f in adds {
+                    v = v.wrapping_add(*t.add(f * h + i));
+                }
+                for &f in subs {
+                    v = v.wrapping_sub(*t.add(f * h + i));
+                }
+                *d.add(i) = v;
+                i += 1;
+            }
+        }
+    };
+}
+
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use std::arch::x86_64::*;
 
-    /// Registers of running sums kept per tile: the sums stay in registers while
-    /// every row is applied, and `dst` is written once.
-    const TILE: usize = 8;
-
-    macro_rules! apply_kernel {
-        ($name:ident, $feat:literal, $vec:ty, $lanes:expr, $load:ident, $store:ident, $add:ident, $sub:ident) => {
-            #[target_feature(enable = $feat)]
-            pub unsafe fn $name(dst: &mut [i16], src: &[i16], table: &[i16], adds: &[usize], subs: &[usize]) {
-                const L: usize = $lanes;
-                let h = dst.len();
-                let (d, s, t) = (dst.as_mut_ptr(), src.as_ptr(), table.as_ptr());
-                let mut i = 0;
-                while i + TILE * L <= h {
-                    let mut r: [$vec; TILE] = [std::mem::zeroed(); TILE];
-                    for k in 0..TILE {
-                        r[k] = $load(s.add(i + k * L) as *const _);
-                    }
-                    for &f in adds {
-                        let row = t.add(f * h + i);
-                        for k in 0..TILE {
-                            r[k] = $add(r[k], $load(row.add(k * L) as *const _));
-                        }
-                    }
-                    for &f in subs {
-                        let row = t.add(f * h + i);
-                        for k in 0..TILE {
-                            r[k] = $sub(r[k], $load(row.add(k * L) as *const _));
-                        }
-                    }
-                    for k in 0..TILE {
-                        $store(d.add(i + k * L) as *mut _, r[k]);
-                    }
-                    i += TILE * L;
-                }
-                while i + L <= h {
-                    let mut r = $load(s.add(i) as *const _);
-                    for &f in adds {
-                        r = $add(r, $load(t.add(f * h + i) as *const _));
-                    }
-                    for &f in subs {
-                        r = $sub(r, $load(t.add(f * h + i) as *const _));
-                    }
-                    $store(d.add(i) as *mut _, r);
-                    i += L;
-                }
-                // Widths that are not a multiple of the vector length.
-                while i < h {
-                    let mut v = *s.add(i);
-                    for &f in adds {
-                        v = v.wrapping_add(*t.add(f * h + i));
-                    }
-                    for &f in subs {
-                        v = v.wrapping_sub(*t.add(f * h + i));
-                    }
-                    *d.add(i) = v;
-                    i += 1;
-                }
-            }
-        };
-    }
-
-    apply_kernel!(apply_avx2, "avx2", __m256i, 16, _mm256_loadu_si256, _mm256_storeu_si256, _mm256_add_epi16, _mm256_sub_epi16);
+    apply_kernel!(apply_avx2, "avx2", __m256i, 16, 8, _mm256_loadu_si256, _mm256_storeu_si256, _mm256_add_epi16, _mm256_sub_epi16);
     apply_kernel!(
         apply_avx512,
         "avx512f,avx512bw",
         __m512i,
         32,
+        8,
         _mm512_loadu_si512,
         _mm512_storeu_si512,
         _mm512_add_epi16,
@@ -390,6 +396,35 @@ mod x86 {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+mod arm {
+    use std::arch::aarch64::*;
+
+    // 16 of the 32 registers hold sums: 256 bytes of accumulator per tile.
+    apply_kernel!(apply_neon, "neon", int16x8_t, 8, 16, vld1q_s16, vst1q_s16, vaddq_s16, vsubq_s16);
+
+    /// `v * y` is exact in i32, and so is that times `v` (see the x86 paths);
+    /// the products are summed pairwise into i64.
+    #[target_feature(enable = "neon")]
+    pub unsafe fn screlu_dot_neon(acc: &[i16], w: &[i16], qa: i32) -> i64 {
+        let n = acc.len();
+        let (a, b) = (acc.as_ptr(), w.as_ptr());
+        let (zero, top) = (vdupq_n_s16(0), vdupq_n_s16(qa as i16));
+        let (mut s0, mut s1) = (vdupq_n_s64(0), vdupq_n_s64(0));
+        let mut i = 0;
+        while i + 8 <= n {
+            let v = vminq_s16(vmaxq_s16(vld1q_s16(a.add(i)), zero), top);
+            let y = vld1q_s16(b.add(i));
+            let p0 = vmulq_s32(vmull_s16(vget_low_s16(v), vget_low_s16(y)), vmovl_s16(vget_low_s16(v)));
+            let p1 = vmulq_s32(vmull_high_s16(v, y), vmovl_high_s16(v));
+            s0 = vpadalq_s32(s0, p0);
+            s1 = vpadalq_s32(s1, p1);
+            i += 8;
+        }
+        vaddvq_s64(vaddq_s64(s0, s1)) + super::screlu_dot_scalar(&acc[i..], &w[i..], qa)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -419,7 +454,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_arch = "x86_64")]
     fn simd_kernels_match_scalar() {
         let mut seed = 0x2545_F491_4F6C_DD1Du64;
         let mut next = move || {
@@ -428,7 +462,9 @@ mod tests {
             seed ^= seed << 17;
             seed
         };
+        #[cfg(target_arch = "x86_64")]
         let avx2 = std::arch::is_x86_feature_detected!("avx2");
+        #[cfg(target_arch = "x86_64")]
         let avx512 = std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("avx512bw");
         for h in [1, 15, 16, 17, 31, 32, 33, 100, 127, 128, 129, 256, 300, 512, 1024] {
             for round in 0..20 {
@@ -448,11 +484,18 @@ mod tests {
                 apply_scalar(&mut want, &src, &table, &adds, &subs);
                 let dot = screlu_dot_scalar(&src, &w, qa);
                 let mut got = vec![0i16; h];
+                // Whatever path this CPU takes.
+                apply(&mut got, &src, &table, &adds, &subs);
+                assert_eq!(got, want, "apply, width {h}");
+                assert_eq!(screlu_dot(&src, &w, qa), dot, "output, width {h}");
+                #[cfg(target_arch = "x86_64")]
                 if avx2 {
+                    got.fill(0);
                     unsafe { x86::apply_avx2(&mut got, &src, &table, &adds, &subs) };
                     assert_eq!(got, want, "avx2 apply, width {h}");
                     assert_eq!(unsafe { x86::screlu_dot_avx2(&src, &w, qa) }, dot, "avx2 output, width {h}");
                 }
+                #[cfg(target_arch = "x86_64")]
                 if avx512 {
                     got.fill(0);
                     unsafe { x86::apply_avx512(&mut got, &src, &table, &adds, &subs) };

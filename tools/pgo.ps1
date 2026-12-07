@@ -94,6 +94,22 @@ try {
     if ($LASTEXITCODE -ne 0) { Fail 'training run failed (-t 4 bench 13)' }
     & $gen perftbench | Out-Null
     if ($LASTEXITCODE -ne 0) { Fail 'training run failed (perftbench)' }
+    # Networks loaded with EvalFile run other code (src/small.rs,
+    # src/bucketed.rs). Trained on the embedded network alone, that code is
+    # optimised as never run: the king-bucketed network then searched 2.4 times
+    # slower than in a plain build. So also train on every network file in the
+    # repository, or on the files named in PGO_NETS (separated by spaces; empty
+    # for none).
+    if ($null -ne $env:PGO_NETS) {
+        $nets = @($env:PGO_NETS -split '\s+' | Where-Object { $_ })
+    } else {
+        $nets = @(Get-ChildItem -Name -Filter '*.esprnet')
+    }
+    function BenchNet($net, $depth) {
+        "setoption name EvalFile value $net", "bench $depth", 'quit' | & $gen | Out-Null
+        if ($LASTEXITCODE -ne 0) { Fail "training run failed (EvalFile $net, bench $depth)" }
+    }
+    foreach ($net in $nets) { BenchNet $net 13 }
     # Also exercise the SIMD paths below this machine's best, so the paths other
     # CPUs will take are not left optimised as never-run code. A path this CPU
     # cannot run is skipped.
@@ -103,6 +119,7 @@ try {
         if ($reported -match "SIMD path: $level(\r|\n|$)") {
             & $gen bench 12 | Out-Null
             if ($LASTEXITCODE -ne 0) { Fail "training run failed (ESPER_SIMD=$level bench 12)" }
+            foreach ($net in $nets) { BenchNet $net 12 }
         }
     }
     $env:ESPER_SIMD = $savedSimd

@@ -211,6 +211,7 @@ static NNZ_TABLE: NnzTable = {
 
 /// Appends `base + b` for each set bit `b` of the 8-bit `m`. Writes 8 entries
 /// whatever `m` is; the list has room past its end for that.
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 #[inline(always)]
 fn push_nnz(nnz: &mut [u16], n: &mut usize, m: usize, base: usize) {
     let t = &NNZ_TABLE.0[m];
@@ -281,6 +282,8 @@ fn layer1(x: &[u8], nnz: &[u16], w: &[i8], out: &mut [i32; L2]) {
         Level::Avx2 => unsafe { x86::layer1_avx2(x, nnz, w, out) },
         #[cfg(target_arch = "aarch64")]
         Level::NeonDot => unsafe { arm::layer1_neon_dot(x, nnz, w, out) },
+        #[cfg(target_arch = "aarch64")]
+        Level::Neon => unsafe { arm::layer1_neon(x, nnz, w, out) },
         _ => layer1_scalar(x, nnz, w, out),
     }
 }
@@ -309,6 +312,9 @@ fn tail(sums: &[i32; L2], mul: &[f32], b1: &[f32], w2: &[f32], b2: &[f32], w3: &
         Level::Avx2 | Level::Avx2Vnni | Level::Avx512 | Level::Avx512Vnni => unsafe {
             x86::tail_avx2(sums, mul, b1, w2, b2, w3, b3)
         },
+        // SAFETY: NEON is present on these paths; the slices are as asserted.
+        #[cfg(target_arch = "aarch64")]
+        Level::Neon | Level::NeonDot => unsafe { arm::tail_neon(sums, mul, b1, w2, b2, w3, b3) },
         _ => tail_scalar(sums, mul, b1, w2, b2, w3, b3),
     }
 }
@@ -508,57 +514,125 @@ mod x86 {
 
 #[cfg(target_arch = "aarch64")]
 mod arm {
-    use super::{L2, push_nnz};
+    use super::{L2, L3, NNZ_TABLE};
     use std::arch::aarch64::*;
 
+    /// `(a * b) >> 9` for `a`, `b` in 0..=255 is the doubling high multiply of
+    /// `a << 6` (which still fits an i16) and `b`, exactly. As on x86, `b` is
+    /// only clipped from above: a negative `b` gives a product that is negative
+    /// or zero, which the saturating narrowing to bytes turns into zero.
     #[target_feature(enable = "neon")]
     pub unsafe fn activate_neon(us: &[i16], them: &[i16], q0: i32, x: &mut [u8], nnz: &mut [u16]) -> usize {
         let half = us.len() / 2;
         let (zero, max) = (vdupq_n_s16(0), vdupq_n_s16(q0 as i16));
-        let bits: uint32x4_t = vld1q_u32([1u32, 2, 4, 8].as_ptr());
-        let clip = |p: *const i16| vminq_s16(vmaxq_s16(vld1q_s16(p), zero), max);
-        let xp = x.as_mut_ptr();
+        let bits = vld1q_u16([1u16, 2, 4, 8, 16, 32, 64, 128].as_ptr());
+        let (xp, np) = (x.as_mut_ptr(), nnz.as_mut_ptr());
         let mut n = 0;
         for (h, acc) in [us, them].into_iter().enumerate() {
             let (p, base) = (acc.as_ptr(), h * half);
+            let product = |o: usize| {
+                let a = vshlq_n_s16::<6>(vminq_s16(vmaxq_s16(vld1q_s16(p.add(o)), zero), max));
+                vqdmulhq_s16(a, vminq_s16(vld1q_s16(p.add(half + o)), max))
+            };
+            let bytes = |o: usize| vqmovun_high_s16(vqmovun_s16(product(o)), product(o + 8));
             for k in (0..half).step_by(32) {
-                let mut m = 0;
-                for t in 0..2 {
-                    let mut b = [vdup_n_u8(0); 2];
-                    for (u, b) in b.iter_mut().enumerate() {
-                        let o = k + 16 * t + 8 * u;
-                        let (a, c) = (clip(p.add(o)), clip(p.add(half + o)));
-                        let lo = vshrn_n_s32::<9>(vmull_s16(vget_low_s16(a), vget_low_s16(c)));
-                        let hi = vshrn_n_s32::<9>(vmull_high_s16(a, c));
-                        *b = vqmovun_s16(vcombine_s16(lo, hi));
-                    }
-                    let v = vcombine_u8(b[0], b[1]);
-                    vst1q_u8(xp.add(base + k + 16 * t), v);
-                    let g = vreinterpretq_u32_u8(v);
-                    m |= (vaddvq_u32(vandq_u32(vtstq_u32(g, g), bits)) as usize) << (4 * t);
-                }
-                push_nnz(nnz, &mut n, m, (base + k) / 4);
+                let (v0, v1) = (bytes(k), bytes(k + 16));
+                vst1q_u8(xp.add(base + k), v0);
+                vst1q_u8(xp.add(base + k + 16), v1);
+                // One bit per group of four bytes that is not all zero.
+                let (g0, g1) = (vreinterpretq_u32_u8(v0), vreinterpretq_u32_u8(v1));
+                let set = vuzp1q_u16(vreinterpretq_u16_u32(vtstq_u32(g0, g0)), vreinterpretq_u16_u32(vtstq_u32(g1, g1)));
+                let m = vaddvq_u16(vandq_u16(set, bits)) as usize;
+                // As `push_nnz`: eight entries written, the set bits kept.
+                let groups = vaddq_u16(vld1q_u16(NNZ_TABLE.0[m].as_ptr()), vdupq_n_u16(((base + k) / 4) as u16));
+                vst1q_u16(np.add(n), groups);
+                n += m.count_ones() as usize;
             }
         }
         n
     }
 
-    #[target_feature(enable = "neon,dotprod")]
-    pub unsafe fn layer1_neon_dot(x: &[u8], nnz: &[u16], w: &[i8], out: &mut [i32; L2]) {
-        let (xp, wp) = (x.as_ptr(), w.as_ptr());
-        let mut acc = [[vdupq_n_s32(0); 4]; 2];
-        for (t, &g) in nnz.iter().enumerate() {
-            // Inputs are at most 127, so they read the same as signed bytes.
-            let i = vreinterpretq_s8_u32(vld1q_dup_u32(xp.add(4 * g as usize) as *const u32));
-            let wg = wp.add(g as usize * 4 * L2);
-            let a = &mut acc[t & 1];
-            for q in 0..4 {
-                a[q] = vdotq_s32(a[q], vld1q_s8(wg.add(16 * q)), i);
+    /// One layer 1 kernel: `$dot(sums, weights, inputs)` adds the products of 16
+    /// weights with the group's 4 inputs (repeated) to 4 sums. Groups are taken
+    /// two at a time into separate sums, so one group's add does not wait on
+    /// the last, and all 8 sums stay in registers.
+    macro_rules! layer1_neon_fn {
+        ($name:ident, $feat:literal, $dot:expr) => {
+            #[target_feature(enable = $feat)]
+            pub unsafe fn $name(x: &[u8], nnz: &[u16], w: &[i8], out: &mut [i32; L2]) {
+                let (xp, wp) = (x.as_ptr(), w.as_ptr());
+                let dot = $dot;
+                // Inputs are at most 127, so they read the same as signed bytes.
+                let input = |g: u16| vreinterpretq_s8_u32(vld1q_dup_u32(xp.add(4 * g as usize) as *const u32));
+                let (mut a, mut b) = ([vdupq_n_s32(0); 4], [vdupq_n_s32(0); 4]);
+                let mut pairs = nnz.chunks_exact(2);
+                for p in &mut pairs {
+                    let (i0, i1) = (input(p[0]), input(p[1]));
+                    let (w0, w1) = (wp.add(p[0] as usize * 4 * L2), wp.add(p[1] as usize * 4 * L2));
+                    for q in 0..4 {
+                        a[q] = dot(a[q], vld1q_s8(w0.add(16 * q)), i0);
+                        b[q] = dot(b[q], vld1q_s8(w1.add(16 * q)), i1);
+                    }
+                }
+                if let [g] = pairs.remainder() {
+                    let (i0, w0) = (input(*g), wp.add(*g as usize * 4 * L2));
+                    for q in 0..4 {
+                        a[q] = dot(a[q], vld1q_s8(w0.add(16 * q)), i0);
+                    }
+                }
+                for q in 0..4 {
+                    vst1q_s32(out.as_mut_ptr().add(4 * q), vaddq_s32(a[q], b[q]));
+                }
+            }
+        };
+    }
+    layer1_neon_fn!(layer1_neon_dot, "neon,dotprod", |acc, w, i| vdotq_s32(acc, w, i));
+    // Without the dot product instructions: 16-bit products, added in pairs
+    // (at most 2 * 127 * 128, which fits), then pairs of those added to the sums.
+    layer1_neon_fn!(layer1_neon, "neon", |acc, w, i| {
+        let pairs = vpaddq_s16(vmull_s8(vget_low_s8(w), vget_low_s8(i)), vmull_high_s8(w, i));
+        vpadalq_s16(acc, pairs)
+    });
+
+    /// `tail_scalar`, four outputs at a time, adding in the same order. The
+    /// multiplies and adds are separate instructions (not fused), as there.
+    #[target_feature(enable = "neon")]
+    pub unsafe fn tail_neon(sums: &[i32; L2], mul: &[f32], b1: &[f32], w2: &[f32], b2: &[f32], w3: &[f32], b3: f32) -> f32 {
+        let (zero, one) = (vdupq_n_f32(0.0), vdupq_n_f32(1.0));
+        let clip_sq = |v: float32x4_t| {
+            let v = vminq_f32(vmaxq_f32(v, zero), one);
+            vmulq_f32(v, v)
+        };
+        let mut h1 = [0f32; L2];
+        for q in 0..L2 / 4 {
+            let s = vcvtq_f32_s32(vld1q_s32(sums.as_ptr().add(4 * q)));
+            let v = vaddq_f32(vmulq_f32(s, vld1q_f32(mul.as_ptr().add(4 * q))), vld1q_f32(b1.as_ptr().add(4 * q)));
+            vst1q_f32(h1.as_mut_ptr().add(4 * q), clip_sq(v));
+        }
+        // Layer 2: each input's row of 32 weights, times the input, added to
+        // the 32 running outputs in 8 registers.
+        let mut h2 = [zero; L3 / 4];
+        for (q, o) in h2.iter_mut().enumerate() {
+            *o = vmulq_n_f32(vld1q_f32(w2.as_ptr().add(4 * q)), h1[0]);
+        }
+        for j in 1..L2 {
+            for (q, o) in h2.iter_mut().enumerate() {
+                *o = vaddq_f32(*o, vmulq_n_f32(vld1q_f32(w2.as_ptr().add(j * L3 + 4 * q)), h1[j]));
             }
         }
-        for q in 0..4 {
-            vst1q_s32(out.as_mut_ptr().add(4 * q), vaddq_s32(acc[0][q], acc[1][q]));
+        for (q, o) in h2.iter_mut().enumerate() {
+            *o = clip_sq(vaddq_f32(*o, vld1q_f32(b2.as_ptr().add(4 * q))));
         }
+        // Layer 3: the scalar code's eight lanes are two registers here.
+        let term = |q: usize| vmulq_f32(h2[q], vld1q_f32(w3.as_ptr().add(4 * q)));
+        let (mut lo, mut hi) = (term(0), term(1));
+        for r in 1..L3 / 8 {
+            lo = vaddq_f32(lo, term(2 * r));
+            hi = vaddq_f32(hi, term(2 * r + 1));
+        }
+        let q = vaddq_f32(lo, hi);
+        let r = vadd_f32(vget_low_f32(q), vget_high_f32(q));
+        (vget_lane_f32::<0>(r) + vget_lane_f32::<1>(r)) + b3
     }
 }
 
@@ -909,6 +983,14 @@ mod tests {
                     layer1_scalar(&x0, &n0[..take], &w, &mut a);
                     layer1(&x0, &n0[..take], &w, &mut b);
                     assert_eq!(a, b, "hl {hl}, {take} groups");
+                    // The path for CPUs without the dot product instructions,
+                    // which `level()` never picks on a CPU that has them.
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        let mut c = [0; L2];
+                        unsafe { arm::layer1_neon(&x0, &n0[..take], &w, &mut c) };
+                        assert_eq!(a, c, "hl {hl}, {take} groups, neon");
+                    }
                 }
             }
         }
