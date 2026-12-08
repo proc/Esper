@@ -10,6 +10,8 @@ description = "Trains Esper's king-bucketed evaluation network with bullet"
 
 [dependencies]
 bulletformat = "1.8.0"
+# The parts under bullet's ready-made value trainer, for arch=threats.
+bullet_trainer = { git = "https://github.com/jw1912/bullet", rev = "d8a6bee", package = "bullet-trainer" }
 
 # The GPU backend follows the platform: Metal on macOS, CUDA (NVIDIA) elsewhere.
 # For an AMD GPU, change "cuda" to "rocm" below.

@@ -220,6 +220,30 @@ trainer/target/release/esper-trainer train data=shuffled.bin out=checkpoints sup
 `eval ... qat=1` gives the same rounded evaluation, which is closer to the
 engine's than the plain one.
 
+`buckets=16` (with `train`, `pack` and `eval`) uses 16 king buckets instead of
+10: every king square of the first two ranks has its own, and the rest of the
+board is split more finely. The engine reads the layout from the file.
+
+`arch=threats` (with `train`, `pack` and `eval`) adds threat inputs to the
+network: one input for each "this piece on this square attacks that piece on
+that square", 59,808 of them per perspective, the same ones the embedded
+Stockfish network uses (`src/threats.rs` numbers them; the engine finds them
+with the embedded network's code). The network sees attacks and defences
+directly instead of working them out from the pieces. It costs speed in both
+places: training runs at about a third of the pace, and the engine searches
+about 35% fewer nodes per second, because one move changes many threats. The
+file is about 87 MB with 16 buckets. `qat=1`, `stop=` and `reordernet` work on it
+as on the plain network:
+
+```bash
+trainer/target/release/esper-trainer train arch=threats buckets=16 binpack=data.binpack out=checkpoints superbatches=200
+trainer/target/release/esper-trainer pack arch=threats buckets=16 checkpoints/esper-200 threats.esprnet
+```
+
+Several binpack files are read one after another, not mixed, so a run sees one
+month at a time. `tools/interleave_binpacks.py OUT IN...` copies their chunks
+into one file in random order first.
+
 ### The Stockfish architecture, on your data
 
 ```bash

@@ -30,10 +30,15 @@
 //! there, which only needs the pieces that moved since.
 
 use crate::bitboard::popcount;
+use crate::nnue::{IdxList, MAX_THREATS, THREAT_DIMS, ThreatLuts, build_luts, gen_threats, threat_changes_inc};
 use crate::position::*;
 use crate::simd::{self, Level};
+use crate::threats;
 
 pub const MAGIC: &[u8; 8] = b"ESPRBKT1";
+/// The same file with threat inputs: `threats::COUNT` rows of HL i8 weights
+/// (scaled by Q0 like the feature weights) follow the feature biases.
+pub const MAGIC_THREATS: &[u8; 8] = b"ESPRBKT2";
 const L2: usize = 16;
 const L3: usize = 32;
 const OUTPUT_BUCKETS: usize = 8;
@@ -101,6 +106,10 @@ pub struct BucketNet {
     /// `768 * input_buckets` rows of `hl`.
     ft_w: FtWeights,
     ft_b: Vec<i16>,
+    /// Threat input weights, `threats::COUNT` rows of `hl`; empty for a network
+    /// without threat inputs.
+    thr_w: Vec<i8>,
+    luts: Box<ThreatLuts>,
     /// Layer 1 weights by group of four inputs: `[output bucket][group][L2][4]`,
     /// so each nonzero group adds one 64-byte block to the bucket's 16 sums.
     l1_g: Vec<i8>,
@@ -118,7 +127,7 @@ pub struct BucketNet {
 
 impl BucketNet {
     pub fn is_bucketed_file(data: &[u8]) -> bool {
-        data.len() >= 8 && &data[..8] == MAGIC
+        data.len() >= 8 && (&data[..8] == MAGIC || &data[..8] == MAGIC_THREATS)
     }
 
     pub fn from_bytes(data: &[u8]) -> Result<BucketNet, String> {
@@ -145,8 +154,10 @@ impl BucketNet {
             let file = sq % 8;
             *b = layout[(sq / 8) * 4 + if file < 4 { file } else { 7 - file }];
         }
+        let threat_rows = if &data[..8] == MAGIC_THREATS { threats::COUNT } else { 0 };
         let need = HEADER
             + 2 * (768 * ib * hl + hl)
+            + threat_rows * hl
             + ob * L2 * hl
             + 4 * (ob * L2 + ob * L2 + ob * L3 * L2 + ob * L3 + ob * L3 + ob);
         if data.len() < need {
@@ -162,6 +173,7 @@ impl BucketNet {
         let f32s = |s: &[u8]| s.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<_>>();
         let ft_w = FtWeights::from_bytes(take(2 * 768 * ib * hl));
         let ft_b = i16s(take(2 * hl));
+        let thr_w: Vec<i8> = take(threat_rows * hl).iter().map(|&b| b as i8).collect();
         let l1_w: Vec<i8> = take(ob * L2 * hl).iter().map(|&b| b as i8).collect();
         let mut l1_g = vec![0i8; ob * hl * L2];
         for b in 0..ob {
@@ -193,6 +205,8 @@ impl BucketNet {
             bucket,
             ft_w,
             ft_b,
+            thr_w,
+            luts: build_luts(),
             l1_g,
             l1_b,
             l1_mul: l1_step.iter().map(|s| s / product_scale).collect(),
@@ -205,8 +219,9 @@ impl BucketNet {
     }
 
     pub fn description(&self) -> String {
+        let threats = if self.thr_w.is_empty() { String::new() } else { format!(" + {} threats", threats::COUNT) };
         format!(
-            "bucketed network, (768x{} -> {})x2 -> {L2} -> {L3} -> 1, {OUTPUT_BUCKETS} output buckets",
+            "bucketed network, (768x{}{threats} -> {})x2 -> {L2} -> {L3} -> 1, {OUTPUT_BUCKETS} output buckets",
             self.input_buckets, self.hl
         )
     }
@@ -232,6 +247,59 @@ fn feature(persp: usize, key: usize, pc: u8, sq: usize) -> usize {
 #[inline(always)]
 fn apply(dst: &mut [i16], src: &[i16], net: &BucketNet, adds: &[usize], subs: &[usize]) {
     crate::small::apply(dst, src, &net.ft_w, adds, subs);
+}
+
+// ---------------------------------------------------------------------------
+// Threat inputs (see threats.rs for what they are and how they are numbered).
+//
+// They are the embedded network's threat inputs, so its code (nnue.rs) is used
+// to find them: every threat of a position, or the ones a move ends and starts,
+// each as one number on the real board that both perspectives turn into their
+// own input. threats.rs numbers them again on its own, for the trainer; the
+// tests here hold the two to the same answer.
+// ---------------------------------------------------------------------------
+
+const _: () = assert!(threats::COUNT == THREAT_DIMS);
+
+/// The inputs for `persp` (king key `key`) of the threats `list`, less the ones
+/// that do not count; returns how many.
+#[inline(always)]
+fn threat_rows(luts: &ThreatLuts, list: &[u32], persp: usize, key: usize, rows: &mut [usize; MAX_THREATS]) -> usize {
+    let orient = (56 * persp) ^ if key & 1 != 0 { 7 } else { 0 };
+    let mut n = 0;
+    for &t in list.iter().take(MAX_THREATS) {
+        let i = luts.threat_index(t, persp, orient) as usize;
+        rows[n] = i;
+        n += (i < THREAT_DIMS) as usize;
+    }
+    n
+}
+
+/// `acc += rows(adds) - rows(subs)` of the threat weights `w` (rows of
+/// `acc.len()` i8), in one pass.
+#[inline(always)]
+fn apply_threats(acc: &mut [i16], w: &[i8], adds: &[usize], subs: &[usize]) {
+    #[cfg(target_arch = "x86_64")]
+    match simd::level() {
+        Level::Avx512 | Level::Avx512Vnni => return unsafe { x86::threats_avx512(acc, w, adds, subs) },
+        Level::Avx2 | Level::Avx2Vnni => return unsafe { x86::threats_avx2(acc, w, adds, subs) },
+        _ => {}
+    }
+    apply_threats_scalar(acc, w, adds, subs)
+}
+
+fn apply_threats_scalar(acc: &mut [i16], w: &[i8], adds: &[usize], subs: &[usize]) {
+    let hl = acc.len();
+    for &r in adds {
+        for (a, &x) in acc.iter_mut().zip(&w[r * hl..(r + 1) * hl]) {
+            *a += x as i16;
+        }
+    }
+    for &r in subs {
+        for (a, &x) in acc.iter_mut().zip(&w[r * hl..(r + 1) * hl]) {
+            *a -= x as i16;
+        }
+    }
 }
 
 /// For each 8-bit mask, the positions of its set bits, in order.
@@ -396,6 +464,46 @@ fn tail_scalar(sums: &[i32; L2], mul: &[f32], b1: &[f32], w2: &[f32], b2: &[f32]
 mod x86 {
     use super::{L2, L3, push_nnz};
     use std::arch::x86_64::*;
+
+    #[target_feature(enable = "avx512f,avx512bw")]
+    pub unsafe fn threats_avx512(acc: &mut [i16], w: &[i8], adds: &[usize], subs: &[usize]) {
+        unsafe {
+            let hl = acc.len();
+            debug_assert!(adds.iter().chain(subs).all(|&r| (r + 1) * hl <= w.len()));
+            let row = |r: usize, at: usize| _mm512_cvtepi8_epi16(_mm256_loadu_si256(w.as_ptr().add(r * hl + at) as *const _));
+            for at in (0..hl).step_by(32) {
+                let p = acc.as_mut_ptr().add(at);
+                let mut v = _mm512_loadu_si512(p as *const _);
+                for &r in adds {
+                    v = _mm512_add_epi16(v, row(r, at));
+                }
+                for &r in subs {
+                    v = _mm512_sub_epi16(v, row(r, at));
+                }
+                _mm512_storeu_si512(p as *mut _, v);
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn threats_avx2(acc: &mut [i16], w: &[i8], adds: &[usize], subs: &[usize]) {
+        unsafe {
+            let hl = acc.len();
+            debug_assert!(adds.iter().chain(subs).all(|&r| (r + 1) * hl <= w.len()));
+            let row = |r: usize, at: usize| _mm256_cvtepi8_epi16(_mm_loadu_si128(w.as_ptr().add(r * hl + at) as *const _));
+            for at in (0..hl).step_by(16) {
+                let p = acc.as_mut_ptr().add(at);
+                let mut v = _mm256_loadu_si256(p as *const _);
+                for &r in adds {
+                    v = _mm256_add_epi16(v, row(r, at));
+                }
+                for &r in subs {
+                    v = _mm256_sub_epi16(v, row(r, at));
+                }
+                _mm256_storeu_si256(p as *mut _, v);
+            }
+        }
+    }
 
     /// `(a * b) >> 9` for `a`, `b` in 0..=255: `a << 7` still fits an i16, and
     /// the high half of its product with `b` is the shifted product, exactly.
@@ -880,6 +988,11 @@ pub struct BucketState {
     nnz: Vec<u16>,
     #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
     bits: Vec<u64>,
+    /// The threats the last move stepped over ended and started, and the keys
+    /// of the two positions they are for.
+    thr_added: Vec<u32>,
+    thr_removed: Vec<u32>,
+    thr_keys: [u64; 2],
 }
 
 impl BucketState {
@@ -899,6 +1012,9 @@ impl BucketState {
             // Room for a full group of 8 written past the last nonzero input.
             nnz: vec![0; net.hl / 4 + 8],
             bits: vec![0; (net.hl / 4).div_ceil(64)],
+            thr_added: Vec::with_capacity(MAX_THREATS),
+            thr_removed: Vec::with_capacity(MAX_THREATS),
+            thr_keys: [0; 2],
         }
     }
 
@@ -945,6 +1061,13 @@ impl BucketState {
         let at = (ply * 2 + persp) * hl;
         let dst = &mut self.acc[at..at + hl];
         crate::small::apply_refresh(dst, &mut e.acc, &net.ft_w, &adds[..na], &subs[..ns]);
+        // The cache holds the piece inputs alone; the threats are added whole.
+        if !net.thr_w.is_empty() {
+            let (mut list, mut rows) = ([0u32; MAX_THREATS], [0usize; MAX_THREATS]);
+            let n = gen_threats(pos, &mut list);
+            let n = threat_rows(&net.luts, &list[..n], persp, key, &mut rows);
+            apply_threats(dst, &net.thr_w, &rows[..n], &[]);
+        }
         self.key[ply][persp] = key;
         self.ok[ply][persp] = true;
     }
@@ -988,7 +1111,30 @@ impl BucketState {
             crate::small::prefetch_row_head(unsafe { tp.add(f * hl) });
         }
         apply(dst, prev, net, &adds[..na], &subs[..ns]);
+        if !net.thr_w.is_empty() {
+            self.step_threats(net, p0, p1, j, persp, key);
+        }
         self.ok[j][persp] = true;
+    }
+
+    /// The threat inputs' part of a step: the accumulator of `persp` at ply `j`
+    /// already has the piece inputs of `p1`, and the threats of `p0`.
+    fn step_threats(&mut self, net: &BucketNet, p0: &Position, p1: &Position, j: usize, persp: usize, key: usize) {
+        // Both perspectives use the same lists: found once per move.
+        if self.thr_keys != [p0.key, p1.key] {
+            let (mut added, mut removed) = (IdxList::<MAX_THREATS>::new(), IdxList::<MAX_THREATS>::new());
+            threat_changes_inc(p0, p1, &mut added, &mut removed);
+            self.thr_added.clear();
+            self.thr_added.extend_from_slice(added.as_slice());
+            self.thr_removed.clear();
+            self.thr_removed.extend_from_slice(removed.as_slice());
+            self.thr_keys = [p0.key, p1.key];
+        }
+        let (mut rows_a, mut rows_s) = ([0usize; MAX_THREATS], [0usize; MAX_THREATS]);
+        let na = threat_rows(&net.luts, &self.thr_added, persp, key, &mut rows_a);
+        let ns = threat_rows(&net.luts, &self.thr_removed, persp, key, &mut rows_s);
+        let at = (j * 2 + persp) * self.hl;
+        apply_threats(&mut self.acc[at..at + self.hl], &net.thr_w, &rows_a[..na], &rows_s[..ns]);
     }
 
     /// Ensure `self.acc[ply][persp]` is up to date. If a king move changed
@@ -1076,6 +1222,10 @@ impl BucketState {
                         let dst = &mut hi[persp * hl..(persp + 1) * hl];
                         apply(dst, prev, net, &adds[persp][..na[persp]], &subs[persp][..ns[persp]]);
                     }
+                }
+                if changed != 0 && !net.thr_w.is_empty() {
+                    self.step_threats(net, p0, p1, ply, 0, k0);
+                    self.step_threats(net, p0, p1, ply, 1, k1);
                 }
                 self.ok[ply] = [true, true];
             } else {
@@ -1232,7 +1382,8 @@ pub fn reorder(data: &[u8], positions: &[Position]) -> Result<Reordered, String>
     let old = |n: usize| if n < half { order[n] } else { half + order[n - half] };
     let mut file = data.to_vec();
     let mut at = HEADER;
-    for (rows, size) in [(768 * net.input_buckets + 1, 2), (OUTPUT_BUCKETS * L2, 1)] {
+    let threat_rows = net.thr_w.len() / hl;
+    for (rows, size) in [(768 * net.input_buckets + 1, 2), (threat_rows, 1), (OUTPUT_BUCKETS * L2, 1)] {
         for _ in 0..rows {
             for n in 0..hl {
                 let from = at + old(n) * size;
@@ -1298,6 +1449,10 @@ mod tests {
 
     /// A network with pseudo-random weights, in file form.
     fn random_net(hl: usize) -> Vec<u8> {
+        random_net_of(hl, false)
+    }
+
+    fn random_net_of(hl: usize, with_threats: bool) -> Vec<u8> {
         let mut seed = 0x2545_F491_4F6C_DD1Du64;
         let mut rnd = move |range: i32| {
             seed ^= seed << 13;
@@ -1306,7 +1461,7 @@ mod tests {
             ((seed >> 20) as i32).rem_euclid(2 * range + 1) - range
         };
         let ib = 10;
-        let mut d = MAGIC.to_vec();
+        let mut d = if with_threats { MAGIC_THREATS.to_vec() } else { MAGIC.to_vec() };
         for v in [hl, L2, L3, OUTPUT_BUCKETS, ib, 255, 400] {
             d.extend((v as u32).to_le_bytes());
         }
@@ -1316,6 +1471,11 @@ mod tests {
         }
         for _ in 0..hl {
             d.extend((rnd(40) as i16 + 120).to_le_bytes());
+        }
+        if with_threats {
+            for _ in 0..threats::COUNT * hl {
+                d.push(rnd(12) as i8 as u8);
+            }
         }
         for _ in 0..OUTPUT_BUCKETS * L2 * hl {
             d.push(rnd(60) as i8 as u8);
@@ -1362,6 +1522,123 @@ mod tests {
             }
         }
         assert!(values.len() > 100, "evaluations should vary");
+    }
+
+    /// The accumulator of one perspective computed the plain way: every piece
+    /// input and every threat input of the position, from threats.rs's own
+    /// enumeration, which shares nothing with the engine's move-by-move lists.
+    fn plain_accumulator(net: &BucketNet, pos: &Position, persp: usize) -> Vec<i16> {
+        let key = net.king_key(pos, persp);
+        let orient = (56 * persp) ^ if key & 1 != 0 { 7 } else { 0 };
+        let mut acc = net.ft_b.clone();
+        let mut board = [0u8; 64];
+        for sq in 0..64 {
+            let pc = pos.board[sq];
+            if pc != 0 {
+                let row = feature(persp, key, pc, sq);
+                for (a, w) in acc.iter_mut().zip(&net.ft_w[row * net.hl..]) {
+                    *a += w;
+                }
+                board[sq ^ orient] = (1 + (piece_color(pc) ^ persp) * 6 + piece_type(pc) - 1) as u8;
+            }
+        }
+        threats::for_each(&board, |row| {
+            for (a, &w) in acc.iter_mut().zip(&net.thr_w[row * net.hl..]) {
+                *a += w as i16;
+            }
+        });
+        acc
+    }
+
+    #[test]
+    fn threat_inputs_follow_the_moves() {
+        crate::bitboard::init();
+        let net = BucketNet::from_bytes(&random_net_of(64, true)).unwrap();
+        assert!(net.description().contains("threats"));
+        let mut inc = BucketState::new(&net, 300);
+        let mut seed = 0xD1B5_4A32_D192_ED03u64;
+        let (mut checked, mut values) = (0, std::collections::HashSet::new());
+        for _ in 0..40 {
+            let mut stack = vec![Position::startpos()];
+            inc.reset();
+            for ply in 0..250 {
+                let moves = legal_moves(&stack[ply]);
+                if moves.is_empty() {
+                    break;
+                }
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                stack.push(stack[ply].make(moves[(seed % moves.len() as u64) as usize]));
+                inc.push(ply + 1);
+                if seed & 0x300 != 0 {
+                    values.insert(inc.evaluate(&net, &stack, ply + 1));
+                    for persp in 0..2 {
+                        let at = ((ply + 1) * 2 + persp) * net.hl;
+                        assert_eq!(
+                            inc.acc[at..at + net.hl],
+                            plain_accumulator(&net, &stack[ply + 1], persp)[..],
+                            "{} perspective {persp}",
+                            stack[ply + 1].to_fen()
+                        );
+                    }
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 2000 && values.len() > 1000, "{checked} positions, {} values", values.len());
+    }
+
+    #[test]
+    fn threat_kernels_match_scalar() {
+        let hl = 192;
+        let mut seed = 0x1234_5678_9ABC_DEF1u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 24) as i64
+        };
+        let w: Vec<i8> = (0..40 * hl).map(|_| (rnd() % 128) as i8).collect();
+        let start: Vec<i16> = (0..hl).map(|_| (rnd() % 2000) as i16).collect();
+        let adds: Vec<usize> = (0..17).map(|_| (rnd() % 40) as usize).collect();
+        let subs: Vec<usize> = (0..9).map(|_| (rnd() % 40) as usize).collect();
+        let mut want = start.clone();
+        apply_threats_scalar(&mut want, &w, &adds, &subs);
+        assert_ne!(want, start);
+        let mut got = start.clone();
+        apply_threats(&mut got, &w, &adds, &subs);
+        assert_eq!(got, want);
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            let mut got = start.clone();
+            unsafe { x86::threats_avx2(&mut got, &w, &adds, &subs) };
+            assert_eq!(got, want);
+        }
+    }
+
+    #[test]
+    fn reordering_keeps_a_threat_network() {
+        crate::bitboard::init();
+        let data = random_net_of(64, true);
+        let mut positions = Vec::new();
+        let mut seed = 0xA5A5_5A5A_1234_4321u64;
+        let mut pos = Position::startpos();
+        for _ in 0..300 {
+            let moves = legal_moves(&pos);
+            if moves.is_empty() {
+                pos = Position::startpos();
+                continue;
+            }
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            pos = pos.make(moves[(seed % moves.len() as u64) as usize]);
+            positions.push(pos.clone());
+        }
+        let r = reorder(&data, &positions).unwrap();
+        assert_eq!(r.file.len(), data.len());
+        assert_ne!(r.file, data);
     }
 
     #[test]

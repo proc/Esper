@@ -37,6 +37,10 @@ mod small;
 mod bucketed;
 mod strength;
 mod tb;
+// The engine reads threats through nnue.rs; the numbering here is the
+// trainer's, kept in step by the tests.
+#[cfg_attr(not(test), allow(dead_code))]
+mod threats;
 mod tune;
 mod tt;
 mod uci;

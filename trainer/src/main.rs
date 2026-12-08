@@ -38,11 +38,17 @@ use bullet::{
     },
 };
 use bulletformat::ChessBoard;
+
+mod threat_net;
+#[path = "../../src/threats.rs"]
+mod threats;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::time::Instant;
 
 const MAGIC: &[u8; 8] = b"ESPRBKT1";
+/// With threat inputs: their weights follow the feature biases.
+const MAGIC_THREATS: &[u8; 8] = b"ESPRBKT2";
 const L2: usize = 16;
 const L3: usize = 32;
 const OUTPUT_BUCKETS: usize = 8;
@@ -68,7 +74,29 @@ const BUCKET_LAYOUT: [usize; 32] = [
     9, 9, 9, 9,
     9, 9, 9, 9,
 ];
-const INPUT_BUCKETS: usize = get_num_buckets(&BUCKET_LAYOUT);
+
+/// A finer layout, `buckets=16`: every square of the first two ranks, then
+/// coarser toward the far side.
+#[rustfmt::skip]
+const BUCKET_LAYOUT_16: [usize; 32] = [
+     0,  1,  2,  3,
+     4,  5,  6,  7,
+     8,  9, 10, 11,
+     8,  9, 10, 11,
+    12, 12, 13, 13,
+    12, 12, 13, 13,
+    14, 14, 15, 15,
+    14, 14, 15, 15,
+];
+
+/// `buckets=10` (the default) or `buckets=16`: the king bucket layout.
+fn layout(kv: &HashMap<String, String>) -> Result<[usize; 32], String> {
+    match kv.get("buckets").map(String::as_str) {
+        None | Some("10") => Ok(BUCKET_LAYOUT),
+        Some("16") => Ok(BUCKET_LAYOUT_16),
+        Some(b) => Err(format!("unknown buckets={b}: 10 or 16")),
+    }
+}
 
 /// Byte value of a pairwise product of 1.0: the engine computes `(a * b) >> 9`
 /// from clipped activations `a`, `b` in 0..=Q0 (src/bucketed.rs, PRODUCT_SHIFT).
@@ -81,22 +109,24 @@ const PRODUCT_SCALE: f32 = (Q0 as f32 * Q0 as f32) / 512.0;
 /// Layer 1's i8 rows are not simulated: `pack` gives each row its own step,
 /// and bullet's fake quantisation takes one scale per tensor.
 macro_rules! make_trainer {
-    ($hl:expr) => {
-        make_trainer!($hl, false)
+    ($hl:expr, $layout:expr) => {
+        make_trainer!($hl, $layout, false)
     };
-    ($hl:expr, $qat:expr) => {{
+    ($hl:expr, $layout:expr, $qat:expr) => {{
         let hl: usize = $hl;
+        let layout: [usize; 32] = $layout;
+        let ib: usize = get_num_buckets(&layout);
         let qat: bool = $qat;
         let mut trainer = ValueTrainerBuilder::default()
             .dual_perspective()
             .optimiser(AdamW)
-            .inputs(ChessBucketsMirrored::new(BUCKET_LAYOUT))
+            .inputs(ChessBucketsMirrored::new(layout))
             .output_buckets(MaterialCount::<OUTPUT_BUCKETS>)
             .save_format(&[
                 // Factoriser folded into every bucket: one row of `hl` per feature.
                 SavedFormat::id("l0w")
-                    .transform(|store, weights| {
-                        let f = store.get("l0f").values.f32().repeat(INPUT_BUCKETS);
+                    .transform(move |store, weights| {
+                        let f = store.get("l0f").values.f32().repeat(ib);
                         weights.into_iter().zip(f).map(|(a, b)| a + b).collect()
                     })
                     .round()
@@ -113,9 +143,9 @@ macro_rules! make_trainer {
             .loss_fn(|output, target| output.sigmoid().squared_error(target))
             .build(|builder, stm_inputs, ntm_inputs, output_buckets| {
                 let l0f = builder.new_weights("l0f", Shape::new(hl, 768), InitSettings::Zeroed);
-                let mut l0 = builder.new_affine("l0", 768 * INPUT_BUCKETS, hl);
+                let mut l0 = builder.new_affine("l0", 768 * ib, hl);
                 l0.init_with_effective_input_size(32);
-                l0.weights = l0.weights + l0f.repeat(INPUT_BUCKETS);
+                l0.weights = l0.weights + l0f.repeat(ib);
                 if qat {
                     l0.weights = l0.weights.faux_quantise(Q0 as f32, true);
                     l0.bias = l0.bias.faux_quantise(Q0 as f32, true);
@@ -180,15 +210,16 @@ macro_rules! make_small_trainer {
 /// `arch=bucketed` (the default) or `arch=small`, and its default width.
 fn arch(kv: &HashMap<String, String>) -> Result<(bool, usize), String> {
     let small = match kv.get("arch").map(String::as_str) {
-        None | Some("bucketed") => false,
+        None | Some("bucketed") | Some("threats") => false,
         Some("small") => true,
-        Some(a) => return Err(format!("unknown arch={a}: bucketed or small")),
+        Some(a) => return Err(format!("unknown arch={a}: bucketed, threats or small")),
     };
     let hl = get(kv, "hidden", if small { 256 } else { 1024 })?;
     Ok((small, hl))
 }
 
-/// `qat=1` (or `true`): quantisation-aware training of the bucketed network.
+/// `qat=1` (or `true`): quantisation-aware training of the bucketed network,
+/// with or without threat inputs.
 fn qat(kv: &HashMap<String, String>, small: bool) -> Result<bool, String> {
     let on = match kv.get("qat").map(String::as_str) {
         None | Some("0") | Some("false") => false,
@@ -199,6 +230,11 @@ fn qat(kv: &HashMap<String, String>, small: bool) -> Result<bool, String> {
         return Err("qat is for the bucketed network, not arch=small".into());
     }
     Ok(on)
+}
+
+/// `arch=threats`: the bucketed network with threat inputs (threat_net.rs).
+fn with_threats(kv: &HashMap<String, String>) -> bool {
+    kv.get("arch").is_some_and(|a| a == "threats")
 }
 
 fn main() {
@@ -230,6 +266,8 @@ const USAGE: &str = "usage:
   esper-trainer eval CHECKPOINT [hidden=1024] [qat=1] FEN...   (bullet's own float evaluation,
                       centipawns; qat=1 with the engine's rounding simulated)
 
+  arch=threats with train, pack or eval: the bucketed network with threat inputs
+  buckets=16 with train, pack or eval: 16 king buckets instead of 10
   arch=small with train, pack or eval: the small network instead (768 -> hidden, default 256, x2 -> 1)";
 
 /// Splits `key=value` arguments from plain ones.
@@ -413,6 +451,7 @@ fn train(args: &[String]) -> Result<(), String> {
     let batches: usize = get(&kv, "batches", 6104)?;
     let (small, hl) = arch(&kv)?;
     let qat = qat(&kv, small)?;
+    let layout = layout(&kv)?;
     let initial_lr: f32 = get(&kv, "lr", 0.001)?;
     let final_lr: f32 = get(&kv, "final-lr", initial_lr * 0.3f32.powi(5))?;
     let wdl: f32 = get(&kv, "wdl", 0.75)?;
@@ -445,14 +484,33 @@ fn train(args: &[String]) -> Result<(), String> {
     macro_rules! run {
         ($loader:expr) => {{
             let loader = $loader;
-            if small {
+            if with_threats(&kv) {
+                let cfg = threat_net::Config {
+                    hl,
+                    layout,
+                    out: out.clone(),
+                    resume: kv.get("resume").cloned(),
+                    start,
+                    stop,
+                    qat,
+                    superbatches,
+                    batches,
+                    lr: initial_lr,
+                    final_lr,
+                    wdl,
+                    eval_scale: SCALE as f32 * units_per_cp,
+                    threads,
+                    save_rate,
+                };
+                threat_net::run(&cfg, loader)?;
+            } else if small {
                 let mut trainer = make_small_trainer!(hl);
                 if let Some(ckpt) = kv.get("resume") {
                     trainer.load_from_checkpoint(ckpt);
                 }
                 trainer.run(&schedule, &settings, &loader);
             } else {
-                let mut trainer = make_trainer!(hl, qat);
+                let mut trainer = make_trainer!(hl, layout, qat);
                 if let Some(ckpt) = kv.get("resume") {
                     trainer.load_from_checkpoint(ckpt);
                 }
@@ -499,18 +557,21 @@ fn pack(args: &[String]) -> Result<(), String> {
     if small {
         return pack_small(&body, &q, hl, out);
     }
-    let ft = 2 * 768 * INPUT_BUCKETS * hl + 2 * hl;
+    let layout = layout(&kv)?;
+    let ib = get_num_buckets(&layout);
+    let threat_bytes = if with_threats(&kv) { threats::COUNT * hl } else { 0 };
+    let ft = 2 * 768 * ib * hl + 2 * hl + threat_bytes;
     let rows = OUTPUT_BUCKETS * L2;
     let rest = 4 * (rows + OUTPUT_BUCKETS * L3 * L2 + OUTPUT_BUCKETS * L3 + OUTPUT_BUCKETS * L3 + OUTPUT_BUCKETS);
     let need = ft + 4 * rows * hl + rest;
     if body.len() < need {
-        return Err(format!("{q}: {} bytes, a hidden={hl} network needs {need}; wrong hidden=?", body.len()));
+        return Err(format!("{q}: {} bytes, a hidden={hl} network needs {need}; wrong hidden= or buckets=?", body.len()));
     }
-    let mut d = MAGIC.to_vec();
-    for v in [hl, L2, L3, OUTPUT_BUCKETS, INPUT_BUCKETS, Q0 as usize, SCALE as usize] {
+    let mut d = if threat_bytes > 0 { MAGIC_THREATS.to_vec() } else { MAGIC.to_vec() };
+    for v in [hl, L2, L3, OUTPUT_BUCKETS, ib, Q0 as usize, SCALE as usize] {
         d.extend((v as u32).to_le_bytes());
     }
-    d.extend(BUCKET_LAYOUT.iter().map(|&b| b as u8));
+    d.extend(layout.iter().map(|&b| b as u8));
     d.extend(&body[..ft]);
     // Layer 1: each row as i8 with its own step, then the steps.
     let l1: Vec<f32> =
@@ -561,13 +622,16 @@ fn eval(args: &[String]) -> Result<(), String> {
     let Some((ckpt, fens)) = rest.split_first() else { return Err(USAGE.to_string()) };
     let (small, hl) = arch(&kv)?;
     let qat = qat(&kv, small)?;
+    let layout = layout(&kv)?;
     let weights = format!("{ckpt}/optimiser_state/weights.bin");
-    let evals: Vec<f32> = if small {
+    let evals: Vec<f32> = if with_threats(&kv) {
+        threat_net::eval(ckpt, hl, layout, qat, fens)?.iter().map(|v| v / SCALE as f32).collect()
+    } else if small {
         let mut trainer = make_small_trainer!(hl);
         trainer.optimiser.load_weights_from_file(&weights).map_err(|e| format!("{e:?}"))?;
         fens.iter().map(|fen| trainer.eval(&format!("{fen} | 0 | 0.5"))).collect()
     } else {
-        let mut trainer = make_trainer!(hl, qat);
+        let mut trainer = make_trainer!(hl, layout, qat);
         trainer.optimiser.load_weights_from_file(&weights).map_err(|e| format!("{e:?}"))?;
         fens.iter().map(|fen| trainer.eval(&format!("{fen} | 0 | 0.5"))).collect()
     };

@@ -25,14 +25,14 @@ use std::sync::Arc;
 pub const L1: usize = 1024;
 const L2: usize = 32;
 const L3: usize = 32;
-const THREAT_DIMS: usize = 59808;
+pub(crate) const THREAT_DIMS: usize = 59808;
 const PAIR_DIMS: usize = 96 * 95 / 2;
 const PSQ_BLOCK_DIMS: usize = 32 * 704;
 const PSQ_DIMS: usize = 3 * PSQ_BLOCK_DIMS;
 const RAW_STACKS: usize = 192;
 const VERSION: u32 = 0x6A44_8AFA;
 const STACK_TABLE_HASH: u32 = 0x5A7A_B1E5;
-const MAX_THREATS: usize = 256;
+pub(crate) const MAX_THREATS: usize = 256;
 
 pub const DEFAULT_NET_NAME: &str = "nn-cffaa7088d7d.nnue";
 
@@ -58,7 +58,7 @@ struct LayerStack {
     b2: i32,
 }
 
-struct ThreatLuts {
+pub(crate) struct ThreatLuts {
     /// `[attacker][attacked][from < to]`
     lut1: [[[u32; 2]; 16]; 16],
     /// `[piece type][from][to]`
@@ -129,7 +129,7 @@ impl Reader<'_> {
     }
 }
 
-fn build_luts() -> Box<ThreatLuts> {
+pub(crate) fn build_luts() -> Box<ThreatLuts> {
     let t = tables();
     let mut l = Box::new(ThreatLuts { lut1: [[[0; 2]; 16]; 16], lut2: [[[0; 64]; 64]; 7], pair_bb: [0; 64] });
     let pseudo = |pt: usize, sq: usize| match pt {
@@ -492,13 +492,13 @@ fn psq_piece_offset(persp: usize, color: usize, pt: usize) -> usize {
     }
 }
 
-struct IdxList<const N: usize> {
+pub(crate) struct IdxList<const N: usize> {
     v: [std::mem::MaybeUninit<u32>; N],
     n: usize,
 }
 impl<const N: usize> IdxList<N> {
     #[inline(always)]
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         IdxList { v: [std::mem::MaybeUninit::uninit(); N], n: 0 }
     }
     #[inline(always)]
@@ -523,7 +523,7 @@ impl<const N: usize> IdxList<N> {
         self.v[i].write(last);
     }
     #[inline(always)]
-    fn as_slice(&self) -> &[u32] {
+    pub(crate) fn as_slice(&self) -> &[u32] {
         // SAFETY: the first `n` elements have been written.
         unsafe { std::slice::from_raw_parts(self.v.as_ptr() as *const u32, self.n) }
     }
@@ -815,7 +815,7 @@ fn gen_threats_masked(pos: &Position, mask: u64, out: &mut [u32; MAX_THREATS]) -
     n
 }
 
-fn gen_threats(pos: &Position, out: &mut [u32; MAX_THREATS]) -> usize {
+pub(crate) fn gen_threats(pos: &Position, out: &mut [u32; MAX_THREATS]) -> usize {
     gen_threats_masked(pos, !0u64, out)
 }
 
@@ -989,7 +989,7 @@ fn piece_threats<V: ThreatView, const XRAY: bool>(
 /// lists; the accumulator arithmetic is linear, so that is harmless.
 #[cold]
 #[inline(never)]
-fn threat_changes_inc<const N: usize>(p0: &Position, p1: &Position, added_list: &mut IdxList<N>, removed_list: &mut IdxList<N>) {
+pub(crate) fn threat_changes_inc<const N: usize>(p0: &Position, p1: &Position, added_list: &mut IdxList<N>, removed_list: &mut IdxList<N>) {
     let (mut added_cur, mut removed_cur) = (added_list.cur(), removed_list.cur());
     let (added, removed) = (&mut added_cur, &mut removed_cur);
     let mut changed = (p0.by_color[0] ^ p1.by_color[0]) | (p0.by_color[1] ^ p1.by_color[1]);
@@ -1070,7 +1070,7 @@ fn cancel_duplicates<const N: usize>(added: &mut IdxList<N>, removed: &mut IdxLi
 
 impl ThreatLuts {
     #[inline(always)]
-    fn threat_index(&self, t: u32, persp: usize, orient: usize) -> u32 {
+    pub(crate) fn threat_index(&self, t: u32, persp: usize, orient: usize) -> u32 {
         let from = ((t >> 14) & 63) as usize ^ orient;
         let to = ((t >> 8) & 63) as usize ^ orient;
         let attacker = ((t >> 4) & 15) as usize;
