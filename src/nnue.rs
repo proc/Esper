@@ -502,7 +502,7 @@ impl<const N: usize> IdxList<N> {
         IdxList { v: [std::mem::MaybeUninit::uninit(); N], n: 0 }
     }
     #[inline(always)]
-    fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.n = 0;
     }
     #[inline(always)]
@@ -539,7 +539,7 @@ impl<const N: usize> IdxList16<N> {
         IdxList16 { v: [std::mem::MaybeUninit::uninit(); N], n: 0 }
     }
     #[inline(always)]
-    fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.n = 0;
     }
     #[inline(always)]

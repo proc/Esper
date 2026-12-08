@@ -300,21 +300,23 @@ const _: () = assert!(threats::COUNT == THREAT_DIMS);
 /// The inputs for `persp` (king key `key`) of the threats `list`, less the ones
 /// that do not count; returns how many.
 #[inline(always)]
-fn threat_rows(luts: &ThreatLuts, list: &[u32], persp: usize, key: usize, rows: &mut [usize; MAX_THREATS]) -> usize {
+fn threat_rows(luts: &ThreatLuts, list: &[u32], persp: usize, key: usize, rows: &mut [u16; MAX_THREATS]) -> usize {
     let orient = (56 * persp) ^ if key & 1 != 0 { 7 } else { 0 };
     let mut n = 0;
     for &t in list.iter().take(MAX_THREATS) {
         let i = luts.threat_index(t, persp, orient) as usize;
-        rows[n] = i;
+        // SAFETY: `n < MAX_THREATS` because we take at most `MAX_THREATS` items.
+        unsafe { *rows.get_unchecked_mut(n) = i as u16 };
         n += (i < THREAT_DIMS) as usize;
     }
     n
 }
 
 /// The threat rows one step adds and removes for one perspective.
+/// Stored as `u16` (`THREAT_DIMS = 59,808 < 65,536`) to keep the working set 4x smaller.
 struct ThreatStep {
-    a: [usize; MAX_THREATS],
-    s: [usize; MAX_THREATS],
+    a: [u16; MAX_THREATS],
+    s: [u16; MAX_THREATS],
     na: usize,
     ns: usize,
 }
@@ -324,47 +326,138 @@ impl ThreatStep {
         ThreatStep { a: [0; MAX_THREATS], s: [0; MAX_THREATS], na: 0, ns: 0 }
     }
     #[inline(always)]
-    fn adds(&self) -> &[usize] {
+    fn adds(&self) -> &[u16] {
         &self.a[..self.na]
     }
     #[inline(always)]
-    fn subs(&self) -> &[usize] {
+    fn subs(&self) -> &[u16] {
         &self.s[..self.ns]
     }
 }
 
-/// Ask for the start of a threat row from memory before it is needed; the
-/// processor follows the rest of the row by itself once it is being read.
+/// Prefetch one 128-byte tile of a threat weight row into L1d (1 Apple Silicon
+/// cache line, 2 cache lines on 64-byte CPUs). Remaining tiles are prefetched
+/// one tile ahead inside the SIMD kernels so bulk threat lists don't overflow LFBs.
 #[inline(always)]
-fn prefetch_threat_row(p: *const i8) {
+fn prefetch_threat_tile_l1(p: *const i8) {
+    #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
+    unsafe {
+        std::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) p, options(nostack, preserves_flags, readonly));
+    }
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    unsafe {
+        std::arch::asm!(
+            "prfm pldl1keep, [{p}]",
+            "prfm pldl1keep, [{p}, #64]",
+            p = in(reg) p,
+            options(nostack, preserves_flags, readonly),
+        );
+    }
     #[cfg(target_arch = "x86_64")]
     unsafe {
         use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-        for line in 0..4 {
-            _mm_prefetch::<_MM_HINT_T0>(p.wrapping_add(64 * line));
-        }
+        _mm_prefetch::<_MM_HINT_T0>(p);
+        _mm_prefetch::<_MM_HINT_T0>(p.wrapping_add(64));
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let _ = p;
+}
+
+/// Prefetch one 128-byte tile of a threat weight row into L2 (for bulk refreshes).
+#[inline(always)]
+fn prefetch_threat_tile_l2(p: *const i8) {
+    #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
+    unsafe {
+        std::arch::asm!("prfm pldl2keep, [{p}]", p = in(reg) p, options(nostack, preserves_flags, readonly));
+    }
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+    unsafe {
+        std::arch::asm!(
+            "prfm pldl2keep, [{p}]",
+            "prfm pldl2keep, [{p}, #64]",
+            p = in(reg) p,
+            options(nostack, preserves_flags, readonly),
+        );
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use std::arch::x86_64::{_MM_HINT_T1, _mm_prefetch};
+        _mm_prefetch::<_MM_HINT_T1>(p);
+        _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    let _ = p;
+}
+
+#[inline(always)]
+fn prefetch_threat_row(p: *const i8) {
+    prefetch_threat_tile_l1(p);
 }
 
 /// One step of an accumulator with threat inputs, in one pass:
 /// `dst = src + rows(adds) - rows(subs)` of the piece weights
 /// `+ rows(t_adds) - rows(t_subs)` of the threat weights.
 #[inline(always)]
-fn apply_step(dst: &mut [i16], src: &[i16], net: &BucketNet, adds: &[usize], subs: &[usize], t_adds: &[usize], t_subs: &[usize]) {
+fn apply_step(dst: &mut [i16], src: &[i16], net: &BucketNet, adds: &[usize], subs: &[usize], t_adds: &[u16], t_subs: &[u16]) {
     #[cfg(target_arch = "x86_64")]
     match simd::level() {
-        Level::Avx512 | Level::Avx512Vnni if dst.len().is_multiple_of(256) => {
+        Level::Avx512 | Level::Avx512Vnni if dst.len().is_multiple_of(512) => {
             return unsafe { x86::step_avx512(dst, src, &net.ft_w, adds, subs, &net.thr_w, t_adds, t_subs) };
         }
-        Level::Avx2 | Level::Avx2Vnni if dst.len().is_multiple_of(128) => {
+        Level::Avx2 | Level::Avx2Vnni | Level::Avx512 | Level::Avx512Vnni if dst.len().is_multiple_of(128) => {
             return unsafe { x86::step_avx2(dst, src, &net.ft_w, adds, subs, &net.thr_w, t_adds, t_subs) };
         }
         _ => {}
     }
+    #[cfg(target_arch = "aarch64")]
+    if matches!(simd::level(), Level::Neon | Level::NeonDot) && dst.len().is_multiple_of(128) {
+        return unsafe { arm::step_neon(dst, src, &net.ft_w, adds, subs, &net.thr_w, t_adds, t_subs) };
+    }
     apply(dst, src, net, adds, subs);
     apply_threats(dst, &net.thr_w, t_adds, t_subs);
+}
+
+/// Fused refresh pass: updates `thr` (`(if zero { 0 } else { thr }) + adds - subs`)
+/// and adds the updated `thr` into `dst` in one pass over memory.
+#[inline(always)]
+fn apply_threats_refresh(dst: &mut [i16], thr: &mut [i16], w: &[i8], adds: &[u16], subs: &[u16], zero: bool) {
+    #[cfg(target_arch = "x86_64")]
+    match simd::level() {
+        Level::Avx512 | Level::Avx512Vnni if dst.len().is_multiple_of(512) => {
+            return unsafe {
+                if zero {
+                    x86::threats_refresh_avx512::<true>(dst, thr, w, adds, subs)
+                } else {
+                    x86::threats_refresh_avx512::<false>(dst, thr, w, adds, subs)
+                }
+            };
+        }
+        Level::Avx2 | Level::Avx2Vnni | Level::Avx512 | Level::Avx512Vnni if dst.len().is_multiple_of(128) => {
+            return unsafe {
+                if zero {
+                    x86::threats_refresh_avx2::<true>(dst, thr, w, adds, subs)
+                } else {
+                    x86::threats_refresh_avx2::<false>(dst, thr, w, adds, subs)
+                }
+            };
+        }
+        _ => {}
+    }
+    #[cfg(target_arch = "aarch64")]
+    if matches!(simd::level(), Level::Neon | Level::NeonDot) && dst.len().is_multiple_of(128) {
+        return unsafe {
+            if zero {
+                arm::threats_refresh_neon::<true>(dst, thr, w, adds, subs)
+            } else {
+                arm::threats_refresh_neon::<false>(dst, thr, w, adds, subs)
+            }
+        };
+    }
+    if zero {
+        thr.fill(0);
+    }
+    apply_threats(thr, w, adds, subs);
+    add_acc(dst, thr);
 }
 
 /// `acc += other`.
@@ -376,6 +469,10 @@ fn add_acc(acc: &mut [i16], other: &[i16]) {
         Level::Avx2 | Level::Avx2Vnni => return unsafe { x86::add_acc_avx2(acc, other) },
         _ => {}
     }
+    #[cfg(target_arch = "aarch64")]
+    if matches!(simd::level(), Level::Neon | Level::NeonDot) && acc.len().is_multiple_of(8) {
+        return unsafe { arm::add_acc_neon(acc, other) };
+    }
     for (a, &x) in acc.iter_mut().zip(other) {
         *a += x;
     }
@@ -384,24 +481,30 @@ fn add_acc(acc: &mut [i16], other: &[i16]) {
 /// `acc += rows(adds) - rows(subs)` of the threat weights `w` (rows of
 /// `acc.len()` i8), in one pass.
 #[inline(always)]
-fn apply_threats(acc: &mut [i16], w: &[i8], adds: &[usize], subs: &[usize]) {
+fn apply_threats(acc: &mut [i16], w: &[i8], adds: &[u16], subs: &[u16]) {
     #[cfg(target_arch = "x86_64")]
     match simd::level() {
         Level::Avx512 | Level::Avx512Vnni => return unsafe { x86::threats_avx512(acc, w, adds, subs) },
         Level::Avx2 | Level::Avx2Vnni => return unsafe { x86::threats_avx2(acc, w, adds, subs) },
         _ => {}
     }
+    #[cfg(target_arch = "aarch64")]
+    if matches!(simd::level(), Level::Neon | Level::NeonDot) && acc.len().is_multiple_of(128) {
+        return unsafe { arm::threats_neon(acc, w, adds, subs) };
+    }
     apply_threats_scalar(acc, w, adds, subs)
 }
 
-fn apply_threats_scalar(acc: &mut [i16], w: &[i8], adds: &[usize], subs: &[usize]) {
+fn apply_threats_scalar(acc: &mut [i16], w: &[i8], adds: &[u16], subs: &[u16]) {
     let hl = acc.len();
     for &r in adds {
+        let r = r as usize;
         for (a, &x) in acc.iter_mut().zip(&w[r * hl..(r + 1) * hl]) {
             *a += x as i16;
         }
     }
     for &r in subs {
+        let r = r as usize;
         for (a, &x) in acc.iter_mut().zip(&w[r * hl..(r + 1) * hl]) {
             *a -= x as i16;
         }
@@ -568,48 +671,137 @@ fn tail_scalar(sums: &[i32; L2], mul: &[f32], b1: &[f32], w2: &[f32], b2: &[f32]
 
 #[cfg(target_arch = "x86_64")]
 mod x86 {
-    use super::{L2, L3, push_nnz};
+    use super::{L2, L3, MAX_THREATS, prefetch_threat_tile_l1, prefetch_threat_tile_l2, push_nnz};
     use std::arch::x86_64::*;
 
     /// `dst = src + rows(adds) - rows(subs)` of `ft` `+ rows(t_adds) -
-    /// rows(t_subs)` of `w`; the length is a multiple of 256.
+    /// rows(t_subs)` of `w`; the length is a multiple of 512 (16 ZMM regs).
     #[target_feature(enable = "avx512f,avx512bw")]
     #[allow(clippy::too_many_arguments)]
-    pub unsafe fn step_avx512(dst: &mut [i16], src: &[i16], ft: &[i16], adds: &[usize], subs: &[usize], w: &[i8], t_adds: &[usize], t_subs: &[usize]) {
+    pub unsafe fn step_avx512(dst: &mut [i16], src: &[i16], ft: &[i16], adds: &[usize], subs: &[usize], w: &[i8], t_adds: &[u16], t_subs: &[u16]) {
         unsafe {
+            const REGS: usize = 16;
+            const TILE: usize = REGS * 32;
             let hl = dst.len();
-            debug_assert!(src.len() == hl && hl.is_multiple_of(256));
-            debug_assert!(adds.iter().chain(subs).all(|&r| (r + 1) * hl <= ft.len()));
-            debug_assert!(t_adds.iter().chain(t_subs).all(|&r| (r + 1) * hl <= w.len()));
-            let piece = |r: usize, at: usize| _mm512_loadu_si512(ft.as_ptr().add(r * hl + at) as *const _);
-            let threat = |r: usize, at: usize| _mm512_cvtepi8_epi16(_mm256_loadu_si256(w.as_ptr().add(r * hl + at) as *const _));
-            for done in (0..hl).step_by(256) {
-                let mut v = [_mm512_setzero_si512(); 8];
+            debug_assert!(src.len() == hl && hl.is_multiple_of(TILE));
+            let mut ta = [std::mem::MaybeUninit::<*const i8>::uninit(); MAX_THREATS];
+            let mut ts = [std::mem::MaybeUninit::<*const i8>::uninit(); MAX_THREATS];
+            let wp = w.as_ptr();
+            for (d, &r) in ta.iter_mut().zip(t_adds) {
+                d.write(wp.add(r as usize * hl));
+            }
+            for (d, &r) in ts.iter_mut().zip(t_subs) {
+                d.write(wp.add(r as usize * hl));
+            }
+            let ta = std::slice::from_raw_parts(ta.as_ptr() as *const *const i8, t_adds.len());
+            let ts = std::slice::from_raw_parts(ts.as_ptr() as *const *const i8, t_subs.len());
+            let ftp = ft.as_ptr();
+            for done in (0..hl).step_by(TILE) {
+                let mut v = [_mm512_setzero_si512(); REGS];
+                let sp = src.as_ptr().add(done);
                 for (k, v) in v.iter_mut().enumerate() {
-                    *v = _mm512_loadu_si512(src.as_ptr().add(done + 32 * k) as *const _);
+                    *v = _mm512_loadu_si512(sp.add(32 * k) as *const _);
                 }
                 for &r in adds {
+                    let row = ftp.add(r * hl + done);
                     for (k, v) in v.iter_mut().enumerate() {
-                        *v = _mm512_add_epi16(*v, piece(r, done + 32 * k));
+                        *v = _mm512_add_epi16(*v, _mm512_loadu_si512(row.add(32 * k) as *const _));
                     }
                 }
                 for &r in subs {
+                    let row = ftp.add(r * hl + done);
                     for (k, v) in v.iter_mut().enumerate() {
-                        *v = _mm512_sub_epi16(*v, piece(r, done + 32 * k));
+                        *v = _mm512_sub_epi16(*v, _mm512_loadu_si512(row.add(32 * k) as *const _));
                     }
                 }
-                for &r in t_adds {
+                let has_next = done + TILE < hl;
+                for &base in ta {
+                    let row = base.add(done);
+                    if has_next {
+                        for t in 0..TILE / 128 {
+                            prefetch_threat_tile_l1(row.add(TILE + t * 128));
+                        }
+                    }
                     for (k, v) in v.iter_mut().enumerate() {
-                        *v = _mm512_add_epi16(*v, threat(r, done + 32 * k));
+                        *v = _mm512_add_epi16(*v, _mm512_cvtepi8_epi16(_mm256_loadu_si256(row.add(32 * k) as *const _)));
                     }
                 }
-                for &r in t_subs {
+                for &base in ts {
+                    let row = base.add(done);
+                    if has_next {
+                        for t in 0..TILE / 128 {
+                            prefetch_threat_tile_l1(row.add(TILE + t * 128));
+                        }
+                    }
                     for (k, v) in v.iter_mut().enumerate() {
-                        *v = _mm512_sub_epi16(*v, threat(r, done + 32 * k));
+                        *v = _mm512_sub_epi16(*v, _mm512_cvtepi8_epi16(_mm256_loadu_si256(row.add(32 * k) as *const _)));
                     }
                 }
+                let dp = dst.as_mut_ptr().add(done);
                 for (k, v) in v.iter().enumerate() {
-                    _mm512_storeu_si512(dst.as_mut_ptr().add(done + 32 * k) as *mut _, *v);
+                    _mm512_storeu_si512(dp.add(32 * k) as *mut _, *v);
+                }
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw")]
+    pub unsafe fn threats_refresh_avx512<const ZERO: bool>(dst: &mut [i16], thr: &mut [i16], w: &[i8], adds: &[u16], subs: &[u16]) {
+        unsafe {
+            const REGS: usize = 16;
+            const TILE: usize = REGS * 32;
+            let hl = dst.len();
+            let mut ta = [std::mem::MaybeUninit::<*const i8>::uninit(); MAX_THREATS];
+            let mut ts = [std::mem::MaybeUninit::<*const i8>::uninit(); MAX_THREATS];
+            let wp = w.as_ptr();
+            for (d, &r) in ta.iter_mut().zip(adds) {
+                let p = wp.add(r as usize * hl);
+                prefetch_threat_tile_l2(p);
+                d.write(p);
+            }
+            for (d, &r) in ts.iter_mut().zip(subs) {
+                let p = wp.add(r as usize * hl);
+                prefetch_threat_tile_l2(p);
+                d.write(p);
+            }
+            let ta = std::slice::from_raw_parts(ta.as_ptr() as *const *const i8, adds.len());
+            let ts = std::slice::from_raw_parts(ts.as_ptr() as *const *const i8, subs.len());
+            for done in (0..hl).step_by(TILE) {
+                let tp = thr.as_mut_ptr().add(done);
+                let mut v = [_mm512_setzero_si512(); REGS];
+                if !ZERO {
+                    for (k, v) in v.iter_mut().enumerate() {
+                        *v = _mm512_loadu_si512(tp.add(32 * k) as *const _);
+                    }
+                }
+                let has_next = done + TILE < hl;
+                for &base in ta {
+                    let row = base.add(done);
+                    if has_next {
+                        for t in 0..TILE / 128 {
+                            prefetch_threat_tile_l2(row.add(TILE + t * 128));
+                        }
+                    }
+                    for (k, v) in v.iter_mut().enumerate() {
+                        *v = _mm512_add_epi16(*v, _mm512_cvtepi8_epi16(_mm256_loadu_si256(row.add(32 * k) as *const _)));
+                    }
+                }
+                for &base in ts {
+                    let row = base.add(done);
+                    if has_next {
+                        for t in 0..TILE / 128 {
+                            prefetch_threat_tile_l2(row.add(TILE + t * 128));
+                        }
+                    }
+                    for (k, v) in v.iter_mut().enumerate() {
+                        *v = _mm512_sub_epi16(*v, _mm512_cvtepi8_epi16(_mm256_loadu_si256(row.add(32 * k) as *const _)));
+                    }
+                }
+                let dp = dst.as_mut_ptr().add(done);
+                for (k, v) in v.iter().enumerate() {
+                    _mm512_storeu_si512(tp.add(32 * k) as *mut _, *v);
+                    let cur = _mm512_loadu_si512(dp.add(32 * k) as *const _);
+                    _mm512_storeu_si512(dp.add(32 * k) as *mut _, _mm512_add_epi16(cur, *v));
                 }
             }
         }
@@ -631,41 +823,122 @@ mod x86 {
     /// rows(t_subs)` of `w`; the length is a multiple of 128.
     #[target_feature(enable = "avx2")]
     #[allow(clippy::too_many_arguments)]
-    pub unsafe fn step_avx2(dst: &mut [i16], src: &[i16], ft: &[i16], adds: &[usize], subs: &[usize], w: &[i8], t_adds: &[usize], t_subs: &[usize]) {
+    pub unsafe fn step_avx2(dst: &mut [i16], src: &[i16], ft: &[i16], adds: &[usize], subs: &[usize], w: &[i8], t_adds: &[u16], t_subs: &[u16]) {
         unsafe {
+            const REGS: usize = 8;
+            const TILE: usize = REGS * 16;
             let hl = dst.len();
-            debug_assert!(src.len() == hl && hl.is_multiple_of(128));
-            debug_assert!(adds.iter().chain(subs).all(|&r| (r + 1) * hl <= ft.len()));
-            debug_assert!(t_adds.iter().chain(t_subs).all(|&r| (r + 1) * hl <= w.len()));
-            let piece = |r: usize, at: usize| _mm256_loadu_si256(ft.as_ptr().add(r * hl + at) as *const _);
-            let threat = |r: usize, at: usize| _mm256_cvtepi8_epi16(_mm_loadu_si128(w.as_ptr().add(r * hl + at) as *const _));
-            for done in (0..hl).step_by(128) {
-                let mut v = [_mm256_setzero_si256(); 8];
+            debug_assert!(src.len() == hl && hl.is_multiple_of(TILE));
+            let mut ta = [std::mem::MaybeUninit::<*const i8>::uninit(); MAX_THREATS];
+            let mut ts = [std::mem::MaybeUninit::<*const i8>::uninit(); MAX_THREATS];
+            let wp = w.as_ptr();
+            for (d, &r) in ta.iter_mut().zip(t_adds) {
+                d.write(wp.add(r as usize * hl));
+            }
+            for (d, &r) in ts.iter_mut().zip(t_subs) {
+                d.write(wp.add(r as usize * hl));
+            }
+            let ta = std::slice::from_raw_parts(ta.as_ptr() as *const *const i8, t_adds.len());
+            let ts = std::slice::from_raw_parts(ts.as_ptr() as *const *const i8, t_subs.len());
+            let ftp = ft.as_ptr();
+            for done in (0..hl).step_by(TILE) {
+                let mut v = [_mm256_setzero_si256(); REGS];
+                let sp = src.as_ptr().add(done);
                 for (k, v) in v.iter_mut().enumerate() {
-                    *v = _mm256_loadu_si256(src.as_ptr().add(done + 16 * k) as *const _);
+                    *v = _mm256_loadu_si256(sp.add(16 * k) as *const _);
                 }
                 for &r in adds {
+                    let row = ftp.add(r * hl + done);
                     for (k, v) in v.iter_mut().enumerate() {
-                        *v = _mm256_add_epi16(*v, piece(r, done + 16 * k));
+                        *v = _mm256_add_epi16(*v, _mm256_loadu_si256(row.add(16 * k) as *const _));
                     }
                 }
                 for &r in subs {
+                    let row = ftp.add(r * hl + done);
                     for (k, v) in v.iter_mut().enumerate() {
-                        *v = _mm256_sub_epi16(*v, piece(r, done + 16 * k));
+                        *v = _mm256_sub_epi16(*v, _mm256_loadu_si256(row.add(16 * k) as *const _));
                     }
                 }
-                for &r in t_adds {
+                let has_next = done + TILE < hl;
+                for &base in ta {
+                    let row = base.add(done);
+                    if has_next {
+                        prefetch_threat_tile_l1(row.add(TILE));
+                    }
                     for (k, v) in v.iter_mut().enumerate() {
-                        *v = _mm256_add_epi16(*v, threat(r, done + 16 * k));
+                        *v = _mm256_add_epi16(*v, _mm256_cvtepi8_epi16(_mm_loadu_si128(row.add(16 * k) as *const _)));
                     }
                 }
-                for &r in t_subs {
+                for &base in ts {
+                    let row = base.add(done);
+                    if has_next {
+                        prefetch_threat_tile_l1(row.add(TILE));
+                    }
                     for (k, v) in v.iter_mut().enumerate() {
-                        *v = _mm256_sub_epi16(*v, threat(r, done + 16 * k));
+                        *v = _mm256_sub_epi16(*v, _mm256_cvtepi8_epi16(_mm_loadu_si128(row.add(16 * k) as *const _)));
                     }
                 }
+                let dp = dst.as_mut_ptr().add(done);
                 for (k, v) in v.iter().enumerate() {
-                    _mm256_storeu_si256(dst.as_mut_ptr().add(done + 16 * k) as *mut _, *v);
+                    _mm256_storeu_si256(dp.add(16 * k) as *mut _, *v);
+                }
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn threats_refresh_avx2<const ZERO: bool>(dst: &mut [i16], thr: &mut [i16], w: &[i8], adds: &[u16], subs: &[u16]) {
+        unsafe {
+            const REGS: usize = 8;
+            const TILE: usize = REGS * 16;
+            let hl = dst.len();
+            let mut ta = [std::mem::MaybeUninit::<*const i8>::uninit(); MAX_THREATS];
+            let mut ts = [std::mem::MaybeUninit::<*const i8>::uninit(); MAX_THREATS];
+            let wp = w.as_ptr();
+            for (d, &r) in ta.iter_mut().zip(adds) {
+                let p = wp.add(r as usize * hl);
+                prefetch_threat_tile_l2(p);
+                d.write(p);
+            }
+            for (d, &r) in ts.iter_mut().zip(subs) {
+                let p = wp.add(r as usize * hl);
+                prefetch_threat_tile_l2(p);
+                d.write(p);
+            }
+            let ta = std::slice::from_raw_parts(ta.as_ptr() as *const *const i8, adds.len());
+            let ts = std::slice::from_raw_parts(ts.as_ptr() as *const *const i8, subs.len());
+            for done in (0..hl).step_by(TILE) {
+                let tp = thr.as_mut_ptr().add(done);
+                let mut v = [_mm256_setzero_si256(); REGS];
+                if !ZERO {
+                    for (k, v) in v.iter_mut().enumerate() {
+                        *v = _mm256_loadu_si256(tp.add(16 * k) as *const _);
+                    }
+                }
+                let has_next = done + TILE < hl;
+                for &base in ta {
+                    let row = base.add(done);
+                    if has_next {
+                        prefetch_threat_tile_l2(row.add(TILE));
+                    }
+                    for (k, v) in v.iter_mut().enumerate() {
+                        *v = _mm256_add_epi16(*v, _mm256_cvtepi8_epi16(_mm_loadu_si128(row.add(16 * k) as *const _)));
+                    }
+                }
+                for &base in ts {
+                    let row = base.add(done);
+                    if has_next {
+                        prefetch_threat_tile_l2(row.add(TILE));
+                    }
+                    for (k, v) in v.iter_mut().enumerate() {
+                        *v = _mm256_sub_epi16(*v, _mm256_cvtepi8_epi16(_mm_loadu_si128(row.add(16 * k) as *const _)));
+                    }
+                }
+                let dp = dst.as_mut_ptr().add(done);
+                for (k, v) in v.iter().enumerate() {
+                    _mm256_storeu_si256(tp.add(16 * k) as *mut _, *v);
+                    let cur = _mm256_loadu_si256(dp.add(16 * k) as *const _);
+                    _mm256_storeu_si256(dp.add(16 * k) as *mut _, _mm256_add_epi16(cur, *v));
                 }
             }
         }
@@ -684,17 +957,14 @@ mod x86 {
     }
 
     #[target_feature(enable = "avx512f,avx512bw")]
-    pub unsafe fn threats_avx512(acc: &mut [i16], w: &[i8], adds: &[usize], subs: &[usize]) {
+    pub unsafe fn threats_avx512(acc: &mut [i16], w: &[i8], adds: &[u16], subs: &[u16]) {
         unsafe {
             let hl = acc.len();
-            debug_assert!(adds.iter().chain(subs).all(|&r| (r + 1) * hl <= w.len()));
-            let row = |r: usize, at: usize| _mm512_cvtepi8_epi16(_mm256_loadu_si256(w.as_ptr().add(r * hl + at) as *const _));
-            // Eight registers at a time: each row is then read in long runs,
-            // which the processor's own prefetching follows.
+            let row = |r: u16, at: usize| _mm512_cvtepi8_epi16(_mm256_loadu_si256(w.as_ptr().add(r as usize * hl + at) as *const _));
             let mut done = 0;
-            while done + 256 <= hl {
+            while done + 512 <= hl {
                 let p = acc.as_mut_ptr().add(done);
-                let mut v = [_mm512_setzero_si512(); 8];
+                let mut v = [_mm512_setzero_si512(); 16];
                 for (k, v) in v.iter_mut().enumerate() {
                     *v = _mm512_loadu_si512(p.add(32 * k) as *const _);
                 }
@@ -711,7 +981,7 @@ mod x86 {
                 for (k, v) in v.iter().enumerate() {
                     _mm512_storeu_si512(p.add(32 * k) as *mut _, *v);
                 }
-                done += 256;
+                done += 512;
             }
             for at in (done..hl).step_by(32) {
                 let p = acc.as_mut_ptr().add(at);
@@ -728,13 +998,10 @@ mod x86 {
     }
 
     #[target_feature(enable = "avx2")]
-    pub unsafe fn threats_avx2(acc: &mut [i16], w: &[i8], adds: &[usize], subs: &[usize]) {
+    pub unsafe fn threats_avx2(acc: &mut [i16], w: &[i8], adds: &[u16], subs: &[u16]) {
         unsafe {
             let hl = acc.len();
-            debug_assert!(adds.iter().chain(subs).all(|&r| (r + 1) * hl <= w.len()));
-            let row = |r: usize, at: usize| _mm256_cvtepi8_epi16(_mm_loadu_si128(w.as_ptr().add(r * hl + at) as *const _));
-            // Eight registers at a time: each row is then read in long runs,
-            // which the processor's own prefetching follows.
+            let row = |r: u16, at: usize| _mm256_cvtepi8_epi16(_mm_loadu_si128(w.as_ptr().add(r as usize * hl + at) as *const _));
             let mut done = 0;
             while done + 128 <= hl {
                 let p = acc.as_mut_ptr().add(done);
@@ -941,8 +1208,227 @@ mod x86 {
 
 #[cfg(target_arch = "aarch64")]
 mod arm {
-    use super::{L2, L3, NNZ_TABLE};
+    use super::{L2, L3, MAX_THREATS, NNZ_TABLE, prefetch_threat_tile_l1, prefetch_threat_tile_l2};
     use std::arch::aarch64::*;
+
+    /// Fused one-pass NEON step: `dst = src + ft_adds - ft_subs + thr_adds - thr_subs`.
+    /// 16 NEON accumulators (128 lanes = 1 exact Apple Silicon 128B cache line per threat row).
+    #[target_feature(enable = "neon")]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn step_neon(
+        dst: &mut [i16],
+        src: &[i16],
+        ft: &[i16],
+        adds: &[usize],
+        subs: &[usize],
+        w: &[i8],
+        t_adds: &[u16],
+        t_subs: &[u16],
+    ) {
+        const TILE: usize = 128; // 16 x int16x8_t
+        let hl = dst.len();
+        debug_assert!(src.len() == hl && hl.is_multiple_of(TILE));
+        let mut pa = [std::mem::MaybeUninit::<*const i16>::uninit(); 4];
+        let mut ps = [std::mem::MaybeUninit::<*const i16>::uninit(); 4];
+        let ftp = ft.as_ptr();
+        for (d, &r) in pa.iter_mut().zip(adds) {
+            d.write(ftp.add(r * hl));
+        }
+        for (d, &r) in ps.iter_mut().zip(subs) {
+            d.write(ftp.add(r * hl));
+        }
+        let pa = std::slice::from_raw_parts(pa.as_ptr() as *const *const i16, adds.len());
+        let ps = std::slice::from_raw_parts(ps.as_ptr() as *const *const i16, subs.len());
+
+        let mut ta = [std::mem::MaybeUninit::<*const i8>::uninit(); MAX_THREATS];
+        let mut ts = [std::mem::MaybeUninit::<*const i8>::uninit(); MAX_THREATS];
+        let wp = w.as_ptr();
+        for (d, &r) in ta.iter_mut().zip(t_adds) {
+            d.write(wp.add(r as usize * hl));
+        }
+        for (d, &r) in ts.iter_mut().zip(t_subs) {
+            d.write(wp.add(r as usize * hl));
+        }
+        let ta = std::slice::from_raw_parts(ta.as_ptr() as *const *const i8, t_adds.len());
+        let ts = std::slice::from_raw_parts(ts.as_ptr() as *const *const i8, t_subs.len());
+
+        let mut off = 0;
+        while off < hl {
+            let mut regs = [vdupq_n_s16(0); TILE / 8];
+            let sp = src.as_ptr().add(off);
+            for (k, r) in regs.iter_mut().enumerate() {
+                *r = vld1q_s16(sp.add(k * 8));
+            }
+            for &base in pa {
+                let row = base.add(off);
+                for (k, r) in regs.iter_mut().enumerate() {
+                    *r = vaddq_s16(*r, vld1q_s16(row.add(k * 8)));
+                }
+            }
+            for &base in ps {
+                let row = base.add(off);
+                for (k, r) in regs.iter_mut().enumerate() {
+                    *r = vsubq_s16(*r, vld1q_s16(row.add(k * 8)));
+                }
+            }
+            let has_next = off + TILE < hl;
+            for &base in ta {
+                let row = base.add(off);
+                if has_next {
+                    prefetch_threat_tile_l1(row.add(TILE));
+                }
+                for k in 0..TILE / 16 {
+                    let v = vld1q_s8(row.add(k * 16));
+                    regs[2 * k] = vaddw_s8(regs[2 * k], vget_low_s8(v));
+                    regs[2 * k + 1] = vaddw_high_s8(regs[2 * k + 1], v);
+                }
+            }
+            for &base in ts {
+                let row = base.add(off);
+                if has_next {
+                    prefetch_threat_tile_l1(row.add(TILE));
+                }
+                for k in 0..TILE / 16 {
+                    let v = vld1q_s8(row.add(k * 16));
+                    regs[2 * k] = vsubw_s8(regs[2 * k], vget_low_s8(v));
+                    regs[2 * k + 1] = vsubw_high_s8(regs[2 * k + 1], v);
+                }
+            }
+            let dp = dst.as_mut_ptr().add(off);
+            for (k, r) in regs.iter().enumerate() {
+                vst1q_s16(dp.add(k * 8), *r);
+            }
+            off += TILE;
+        }
+    }
+
+    /// One-pass NEON threat update: `acc += rows(adds) - rows(subs)`.
+    #[target_feature(enable = "neon")]
+    pub unsafe fn threats_neon(acc: &mut [i16], w: &[i8], adds: &[u16], subs: &[u16]) {
+        const TILE: usize = 128;
+        let hl = acc.len();
+        let mut ta = [std::mem::MaybeUninit::<*const i8>::uninit(); MAX_THREATS];
+        let mut ts = [std::mem::MaybeUninit::<*const i8>::uninit(); MAX_THREATS];
+        let wp = w.as_ptr();
+        for (d, &r) in ta.iter_mut().zip(adds) {
+            let p = wp.add(r as usize * hl);
+            prefetch_threat_tile_l1(p);
+            d.write(p);
+        }
+        for (d, &r) in ts.iter_mut().zip(subs) {
+            let p = wp.add(r as usize * hl);
+            prefetch_threat_tile_l1(p);
+            d.write(p);
+        }
+        let ta = std::slice::from_raw_parts(ta.as_ptr() as *const *const i8, adds.len());
+        let ts = std::slice::from_raw_parts(ts.as_ptr() as *const *const i8, subs.len());
+        let mut off = 0;
+        while off < hl {
+            let mut regs = [vdupq_n_s16(0); TILE / 8];
+            let p = acc.as_mut_ptr().add(off);
+            for (k, r) in regs.iter_mut().enumerate() {
+                *r = vld1q_s16(p.add(k * 8));
+            }
+            let has_next = off + TILE < hl;
+            for &base in ta {
+                let row = base.add(off);
+                if has_next {
+                    prefetch_threat_tile_l1(row.add(TILE));
+                }
+                for k in 0..TILE / 16 {
+                    let v = vld1q_s8(row.add(k * 16));
+                    regs[2 * k] = vaddw_s8(regs[2 * k], vget_low_s8(v));
+                    regs[2 * k + 1] = vaddw_high_s8(regs[2 * k + 1], v);
+                }
+            }
+            for &base in ts {
+                let row = base.add(off);
+                if has_next {
+                    prefetch_threat_tile_l1(row.add(TILE));
+                }
+                for k in 0..TILE / 16 {
+                    let v = vld1q_s8(row.add(k * 16));
+                    regs[2 * k] = vsubw_s8(regs[2 * k], vget_low_s8(v));
+                    regs[2 * k + 1] = vsubw_high_s8(regs[2 * k + 1], v);
+                }
+            }
+            for (k, r) in regs.iter().enumerate() {
+                vst1q_s16(p.add(k * 8), *r);
+            }
+            off += TILE;
+        }
+    }
+
+    /// Fused refresh pass on NEON: updates `thr` in place and adds it into `dst`
+    /// in a single tiled pass with L2 prefetching.
+    #[target_feature(enable = "neon")]
+    pub unsafe fn threats_refresh_neon<const ZERO: bool>(dst: &mut [i16], thr: &mut [i16], w: &[i8], adds: &[u16], subs: &[u16]) {
+        const TILE: usize = 128;
+        let hl = dst.len();
+        let mut ta = [std::mem::MaybeUninit::<*const i8>::uninit(); MAX_THREATS];
+        let mut ts = [std::mem::MaybeUninit::<*const i8>::uninit(); MAX_THREATS];
+        let wp = w.as_ptr();
+        for (d, &r) in ta.iter_mut().zip(adds) {
+            let p = wp.add(r as usize * hl);
+            prefetch_threat_tile_l2(p);
+            d.write(p);
+        }
+        for (d, &r) in ts.iter_mut().zip(subs) {
+            let p = wp.add(r as usize * hl);
+            prefetch_threat_tile_l2(p);
+            d.write(p);
+        }
+        let ta = std::slice::from_raw_parts(ta.as_ptr() as *const *const i8, adds.len());
+        let ts = std::slice::from_raw_parts(ts.as_ptr() as *const *const i8, subs.len());
+        let mut off = 0;
+        while off < hl {
+            let mut regs = [vdupq_n_s16(0); TILE / 8];
+            let tp = thr.as_mut_ptr().add(off);
+            if !ZERO {
+                for (k, r) in regs.iter_mut().enumerate() {
+                    *r = vld1q_s16(tp.add(k * 8));
+                }
+            }
+            let has_next = off + TILE < hl;
+            for &base in ta {
+                let row = base.add(off);
+                if has_next {
+                    prefetch_threat_tile_l2(row.add(TILE));
+                }
+                for k in 0..TILE / 16 {
+                    let v = vld1q_s8(row.add(k * 16));
+                    regs[2 * k] = vaddw_s8(regs[2 * k], vget_low_s8(v));
+                    regs[2 * k + 1] = vaddw_high_s8(regs[2 * k + 1], v);
+                }
+            }
+            for &base in ts {
+                let row = base.add(off);
+                if has_next {
+                    prefetch_threat_tile_l2(row.add(TILE));
+                }
+                for k in 0..TILE / 16 {
+                    let v = vld1q_s8(row.add(k * 16));
+                    regs[2 * k] = vsubw_s8(regs[2 * k], vget_low_s8(v));
+                    regs[2 * k + 1] = vsubw_high_s8(regs[2 * k + 1], v);
+                }
+            }
+            let dp = dst.as_mut_ptr().add(off);
+            for (k, r) in regs.iter().enumerate() {
+                vst1q_s16(tp.add(k * 8), *r);
+                let cur = vld1q_s16(dp.add(k * 8));
+                vst1q_s16(dp.add(k * 8), vaddq_s16(cur, *r));
+            }
+            off += TILE;
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub unsafe fn add_acc_neon(acc: &mut [i16], other: &[i16]) {
+        for at in (0..acc.len()).step_by(8) {
+            let p = acc.as_mut_ptr().add(at);
+            vst1q_s16(p, vaddq_s16(vld1q_s16(p), vld1q_s16(other.as_ptr().add(at))));
+        }
+    }
 
     /// Compute 16 output bytes `(a * b) >> 9`: when `q0 == 255`, `vqmovun_s16`
     /// saturates directly to `0..=255` in one instruction and `vmull_u8` +
@@ -1261,11 +1747,16 @@ pub struct BucketState {
     bits: Vec<u64>,
     /// The threats the last move stepped over ended and started, and the keys
     /// of the two positions they are for.
-    thr_added: Vec<u32>,
-    thr_removed: Vec<u32>,
+    thr_added: IdxList<MAX_THREATS>,
+    thr_removed: IdxList<MAX_THREATS>,
     thr_keys: [u64; 2],
     /// The rows of those threats, for each perspective.
     thr_rows: Box<[ThreatStep; 2]>,
+    /// Cached `gen_threats` result for `refresh`, reused when both perspectives
+    /// refresh on the same position.
+    thr_gen_key: u64,
+    thr_gen_list: [u32; MAX_THREATS],
+    thr_gen_n: usize,
 }
 
 impl BucketState {
@@ -1292,10 +1783,13 @@ impl BucketState {
             // Room for a full group of 8 written past the last nonzero input.
             nnz: vec![0; net.hl / 4 + 8],
             bits: vec![0; (net.hl / 4).div_ceil(64)],
-            thr_added: Vec::with_capacity(MAX_THREATS),
-            thr_removed: Vec::with_capacity(MAX_THREATS),
+            thr_added: IdxList::new(),
+            thr_removed: IdxList::new(),
             thr_keys: [0; 2],
             thr_rows: Box::new([ThreatStep::new(), ThreatStep::new()]),
+            thr_gen_key: 0,
+            thr_gen_list: [0; MAX_THREATS],
+            thr_gen_n: 0,
         }
     }
 
@@ -1346,8 +1840,13 @@ impl BucketState {
         // date by the threats that differ: few, when the cached position is
         // near this one, as it is when the king steps from bucket to bucket.
         if !net.thr_w.is_empty() {
-            let mut list = [0u32; MAX_THREATS];
-            let n = gen_threats(pos, &mut list);
+            if self.thr_gen_key != pos.key {
+                self.thr_gen_n = gen_threats(pos, &mut self.thr_gen_list);
+                self.thr_gen_key = pos.key;
+            }
+            let list = &self.thr_gen_list[..self.thr_gen_n];
+            let n = list.len();
+            let e = &mut self.cache[persp * self.keys + key];
             let (mut added, mut removed) = ([0u32; MAX_THREATS], [0u32; MAX_THREATS]);
             let (mut na, mut ns) = (0, 0);
             let old = &e.thr_list[..e.thr_n];
@@ -1367,19 +1866,15 @@ impl BucketState {
                     k += 1;
                 }
             }
-            if na + ns > n {
-                // Nothing like the cached position: cheaper from nothing.
-                e.thr.fill(0);
-                added = list;
-                (na, ns) = (n, 0);
-            }
-            let mut rows = ThreatStep::new();
-            rows.na = threat_rows(&net.luts, &added[..na], persp, key, &mut rows.a);
-            rows.ns = threat_rows(&net.luts, &removed[..ns], persp, key, &mut rows.s);
-            apply_threats(&mut e.thr, &net.thr_w, rows.adds(), rows.subs());
-            e.thr_list = list;
+            let from_zero = na + ns > n;
+            let (add_slice, rem_slice) = if from_zero { (list, &[][..]) } else { (&added[..na], &removed[..ns]) };
+            let rows = &mut self.thr_rows[persp];
+            rows.na = threat_rows(&net.luts, add_slice, persp, key, &mut rows.a);
+            rows.ns = threat_rows(&net.luts, rem_slice, persp, key, &mut rows.s);
+            let dst = &mut self.acc[at..at + hl];
+            apply_threats_refresh(dst, &mut e.thr, &net.thr_w, rows.adds(), rows.subs(), from_zero);
+            e.thr_list[..n].copy_from_slice(list);
             e.thr_n = n;
-            add_acc(dst, &e.thr);
         }
         self.key[ply][persp] = key;
         self.ok[ply][persp] = true;
@@ -1443,20 +1938,17 @@ impl BucketState {
     fn threat_step_rows(&mut self, net: &BucketNet, p0: &Position, p1: &Position, persp: usize, key: usize) {
         // Both perspectives use the same lists: found once per move.
         if self.thr_keys != [p0.key, p1.key] {
-            let (mut added, mut removed) = (IdxList::<MAX_THREATS>::new(), IdxList::<MAX_THREATS>::new());
-            threat_changes_inc(p0, p1, &mut added, &mut removed);
             self.thr_added.clear();
-            self.thr_added.extend_from_slice(added.as_slice());
             self.thr_removed.clear();
-            self.thr_removed.extend_from_slice(removed.as_slice());
+            threat_changes_inc(p0, p1, &mut self.thr_added, &mut self.thr_removed);
             self.thr_keys = [p0.key, p1.key];
         }
         let rows = &mut self.thr_rows[persp];
-        rows.na = threat_rows(&net.luts, &self.thr_added, persp, key, &mut rows.a);
-        rows.ns = threat_rows(&net.luts, &self.thr_removed, persp, key, &mut rows.s);
+        rows.na = threat_rows(&net.luts, self.thr_added.as_slice(), persp, key, &mut rows.a);
+        rows.ns = threat_rows(&net.luts, self.thr_removed.as_slice(), persp, key, &mut rows.s);
         let w = net.thr_w.as_ptr();
         for &r in rows.adds().iter().chain(rows.subs()) {
-            prefetch_threat_row(w.wrapping_add(r * self.hl));
+            prefetch_threat_row(w.wrapping_add(r as usize * self.hl));
         }
     }
 
@@ -1936,8 +2428,8 @@ mod tests {
         };
         let w: Vec<i8> = (0..40 * hl).map(|_| (rnd() % 128) as i8).collect();
         let start: Vec<i16> = (0..hl).map(|_| (rnd() % 2000) as i16).collect();
-        let adds: Vec<usize> = (0..17).map(|_| (rnd() % 40) as usize).collect();
-        let subs: Vec<usize> = (0..9).map(|_| (rnd() % 40) as usize).collect();
+        let adds: Vec<u16> = (0..17).map(|_| (rnd() % 40) as u16).collect();
+        let subs: Vec<u16> = (0..9).map(|_| (rnd() % 40) as u16).collect();
         let mut want = start.clone();
         apply_threats_scalar(&mut want, &w, &adds, &subs);
         assert_ne!(want, start);
@@ -1954,7 +2446,7 @@ mod tests {
 
     #[test]
     fn one_pass_step_matches_two_passes() {
-        let hl = 256;
+        let hl = 512;
         let mut seed = 0x0F1E_2D3C_4B5A_6978u64;
         let mut rnd = move || {
             seed ^= seed << 13;
@@ -1966,7 +2458,9 @@ mod tests {
         let w: Vec<i8> = (0..40 * hl).map(|_| (rnd() % 128) as i8).collect();
         let src: Vec<i16> = (0..hl).map(|_| (rnd() % 2000) as i16).collect();
         let mut pick = |n: usize, rows: i64| (0..n).map(|_| (rnd() % rows) as usize).collect::<Vec<usize>>();
-        let (adds, subs, t_adds, t_subs) = (pick(2, 30), pick(3, 30), pick(11, 40), pick(7, 40));
+        let (adds, subs) = (pick(2, 30), pick(3, 30));
+        let t_adds: Vec<u16> = pick(11, 40).into_iter().map(|r| r as u16).collect();
+        let t_subs: Vec<u16> = pick(7, 40).into_iter().map(|r| r as u16).collect();
         let mut want = src.clone();
         for &r in &adds {
             want.iter_mut().zip(&ft[r * hl..]).for_each(|(a, &x)| *a += x);
@@ -1980,6 +2474,24 @@ mod tests {
         let mut got = src.clone();
         add_acc(&mut got, &want);
         assert_eq!(got, sum);
+        // Verify fused threat refresh (both incremental and from-zero).
+        for zero in [false, true] {
+            let mut dst_w = src.clone();
+            let mut thr_w = if zero { vec![0i16; hl] } else { want.clone() };
+            apply_threats_scalar(&mut thr_w, &w, &t_adds, &t_subs);
+            add_acc(&mut dst_w, &thr_w);
+            let mut dst_g = src.clone();
+            let mut thr_g = want.clone();
+            apply_threats_refresh(&mut dst_g, &mut thr_g, &w, &t_adds, &t_subs, zero);
+            assert_eq!(thr_g, thr_w);
+            assert_eq!(dst_g, dst_w);
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            let mut got = vec![0i16; hl];
+            unsafe { arm::step_neon(&mut got, &src, &ft, &adds, &subs, &w, &t_adds, &t_subs) };
+            assert_eq!(got, want);
+        }
         #[cfg(target_arch = "x86_64")]
         {
             if std::arch::is_x86_feature_detected!("avx2") {
