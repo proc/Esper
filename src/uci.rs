@@ -213,6 +213,8 @@ pub struct Engine {
     book: Option<Book>,
     /// Always play the most heavily weighted book move instead of a weighted draw.
     book_best: bool,
+    /// Weighted draws skip moves under this percentage of the heaviest one.
+    book_min_weight: u32,
     /// Last move number played from the book; 0 means no limit.
     book_depth: u32,
     /// Check each book move with a short search before playing it.
@@ -493,6 +495,7 @@ impl Engine {
             book_file: book::EMBEDDED_NAME.to_string(),
             book: None,
             book_best: false,
+            book_min_weight: 10,
             book_depth: 0,
             book_check: true,
             cancel: Arc::new(AtomicBool::new(false)),
@@ -658,7 +661,7 @@ impl Engine {
             if let Some(m) = self.book_move() {
                 let next = self.pos.make(m);
                 let seen = |key: u64| key == next.key || self.keys.contains(&key);
-                let ponder = self.book.as_ref().and_then(|b| b.probe(&next, true, |p| !seen(next.make(p).key)));
+                let ponder = self.book.as_ref().and_then(|b| b.probe(&next, true, 0, |p| !seen(next.make(p).key)));
                 if self.book_check {
                     book = Some((m, ponder));
                 } else {
@@ -729,7 +732,7 @@ impl Engine {
         // Polyglot keys know nothing of the game's history, so never let the book
         // repeat a position this game has already had.
         let (pos, keys) = (&self.pos, &self.keys);
-        self.book.as_ref()?.probe(pos, self.book_best, |m| !keys.contains(&pos.make(m).key))
+        self.book.as_ref()?.probe(pos, self.book_best, self.book_min_weight, |m| !keys.contains(&pos.make(m).key))
     }
 
     /// `book`: list the book moves of the current position with their weights.
@@ -929,6 +932,11 @@ impl Engine {
             }
             "bookcheck" => self.book_check = value.trim().eq_ignore_ascii_case("true"),
             "bookbestmove" => self.book_best = value.trim().eq_ignore_ascii_case("true"),
+            "bookminweight" => {
+                if let Ok(n) = value.trim().parse::<u32>() {
+                    self.book_min_weight = n.min(100);
+                }
+            }
             "bookdepth" => {
                 if let Ok(n) = value.parse::<u32>() {
                     self.book_depth = n.min(1000);
@@ -1307,6 +1315,7 @@ impl Engine {
                 println!("option name OwnBook type check default false");
                 println!("option name BookFile type string default {}", book::EMBEDDED_NAME);
                 println!("option name BookBestMove type check default false");
+                println!("option name BookMinWeight type spin default 10 min 0 max 100");
                 println!("option name BookCheck type check default true");
                 println!("option name BookDepth type spin default 0 min 0 max 1000");
                 println!("option name UCI_LimitStrength type check default false");

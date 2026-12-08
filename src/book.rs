@@ -116,11 +116,16 @@ impl Book {
     }
 
     /// A book move for `pos` among those `allowed` accepts: the heaviest one
-    /// when `best`, otherwise drawn at random in proportion to the weights.
+    /// when `best`, otherwise drawn at random in proportion to the weights
+    /// from the moves weighing at least `min_pct` percent of the heaviest one
+    /// (statistics books keep rare sidelines that a weighted draw would
+    /// otherwise still play now and then).
     /// Moves with weight zero are only played when nothing else is stored.
-    pub fn probe(&self, pos: &Position, best: bool, allowed: impl Fn(Move) -> bool) -> Option<Move> {
+    pub fn probe(&self, pos: &Position, best: bool, min_pct: u32, allowed: impl Fn(Move) -> bool) -> Option<Move> {
         let mut moves = self.moves(pos);
         moves.retain(|m| allowed(m.mv));
+        let top = moves.first()?.weight as u64;
+        moves.retain(|m| 100 * m.weight as u64 >= min_pct as u64 * top);
         let first = moves.first()?;
         if best || moves.len() == 1 {
             return Some(first.mv);

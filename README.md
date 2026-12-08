@@ -356,6 +356,7 @@ esper -t 4 bench
 | `OwnBook` | false | Play opening moves from the book |
 | `BookFile` | `<embedded>` | The built-in book, or the path of any Polyglot `.bin` book |
 | `BookBestMove` | false | Always play the most heavily weighted book move instead of choosing at random by weight |
+| `BookMinWeight` | 10 | Never draw a book move weighing less than this percentage of the position's heaviest one |
 | `BookDepth` | 0 | Last move number taken from the book; 0 means no limit |
 | `BookCheck` | true | Check each book move with a short search first, and think normally instead when the search finds a move at least 50 centipawns better |
 | `UCI_LimitStrength` | false | Play at the rating set by `UCI_Elo` instead of full strength |
@@ -476,7 +477,9 @@ check (`BookCheck`) searches the position briefly, and if the search prefers
 another move by 50 centipawns or more the book move is dropped and the engine
 thinks as usual. `go infinite`, `go ponder`
 and `go searchmoves` always search. Moves are drawn at random in proportion to
-their weights unless `BookBestMove` is set.
+their weights unless `BookBestMove` is set, leaving out moves that weigh less
+than `BookMinWeight` percent of the heaviest one, so rare sidelines in the
+source games are not played.
 
 The embedded book (`books/esper.bin`, 1.65 million entries, 26 MB) is built from
 the first 40 plies of all 2,483,177 games in the CCRL 40/40 database
