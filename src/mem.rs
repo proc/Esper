@@ -57,6 +57,59 @@ mod win {
         pub fn VirtualAlloc(addr: *mut c_void, size: usize, alloc_type: u32, protect: u32) -> *mut c_void;
         pub fn VirtualFree(addr: *mut c_void, size: usize, free_type: u32) -> i32;
         pub fn GetLargePageMinimum() -> usize;
+        pub fn GetCurrentProcess() -> *mut c_void;
+        pub fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    pub const TOKEN_ADJUST_PRIVILEGES: u32 = 0x0020;
+    pub const TOKEN_QUERY: u32 = 0x0008;
+    pub const SE_PRIVILEGE_ENABLED: u32 = 0x0002;
+
+    /// `TOKEN_PRIVILEGES` with its one `LUID_AND_ATTRIBUTES`.
+    #[repr(C)]
+    pub struct TokenPrivileges {
+        pub count: u32,
+        pub luid: [u32; 2],
+        pub attributes: u32,
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        pub fn OpenProcessToken(process: *mut c_void, access: u32, token: *mut *mut c_void) -> i32;
+        pub fn LookupPrivilegeValueW(system: *const u16, name: *const u16, luid: *mut [u32; 2]) -> i32;
+        pub fn AdjustTokenPrivileges(
+            token: *mut c_void,
+            disable_all: i32,
+            new: *const TokenPrivileges,
+            len: u32,
+            old: *mut c_void,
+            old_len: *mut u32,
+        ) -> i32;
+    }
+
+    /// Windows hands out large pages only to a process whose token has the
+    /// "Lock pages in memory" privilege switched on. An account that has been
+    /// given the right (Local Security Policy, User Rights Assignment) still
+    /// starts every process with it switched off; this switches it on, once.
+    /// Without the right it does nothing and large allocations fail as before.
+    pub fn enable_lock_memory() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let name: Vec<u16> = "SeLockMemoryPrivilege\0".encode_utf16().collect();
+            let mut token = core::ptr::null_mut();
+            // SAFETY: every pointer is to a live local of the size the call
+            // expects, and the token handle is closed once it has been used.
+            unsafe {
+                if OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut token) == 0 {
+                    return;
+                }
+                let mut tp = TokenPrivileges { count: 1, luid: [0; 2], attributes: SE_PRIVILEGE_ENABLED };
+                if LookupPrivilegeValueW(core::ptr::null(), name.as_ptr(), &mut tp.luid) != 0 {
+                    AdjustTokenPrivileges(token, 0, &tp, 0, core::ptr::null_mut(), core::ptr::null_mut());
+                }
+                CloseHandle(token);
+            }
+        });
     }
 }
 
@@ -96,6 +149,7 @@ impl LargeAlloc {
 
     #[cfg(target_os = "windows")]
     pub fn new(len: usize) -> Option<LargeAlloc> {
+        win::enable_lock_memory();
         // SAFETY: `GetLargePageMinimum` has no preconditions; returns 0 if unsupported.
         let page = unsafe { win::GetLargePageMinimum() };
         if page == 0 {

@@ -97,6 +97,41 @@ impl std::ops::Deref for FtWeights {
     }
 }
 
+/// The threat weights, in large pages where the OS gives them: at about 60 MB
+/// read a row here and a row there, they gain more from it than any other table.
+struct ThreatWeights {
+    ptr: *const i8,
+    len: usize,
+    _large: Option<crate::mem::LargeAlloc>,
+    _vec: Vec<i8>,
+}
+
+unsafe impl Send for ThreatWeights {}
+unsafe impl Sync for ThreatWeights {}
+
+impl ThreatWeights {
+    fn from_bytes(raw: &[u8]) -> ThreatWeights {
+        if crate::mem::ENABLED && raw.len() >= 1024 * 1024 {
+            if let Some(large) = crate::mem::LargeAlloc::new(raw.len()) {
+                // SAFETY: `large` holds at least `raw.len()` bytes and is new.
+                unsafe { core::ptr::copy_nonoverlapping(raw.as_ptr(), large.as_ptr(), raw.len()) };
+                return ThreatWeights { ptr: large.as_ptr() as *const i8, len: raw.len(), _large: Some(large), _vec: Vec::new() };
+            }
+        }
+        let v: Vec<i8> = raw.iter().map(|&b| b as i8).collect();
+        ThreatWeights { ptr: v.as_ptr(), len: v.len(), _large: None, _vec: v }
+    }
+}
+
+impl std::ops::Deref for ThreatWeights {
+    type Target = [i8];
+    #[inline(always)]
+    fn deref(&self) -> &[i8] {
+        // SAFETY: `ptr` points to `len` initialized bytes for the life of `self`.
+        unsafe { core::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
 pub struct BucketNet {
     hl: usize,
     q0: i32,
@@ -108,7 +143,7 @@ pub struct BucketNet {
     ft_b: Vec<i16>,
     /// Threat input weights, `threats::COUNT` rows of `hl`; empty for a network
     /// without threat inputs.
-    thr_w: Vec<i8>,
+    thr_w: ThreatWeights,
     luts: Box<ThreatLuts>,
     /// Layer 1 weights by group of four inputs: `[output bucket][group][L2][4]`,
     /// so each nonzero group adds one 64-byte block to the bucket's 16 sums.
@@ -173,7 +208,7 @@ impl BucketNet {
         let f32s = |s: &[u8]| s.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<_>>();
         let ft_w = FtWeights::from_bytes(take(2 * 768 * ib * hl));
         let ft_b = i16s(take(2 * hl));
-        let thr_w: Vec<i8> = take(threat_rows * hl).iter().map(|&b| b as i8).collect();
+        let thr_w = ThreatWeights::from_bytes(take(threat_rows * hl));
         let l1_w: Vec<i8> = take(ob * L2 * hl).iter().map(|&b| b as i8).collect();
         let mut l1_g = vec![0i8; ob * hl * L2];
         for b in 0..ob {
@@ -220,8 +255,9 @@ impl BucketNet {
 
     pub fn description(&self) -> String {
         let threats = if self.thr_w.is_empty() { String::new() } else { format!(" + {} threats", threats::COUNT) };
+        let pages = if self.ft_w._large.is_some() || self.thr_w._large.is_some() { ", in large pages" } else { "" };
         format!(
-            "bucketed network, (768x{}{threats} -> {})x2 -> {L2} -> {L3} -> 1, {OUTPUT_BUCKETS} output buckets",
+            "bucketed network, (768x{}{threats} -> {})x2 -> {L2} -> {L3} -> 1, {OUTPUT_BUCKETS} output buckets{pages}",
             self.input_buckets, self.hl
         )
     }
@@ -273,6 +309,76 @@ fn threat_rows(luts: &ThreatLuts, list: &[u32], persp: usize, key: usize, rows: 
         n += (i < THREAT_DIMS) as usize;
     }
     n
+}
+
+/// The threat rows one step adds and removes for one perspective.
+struct ThreatStep {
+    a: [usize; MAX_THREATS],
+    s: [usize; MAX_THREATS],
+    na: usize,
+    ns: usize,
+}
+
+impl ThreatStep {
+    fn new() -> ThreatStep {
+        ThreatStep { a: [0; MAX_THREATS], s: [0; MAX_THREATS], na: 0, ns: 0 }
+    }
+    #[inline(always)]
+    fn adds(&self) -> &[usize] {
+        &self.a[..self.na]
+    }
+    #[inline(always)]
+    fn subs(&self) -> &[usize] {
+        &self.s[..self.ns]
+    }
+}
+
+/// Ask for the start of a threat row from memory before it is needed; the
+/// processor follows the rest of the row by itself once it is being read.
+#[inline(always)]
+fn prefetch_threat_row(p: *const i8) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        for line in 0..4 {
+            _mm_prefetch::<_MM_HINT_T0>(p.wrapping_add(64 * line));
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = p;
+}
+
+/// One step of an accumulator with threat inputs, in one pass:
+/// `dst = src + rows(adds) - rows(subs)` of the piece weights
+/// `+ rows(t_adds) - rows(t_subs)` of the threat weights.
+#[inline(always)]
+fn apply_step(dst: &mut [i16], src: &[i16], net: &BucketNet, adds: &[usize], subs: &[usize], t_adds: &[usize], t_subs: &[usize]) {
+    #[cfg(target_arch = "x86_64")]
+    match simd::level() {
+        Level::Avx512 | Level::Avx512Vnni if dst.len().is_multiple_of(256) => {
+            return unsafe { x86::step_avx512(dst, src, &net.ft_w, adds, subs, &net.thr_w, t_adds, t_subs) };
+        }
+        Level::Avx2 | Level::Avx2Vnni if dst.len().is_multiple_of(128) => {
+            return unsafe { x86::step_avx2(dst, src, &net.ft_w, adds, subs, &net.thr_w, t_adds, t_subs) };
+        }
+        _ => {}
+    }
+    apply(dst, src, net, adds, subs);
+    apply_threats(dst, &net.thr_w, t_adds, t_subs);
+}
+
+/// `acc += other`.
+#[inline(always)]
+fn add_acc(acc: &mut [i16], other: &[i16]) {
+    #[cfg(target_arch = "x86_64")]
+    match simd::level() {
+        Level::Avx512 | Level::Avx512Vnni => return unsafe { x86::add_acc_avx512(acc, other) },
+        Level::Avx2 | Level::Avx2Vnni => return unsafe { x86::add_acc_avx2(acc, other) },
+        _ => {}
+    }
+    for (a, &x) in acc.iter_mut().zip(other) {
+        *a += x;
+    }
 }
 
 /// `acc += rows(adds) - rows(subs)` of the threat weights `w` (rows of
@@ -465,13 +571,149 @@ mod x86 {
     use super::{L2, L3, push_nnz};
     use std::arch::x86_64::*;
 
+    /// `dst = src + rows(adds) - rows(subs)` of `ft` `+ rows(t_adds) -
+    /// rows(t_subs)` of `w`; the length is a multiple of 256.
+    #[target_feature(enable = "avx512f,avx512bw")]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn step_avx512(dst: &mut [i16], src: &[i16], ft: &[i16], adds: &[usize], subs: &[usize], w: &[i8], t_adds: &[usize], t_subs: &[usize]) {
+        unsafe {
+            let hl = dst.len();
+            debug_assert!(src.len() == hl && hl.is_multiple_of(256));
+            debug_assert!(adds.iter().chain(subs).all(|&r| (r + 1) * hl <= ft.len()));
+            debug_assert!(t_adds.iter().chain(t_subs).all(|&r| (r + 1) * hl <= w.len()));
+            let piece = |r: usize, at: usize| _mm512_loadu_si512(ft.as_ptr().add(r * hl + at) as *const _);
+            let threat = |r: usize, at: usize| _mm512_cvtepi8_epi16(_mm256_loadu_si256(w.as_ptr().add(r * hl + at) as *const _));
+            for done in (0..hl).step_by(256) {
+                let mut v = [_mm512_setzero_si512(); 8];
+                for (k, v) in v.iter_mut().enumerate() {
+                    *v = _mm512_loadu_si512(src.as_ptr().add(done + 32 * k) as *const _);
+                }
+                for &r in adds {
+                    for (k, v) in v.iter_mut().enumerate() {
+                        *v = _mm512_add_epi16(*v, piece(r, done + 32 * k));
+                    }
+                }
+                for &r in subs {
+                    for (k, v) in v.iter_mut().enumerate() {
+                        *v = _mm512_sub_epi16(*v, piece(r, done + 32 * k));
+                    }
+                }
+                for &r in t_adds {
+                    for (k, v) in v.iter_mut().enumerate() {
+                        *v = _mm512_add_epi16(*v, threat(r, done + 32 * k));
+                    }
+                }
+                for &r in t_subs {
+                    for (k, v) in v.iter_mut().enumerate() {
+                        *v = _mm512_sub_epi16(*v, threat(r, done + 32 * k));
+                    }
+                }
+                for (k, v) in v.iter().enumerate() {
+                    _mm512_storeu_si512(dst.as_mut_ptr().add(done + 32 * k) as *mut _, *v);
+                }
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw")]
+    pub unsafe fn add_acc_avx512(acc: &mut [i16], other: &[i16]) {
+        unsafe {
+            debug_assert!(acc.len() == other.len() && acc.len().is_multiple_of(32));
+            for at in (0..acc.len()).step_by(32) {
+                let p = acc.as_mut_ptr().add(at);
+                let v = _mm512_add_epi16(_mm512_loadu_si512(p as *const _), _mm512_loadu_si512(other.as_ptr().add(at) as *const _));
+                _mm512_storeu_si512(p as *mut _, v);
+            }
+        }
+    }
+
+    /// `dst = src + rows(adds) - rows(subs)` of `ft` `+ rows(t_adds) -
+    /// rows(t_subs)` of `w`; the length is a multiple of 128.
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn step_avx2(dst: &mut [i16], src: &[i16], ft: &[i16], adds: &[usize], subs: &[usize], w: &[i8], t_adds: &[usize], t_subs: &[usize]) {
+        unsafe {
+            let hl = dst.len();
+            debug_assert!(src.len() == hl && hl.is_multiple_of(128));
+            debug_assert!(adds.iter().chain(subs).all(|&r| (r + 1) * hl <= ft.len()));
+            debug_assert!(t_adds.iter().chain(t_subs).all(|&r| (r + 1) * hl <= w.len()));
+            let piece = |r: usize, at: usize| _mm256_loadu_si256(ft.as_ptr().add(r * hl + at) as *const _);
+            let threat = |r: usize, at: usize| _mm256_cvtepi8_epi16(_mm_loadu_si128(w.as_ptr().add(r * hl + at) as *const _));
+            for done in (0..hl).step_by(128) {
+                let mut v = [_mm256_setzero_si256(); 8];
+                for (k, v) in v.iter_mut().enumerate() {
+                    *v = _mm256_loadu_si256(src.as_ptr().add(done + 16 * k) as *const _);
+                }
+                for &r in adds {
+                    for (k, v) in v.iter_mut().enumerate() {
+                        *v = _mm256_add_epi16(*v, piece(r, done + 16 * k));
+                    }
+                }
+                for &r in subs {
+                    for (k, v) in v.iter_mut().enumerate() {
+                        *v = _mm256_sub_epi16(*v, piece(r, done + 16 * k));
+                    }
+                }
+                for &r in t_adds {
+                    for (k, v) in v.iter_mut().enumerate() {
+                        *v = _mm256_add_epi16(*v, threat(r, done + 16 * k));
+                    }
+                }
+                for &r in t_subs {
+                    for (k, v) in v.iter_mut().enumerate() {
+                        *v = _mm256_sub_epi16(*v, threat(r, done + 16 * k));
+                    }
+                }
+                for (k, v) in v.iter().enumerate() {
+                    _mm256_storeu_si256(dst.as_mut_ptr().add(done + 16 * k) as *mut _, *v);
+                }
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn add_acc_avx2(acc: &mut [i16], other: &[i16]) {
+        unsafe {
+            debug_assert!(acc.len() == other.len() && acc.len().is_multiple_of(16));
+            for at in (0..acc.len()).step_by(16) {
+                let p = acc.as_mut_ptr().add(at);
+                let v = _mm256_add_epi16(_mm256_loadu_si256(p as *const _), _mm256_loadu_si256(other.as_ptr().add(at) as *const _));
+                _mm256_storeu_si256(p as *mut _, v);
+            }
+        }
+    }
+
     #[target_feature(enable = "avx512f,avx512bw")]
     pub unsafe fn threats_avx512(acc: &mut [i16], w: &[i8], adds: &[usize], subs: &[usize]) {
         unsafe {
             let hl = acc.len();
             debug_assert!(adds.iter().chain(subs).all(|&r| (r + 1) * hl <= w.len()));
             let row = |r: usize, at: usize| _mm512_cvtepi8_epi16(_mm256_loadu_si256(w.as_ptr().add(r * hl + at) as *const _));
-            for at in (0..hl).step_by(32) {
+            // Eight registers at a time: each row is then read in long runs,
+            // which the processor's own prefetching follows.
+            let mut done = 0;
+            while done + 256 <= hl {
+                let p = acc.as_mut_ptr().add(done);
+                let mut v = [_mm512_setzero_si512(); 8];
+                for (k, v) in v.iter_mut().enumerate() {
+                    *v = _mm512_loadu_si512(p.add(32 * k) as *const _);
+                }
+                for &r in adds {
+                    for (k, v) in v.iter_mut().enumerate() {
+                        *v = _mm512_add_epi16(*v, row(r, done + 32 * k));
+                    }
+                }
+                for &r in subs {
+                    for (k, v) in v.iter_mut().enumerate() {
+                        *v = _mm512_sub_epi16(*v, row(r, done + 32 * k));
+                    }
+                }
+                for (k, v) in v.iter().enumerate() {
+                    _mm512_storeu_si512(p.add(32 * k) as *mut _, *v);
+                }
+                done += 256;
+            }
+            for at in (done..hl).step_by(32) {
                 let p = acc.as_mut_ptr().add(at);
                 let mut v = _mm512_loadu_si512(p as *const _);
                 for &r in adds {
@@ -491,7 +733,31 @@ mod x86 {
             let hl = acc.len();
             debug_assert!(adds.iter().chain(subs).all(|&r| (r + 1) * hl <= w.len()));
             let row = |r: usize, at: usize| _mm256_cvtepi8_epi16(_mm_loadu_si128(w.as_ptr().add(r * hl + at) as *const _));
-            for at in (0..hl).step_by(16) {
+            // Eight registers at a time: each row is then read in long runs,
+            // which the processor's own prefetching follows.
+            let mut done = 0;
+            while done + 128 <= hl {
+                let p = acc.as_mut_ptr().add(done);
+                let mut v = [_mm256_setzero_si256(); 8];
+                for (k, v) in v.iter_mut().enumerate() {
+                    *v = _mm256_loadu_si256(p.add(16 * k) as *const _);
+                }
+                for &r in adds {
+                    for (k, v) in v.iter_mut().enumerate() {
+                        *v = _mm256_add_epi16(*v, row(r, done + 16 * k));
+                    }
+                }
+                for &r in subs {
+                    for (k, v) in v.iter_mut().enumerate() {
+                        *v = _mm256_sub_epi16(*v, row(r, done + 16 * k));
+                    }
+                }
+                for (k, v) in v.iter().enumerate() {
+                    _mm256_storeu_si256(p.add(16 * k) as *mut _, *v);
+                }
+                done += 128;
+            }
+            for at in (done..hl).step_by(16) {
                 let p = acc.as_mut_ptr().add(at);
                 let mut v = _mm256_loadu_si256(p as *const _);
                 for &r in adds {
@@ -971,6 +1237,11 @@ struct CacheEntry {
     acc: Vec<i16>,
     by_color: [u64; 2],
     by_type: [u64; 7],
+    /// The threat inputs' sum for the same position, kept apart from the
+    /// pieces', and the threats it is the sum of (as `gen_threats` lists them).
+    thr: Vec<i16>,
+    thr_list: [u32; MAX_THREATS],
+    thr_n: usize,
 }
 
 /// Per-thread accumulators for a `BucketNet`, one pair per search ply.
@@ -993,13 +1264,22 @@ pub struct BucketState {
     thr_added: Vec<u32>,
     thr_removed: Vec<u32>,
     thr_keys: [u64; 2],
+    /// The rows of those threats, for each perspective.
+    thr_rows: Box<[ThreatStep; 2]>,
 }
 
 impl BucketState {
     pub fn new(net: &BucketNet, max_ply: usize) -> BucketState {
         let keys = net.input_buckets * 2;
         let cache = (0..2 * keys)
-            .map(|_| CacheEntry { acc: net.ft_b.clone(), by_color: [0; 2], by_type: [0; 7] })
+            .map(|_| CacheEntry {
+                acc: net.ft_b.clone(),
+                by_color: [0; 2],
+                by_type: [0; 7],
+                thr: vec![0; if net.thr_w.is_empty() { 0 } else { net.hl }],
+                thr_list: [0; MAX_THREATS],
+                thr_n: 0,
+            })
             .collect();
         BucketState {
             hl: net.hl,
@@ -1015,6 +1295,7 @@ impl BucketState {
             thr_added: Vec::with_capacity(MAX_THREATS),
             thr_removed: Vec::with_capacity(MAX_THREATS),
             thr_keys: [0; 2],
+            thr_rows: Box::new([ThreatStep::new(), ThreatStep::new()]),
         }
     }
 
@@ -1061,12 +1342,44 @@ impl BucketState {
         let at = (ply * 2 + persp) * hl;
         let dst = &mut self.acc[at..at + hl];
         crate::small::apply_refresh(dst, &mut e.acc, &net.ft_w, &adds[..na], &subs[..ns]);
-        // The cache holds the piece inputs alone; the threats are added whole.
+        // The threats' sum is cached apart from the pieces', and brought up to
+        // date by the threats that differ: few, when the cached position is
+        // near this one, as it is when the king steps from bucket to bucket.
         if !net.thr_w.is_empty() {
-            let (mut list, mut rows) = ([0u32; MAX_THREATS], [0usize; MAX_THREATS]);
+            let mut list = [0u32; MAX_THREATS];
             let n = gen_threats(pos, &mut list);
-            let n = threat_rows(&net.luts, &list[..n], persp, key, &mut rows);
-            apply_threats(dst, &net.thr_w, &rows[..n], &[]);
+            let (mut added, mut removed) = ([0u32; MAX_THREATS], [0u32; MAX_THREATS]);
+            let (mut na, mut ns) = (0, 0);
+            let old = &e.thr_list[..e.thr_n];
+            let (mut i, mut k) = (0, 0);
+            // Both lists are in ascending order.
+            while i < old.len() || k < n {
+                if k == n || (i < old.len() && old[i] < list[k]) {
+                    removed[ns] = old[i];
+                    ns += 1;
+                    i += 1;
+                } else if i == old.len() || list[k] < old[i] {
+                    added[na] = list[k];
+                    na += 1;
+                    k += 1;
+                } else {
+                    i += 1;
+                    k += 1;
+                }
+            }
+            if na + ns > n {
+                // Nothing like the cached position: cheaper from nothing.
+                e.thr.fill(0);
+                added = list;
+                (na, ns) = (n, 0);
+            }
+            let mut rows = ThreatStep::new();
+            rows.na = threat_rows(&net.luts, &added[..na], persp, key, &mut rows.a);
+            rows.ns = threat_rows(&net.luts, &removed[..ns], persp, key, &mut rows.s);
+            apply_threats(&mut e.thr, &net.thr_w, rows.adds(), rows.subs());
+            e.thr_list = list;
+            e.thr_n = n;
+            add_acc(dst, &e.thr);
         }
         self.key[ply][persp] = key;
         self.ok[ply][persp] = true;
@@ -1110,16 +1423,24 @@ impl BucketState {
         for &f in adds[..na].iter().chain(&subs[..ns]) {
             crate::small::prefetch_row_head(unsafe { tp.add(f * hl) });
         }
-        apply(dst, prev, net, &adds[..na], &subs[..ns]);
-        if !net.thr_w.is_empty() {
-            self.step_threats(net, p0, p1, j, persp, key);
+        if net.thr_w.is_empty() {
+            apply(dst, prev, net, &adds[..na], &subs[..ns]);
+        } else {
+            self.threat_step_rows(net, p0, p1, persp, key);
+            let rows = &self.thr_rows[persp];
+            let (lo, hi) = self.acc.split_at_mut(j * 2 * hl);
+            let prev = &lo[((j - 1) * 2 + persp) * hl..((j - 1) * 2 + persp + 1) * hl];
+            let dst = &mut hi[persp * hl..(persp + 1) * hl];
+            apply_step(dst, prev, net, &adds[..na], &subs[..ns], rows.adds(), rows.subs());
         }
         self.ok[j][persp] = true;
     }
 
-    /// The threat inputs' part of a step: the accumulator of `persp` at ply `j`
-    /// already has the piece inputs of `p1`, and the threats of `p0`.
-    fn step_threats(&mut self, net: &BucketNet, p0: &Position, p1: &Position, j: usize, persp: usize, key: usize) {
+    /// Finds the threat rows a step from `p0` to `p1` adds and removes for
+    /// `persp` (into `self.thr_rows[persp]`) and asks for them from memory, so
+    /// that they are on their way while the rest of the step is prepared.
+    #[inline(always)]
+    fn threat_step_rows(&mut self, net: &BucketNet, p0: &Position, p1: &Position, persp: usize, key: usize) {
         // Both perspectives use the same lists: found once per move.
         if self.thr_keys != [p0.key, p1.key] {
             let (mut added, mut removed) = (IdxList::<MAX_THREATS>::new(), IdxList::<MAX_THREATS>::new());
@@ -1130,16 +1451,16 @@ impl BucketState {
             self.thr_removed.extend_from_slice(removed.as_slice());
             self.thr_keys = [p0.key, p1.key];
         }
-        let (mut rows_a, mut rows_s) = ([0usize; MAX_THREATS], [0usize; MAX_THREATS]);
-        let na = threat_rows(&net.luts, &self.thr_added, persp, key, &mut rows_a);
-        let ns = threat_rows(&net.luts, &self.thr_removed, persp, key, &mut rows_s);
-        let at = (j * 2 + persp) * self.hl;
-        apply_threats(&mut self.acc[at..at + self.hl], &net.thr_w, &rows_a[..na], &rows_s[..ns]);
+        let rows = &mut self.thr_rows[persp];
+        rows.na = threat_rows(&net.luts, &self.thr_added, persp, key, &mut rows.a);
+        rows.ns = threat_rows(&net.luts, &self.thr_removed, persp, key, &mut rows.s);
+        let w = net.thr_w.as_ptr();
+        for &r in rows.adds().iter().chain(rows.subs()) {
+            prefetch_threat_row(w.wrapping_add(r * self.hl));
+        }
     }
 
-    /// Ensure `self.acc[ply][persp]` is up to date. If a king move changed
-    /// `persp`'s bucket anywhere since the last computed ancestor, refresh
-    /// directly at `ply` instead of refreshing an intermediate ply and stepping.
+    /// Ensure `self.acc[ply][persp]` is up to date.
     fn ensure(&mut self, net: &BucketNet, stack: &[Position], ply: usize, persp: usize) {
         if self.ok[ply][persp] {
             return;
@@ -1152,12 +1473,18 @@ impl BucketState {
             self.refresh(net, &stack[ply], ply, persp);
             return;
         }
+        // If the king changed bucket on the way, refresh where the positions
+        // with the final key begin and step from there. The plies between are
+        // then computed too, and the next evaluation in this subtree steps
+        // from one of them instead of refreshing again.
         let base_key = self.key[k][persp];
-        for j in k + 1..=ply {
-            if net.king_key(&stack[j], persp) != base_key {
-                self.refresh(net, &stack[ply], ply, persp);
-                return;
+        if (k + 1..=ply).any(|j| net.king_key(&stack[j], persp) != base_key) {
+            let target = net.king_key(&stack[ply], persp);
+            k = ply;
+            while net.king_key(&stack[k - 1], persp) == target {
+                k -= 1;
             }
+            self.refresh(net, &stack[k], k, persp);
         }
         for j in k + 1..=ply {
             self.step_persp(net, &stack[j - 1], &stack[j], j, persp);
@@ -1217,15 +1544,22 @@ impl BucketState {
                             crate::small::prefetch_row_head(unsafe { tp.add(f * hl) });
                         }
                     }
+                    let threats = !net.thr_w.is_empty();
+                    if threats {
+                        self.threat_step_rows(net, p0, p1, 0, k0);
+                        self.threat_step_rows(net, p0, p1, 1, k1);
+                    }
+                    let rows = &self.thr_rows;
+                    let (lo, hi) = self.acc.split_at_mut(ply * 2 * hl);
                     for persp in 0..2 {
                         let prev = &lo[((ply - 1) * 2 + persp) * hl..((ply - 1) * 2 + persp + 1) * hl];
                         let dst = &mut hi[persp * hl..(persp + 1) * hl];
-                        apply(dst, prev, net, &adds[persp][..na[persp]], &subs[persp][..ns[persp]]);
+                        if threats {
+                            apply_step(dst, prev, net, &adds[persp][..na[persp]], &subs[persp][..ns[persp]], rows[persp].adds(), rows[persp].subs());
+                        } else {
+                            apply(dst, prev, net, &adds[persp][..na[persp]], &subs[persp][..ns[persp]]);
+                        }
                     }
-                }
-                if changed != 0 && !net.thr_w.is_empty() {
-                    self.step_threats(net, p0, p1, ply, 0, k0);
-                    self.step_threats(net, p0, p1, ply, 1, k1);
                 }
                 self.ok[ply] = [true, true];
             } else {
@@ -1591,7 +1925,8 @@ mod tests {
 
     #[test]
     fn threat_kernels_match_scalar() {
-        let hl = 192;
+        // A whole block of registers and a remainder, at either width.
+        let hl = 320;
         let mut seed = 0x1234_5678_9ABC_DEF1u64;
         let mut rnd = move || {
             seed ^= seed << 13;
@@ -1614,6 +1949,55 @@ mod tests {
             let mut got = start.clone();
             unsafe { x86::threats_avx2(&mut got, &w, &adds, &subs) };
             assert_eq!(got, want);
+        }
+    }
+
+    #[test]
+    fn one_pass_step_matches_two_passes() {
+        let hl = 256;
+        let mut seed = 0x0F1E_2D3C_4B5A_6978u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 24) as i64
+        };
+        let ft: Vec<i16> = (0..30 * hl).map(|_| (rnd() % 300) as i16).collect();
+        let w: Vec<i8> = (0..40 * hl).map(|_| (rnd() % 128) as i8).collect();
+        let src: Vec<i16> = (0..hl).map(|_| (rnd() % 2000) as i16).collect();
+        let mut pick = |n: usize, rows: i64| (0..n).map(|_| (rnd() % rows) as usize).collect::<Vec<usize>>();
+        let (adds, subs, t_adds, t_subs) = (pick(2, 30), pick(3, 30), pick(11, 40), pick(7, 40));
+        let mut want = src.clone();
+        for &r in &adds {
+            want.iter_mut().zip(&ft[r * hl..]).for_each(|(a, &x)| *a += x);
+        }
+        for &r in &subs {
+            want.iter_mut().zip(&ft[r * hl..]).for_each(|(a, &x)| *a -= x);
+        }
+        apply_threats_scalar(&mut want, &w, &t_adds, &t_subs);
+        assert_ne!(want, src);
+        let sum: Vec<i16> = src.iter().zip(&want).map(|(&a, &b)| a + b).collect();
+        let mut got = src.clone();
+        add_acc(&mut got, &want);
+        assert_eq!(got, sum);
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx2") {
+                let mut got = vec![0i16; hl];
+                unsafe { x86::step_avx2(&mut got, &src, &ft, &adds, &subs, &w, &t_adds, &t_subs) };
+                assert_eq!(got, want);
+                let mut got = src.clone();
+                unsafe { x86::add_acc_avx2(&mut got, &want) };
+                assert_eq!(got, sum);
+            }
+            if std::arch::is_x86_feature_detected!("avx512bw") {
+                let mut got = vec![0i16; hl];
+                unsafe { x86::step_avx512(&mut got, &src, &ft, &adds, &subs, &w, &t_adds, &t_subs) };
+                assert_eq!(got, want);
+                let mut got = src.clone();
+                unsafe { x86::add_acc_avx512(&mut got, &want) };
+                assert_eq!(got, sum);
+            }
         }
     }
 
