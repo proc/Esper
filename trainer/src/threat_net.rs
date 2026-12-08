@@ -32,7 +32,10 @@ use bullet_trainer::{
 };
 use bulletformat::ChessBoard;
 
-use crate::{L1_BIAS_INIT, L2, L3, OUTPUT_BUCKETS, PRODUCT_SCALE, Q0, SCALE, head_params, l2_inputs, threats};
+use crate::{
+    L1_BIAS_INIT, L2, L2_BIAS_INIT, L3, LinearWarmup, OUTPUT_BUCKETS, PRODUCT_SCALE, Q0, SCALE, WARMUP_BATCHES,
+    head_params, l1_scale, l2_inputs, l2_scale, threats,
+};
 
 /// Most threat inputs given for one position; the few positions with more
 /// (several promoted queens) lose the extra ones.
@@ -90,14 +93,25 @@ fn definition(inputs: &ModelInputs<Inputs>, hl: usize, ib: usize, qat: bool, dua
             l0t = l0t.faux_quantise(Q0 as f32, true);
         }
 
+        let s1 = l1_scale(dual);
+        let s2 = l2_scale(dual);
+        let l1_std = if dual { (1.0 / hl as f32).sqrt() / s1 } else { (2.0 / hl as f32).sqrt() };
         let l1w = builder.new_weights(
             "l1w",
             (OUTPUT_BUCKETS * L2, hl),
-            InitSettings::Normal { mean: 0.0, stdev: (2.0 / hl as f32).sqrt() },
+            InitSettings::Normal { mean: 0.0, stdev: l1_std },
         );
         let l1_bias = if dual { InitSettings::Normal { mean: L1_BIAS_INIT, stdev: 0.0 } } else { InitSettings::Zeroed };
         let l1b = builder.new_weights("l1b", (OUTPUT_BUCKETS * L2, 1), l1_bias);
-        let l2 = builder.new_affine("l2", l2_inputs(dual), OUTPUT_BUCKETS * L3);
+        let l2_in = l2_inputs(dual);
+        let l2_std = (1.0 / l2_in as f32).sqrt() / s2;
+        let l2w = builder.new_weights(
+            "l2w",
+            (OUTPUT_BUCKETS * L3, l2_in),
+            InitSettings::Normal { mean: 0.0, stdev: l2_std },
+        );
+        let l2_bias = if dual { InitSettings::Normal { mean: L2_BIAS_INIT, stdev: 0.0 } } else { InitSettings::Zeroed };
+        let l2b = builder.new_weights("l2b", (OUTPUT_BUCKETS * L3, 1), l2_bias);
         let l3 = builder.new_affine("l3", L3, OUTPUT_BUCKETS);
 
         let ft = |pieces, threats, start, end| {
@@ -111,9 +125,11 @@ fn definition(inputs: &ModelInputs<Inputs>, hl: usize, ib: usize, qat: bool, dua
             // Products are >= 0, so truncating is the engine's shift.
             hl1 = hl1.faux_quantise(PRODUCT_SCALE, false);
         }
-        let x = (l1w.matmul(hl1) + l1b).select(output_buckets);
+        let l1w_eff = if dual { l1w * s1 } else { l1w };
+        let x = (l1w_eff.matmul(hl1) + l1b).select(output_buckets);
         let hl2 = if dual { x.screlu().concat(x.crelu()) } else { x.screlu() };
-        let hl3 = l2.forward(hl2).select(output_buckets).screlu();
+        let l2w_eff = if dual { l2w * s2 } else { l2w };
+        let hl3 = (l2w_eff.matmul(hl2) + l2b).select(output_buckets).screlu();
         let out = l3.forward(hl3).select(output_buckets);
         let loss = out.sigmoid().squared_error(target);
         (Some(loss.reduce_sum_batch()), vec![("output".to_string(), out)])
@@ -122,7 +138,9 @@ fn definition(inputs: &ModelInputs<Inputs>, hl: usize, ib: usize, qat: bool, dua
 
 /// quantised.bin: the plain network's layers in its order, with the threat
 /// weights (i8, rows of `hl`) after the feature biases.
-fn saved_format(ib: usize) -> Vec<SavedFormat> {
+fn saved_format(ib: usize, dual: bool) -> Vec<SavedFormat> {
+    let s1 = l1_scale(dual);
+    let s2 = l2_scale(dual);
     vec![
         SavedFormat::id("l0w")
             .transform(move |store, weights| {
@@ -133,9 +151,9 @@ fn saved_format(ib: usize) -> Vec<SavedFormat> {
             .quantise::<i16>(Q0),
         SavedFormat::id("l0b").round().quantise::<i16>(Q0),
         SavedFormat::id("l0t").round().quantise::<i8>(Q0),
-        SavedFormat::id("l1w").transpose(),
+        SavedFormat::id("l1w").transform(move |_, w| w.into_iter().map(|v| v * s1).collect()).transpose(),
         SavedFormat::id("l1b"),
-        SavedFormat::id("l2w").transpose(),
+        SavedFormat::id("l2w").transform(move |_, w| w.into_iter().map(|v| v * s2).collect()).transpose(),
         SavedFormat::id("l2b"),
         SavedFormat::id("l3w").transpose(),
         SavedFormat::id("l3b"),
@@ -230,7 +248,7 @@ pub fn run(cfg: &Config, reader: impl DataReader<ChessBoard>) -> Result<(), Stri
     if let Some(ckpt) = &cfg.resume {
         optimiser.load_from_checkpoint(&format!("{ckpt}/optimiser_state")).map_err(|e| format!("{ckpt}: {e:?}"))?;
     }
-    let format = saved_format(ib);
+    let format = saved_format(ib, cfg.dual);
     let _ = std::fs::create_dir_all(&cfg.out);
     let schedule = TrainingSchedule {
         steps: TrainingSteps {
@@ -239,8 +257,11 @@ pub fn run(cfg: &Config, reader: impl DataReader<ChessBoard>) -> Result<(), Stri
             start_superbatch: cfg.start,
             end_superbatch: cfg.stop,
         },
-        lr_schedule: lr::CosineDecayLR { initial_lr: cfg.lr, final_lr: cfg.final_lr, final_superbatch: cfg.superbatches }
-            .boxed(),
+        lr_schedule: LinearWarmup {
+            inner: lr::CosineDecayLR { initial_lr: cfg.lr, final_lr: cfg.final_lr, final_superbatch: cfg.superbatches },
+            warmup_batches: if cfg.dual { WARMUP_BATCHES } else { 0 },
+        }
+        .boxed(),
         log_rate: 128,
         track_grad_norms: false,
     };

@@ -77,10 +77,53 @@ const SCALE: i32 = 400;
 /// checkpoints.
 const L1_BIAS_INIT: f32 = 0.1;
 const L1_CLIP: f32 = 1.0;
+/// Effective learning-rate multipliers for dense head weights under `dual`:
+/// `l1w` sees 1,024 non-negative pairwise inputs every batch (vs sparse 1-in-1000
+/// feature updates in `l0`), so full `lr` shifts `l1w @ hl1` ~30-150x faster than
+/// `l1b` and slams neurons permanently below zero. Multiplying `l1w` by `s` in
+/// the graph cancels in Adam's `m / sqrt(v)` and scales `W_eff = s * l1w`'s step
+/// by `s` without changing AdamW or the engine format.
+const L1_LR_SCALE: f32 = 0.05;
+const L2_LR_SCALE: f32 = 0.2;
+const L2_BIAS_INIT: f32 = 0.1;
+/// Linear LR warmup across the start of superbatch 1 so bullet's uncorrected
+/// AdamW `velocity` (`beta2 = 0.999`) warms up before `lr` hits full speed.
+const WARMUP_BATCHES: usize = 1000;
+
+/// True linear warmup over the first `warmup_batches` of superbatch 1,
+/// delegating to `inner` afterwards. (bullet's `lr::Warmup` is hyperbolic.)
+#[derive(Clone, Debug)]
+pub struct LinearWarmup<LR: lr::LrScheduler> {
+    pub inner: LR,
+    pub warmup_batches: usize,
+}
+
+impl<LR: lr::LrScheduler> lr::LrScheduler for LinearWarmup<LR> {
+    fn lr(&self, batch: usize, superbatch: usize) -> f32 {
+        let base = self.inner.lr(batch, superbatch);
+        if superbatch == 1 && batch < self.warmup_batches {
+            base * ((batch + 1) as f32 / self.warmup_batches as f32)
+        } else {
+            base
+        }
+    }
+
+    fn colourful(&self) -> String {
+        format!("{}, linear warmup {} batches", self.inner.colourful(), self.warmup_batches)
+    }
+}
 
 /// Layer 2's input count.
 const fn l2_inputs(dual: bool) -> usize {
     if dual { 2 * L2 } else { L2 }
+}
+
+const fn l1_scale(dual: bool) -> f32 {
+    if dual { L1_LR_SCALE } else { 1.0 }
+}
+
+const fn l2_scale(dual: bool) -> f32 {
+    if dual { L2_LR_SCALE } else { 1.0 }
 }
 
 fn dual(kv: &HashMap<String, String>) -> Result<bool, String> {
@@ -97,8 +140,9 @@ fn head_params(dual: bool) -> Vec<(&'static str, AdamWParams)> {
         return Vec::new();
     }
     let no_decay = AdamWParams { decay: 0.0, ..Default::default() };
-    let l1w = AdamWParams { max_weight: L1_CLIP, min_weight: -L1_CLIP, ..no_decay };
-    vec![("l1w", l1w), ("l1b", no_decay), ("l2w", no_decay), ("l2b", no_decay), ("l3w", no_decay), ("l3b", no_decay)]
+    let l1w = AdamWParams { max_weight: L1_CLIP / L1_LR_SCALE, min_weight: -L1_CLIP / L1_LR_SCALE, ..no_decay };
+    let l2w = AdamWParams { max_weight: 1.98 / L2_LR_SCALE, min_weight: -1.98 / L2_LR_SCALE, ..no_decay };
+    vec![("l1w", l1w), ("l1b", no_decay), ("l2w", l2w), ("l2b", no_decay), ("l3w", no_decay), ("l3b", no_decay)]
 }
 
 /// King buckets for the king's square on files a-d, from the perspective's own
@@ -156,6 +200,8 @@ macro_rules! make_trainer {
         let ib: usize = get_num_buckets(&layout);
         let qat: bool = $qat;
         let dual: bool = $dual;
+        let s1: f32 = l1_scale(dual);
+        let s2: f32 = l2_scale(dual);
         let mut trainer = ValueTrainerBuilder::default()
             .dual_perspective()
             .optimiser(AdamW)
@@ -172,9 +218,9 @@ macro_rules! make_trainer {
                     .quantise::<i16>(Q0),
                 SavedFormat::id("l0b").round().quantise::<i16>(Q0),
                 // One row of `hl` inputs per output (bucket-major).
-                SavedFormat::id("l1w").transpose(),
+                SavedFormat::id("l1w").transform(move |_, w| w.into_iter().map(|v| v * s1).collect()).transpose(),
                 SavedFormat::id("l1b"),
-                SavedFormat::id("l2w").transpose(),
+                SavedFormat::id("l2w").transform(move |_, w| w.into_iter().map(|v| v * s2).collect()).transpose(),
                 SavedFormat::id("l2b"),
                 SavedFormat::id("l3w").transpose(),
                 SavedFormat::id("l3b"),
@@ -190,15 +236,25 @@ macro_rules! make_trainer {
                     l0.bias = l0.bias.faux_quantise(Q0 as f32, true);
                 }
 
+                let l1_std = if dual { (1.0 / hl as f32).sqrt() / s1 } else { (2.0 / hl as f32).sqrt() };
                 let l1w = builder.new_weights(
                     "l1w",
                     Shape::new(OUTPUT_BUCKETS * L2, hl),
-                    InitSettings::Normal { mean: 0.0, stdev: (2.0 / hl as f32).sqrt() },
+                    InitSettings::Normal { mean: 0.0, stdev: l1_std },
                 );
                 let l1_bias =
                     if dual { InitSettings::Normal { mean: L1_BIAS_INIT, stdev: 0.0 } } else { InitSettings::Zeroed };
                 let l1b = builder.new_weights("l1b", Shape::new(OUTPUT_BUCKETS * L2, 1), l1_bias);
-                let l2 = builder.new_affine("l2", l2_inputs(dual), OUTPUT_BUCKETS * L3);
+                let l2_in = l2_inputs(dual);
+                let l2_std = if dual { (1.0 / l2_in as f32).sqrt() / s2 } else { (1.0 / l2_in as f32).sqrt() };
+                let l2w = builder.new_weights(
+                    "l2w",
+                    Shape::new(OUTPUT_BUCKETS * L3, l2_in),
+                    InitSettings::Normal { mean: 0.0, stdev: l2_std },
+                );
+                let l2_bias =
+                    if dual { InitSettings::Normal { mean: L2_BIAS_INIT, stdev: 0.0 } } else { InitSettings::Zeroed };
+                let l2b = builder.new_weights("l2b", Shape::new(OUTPUT_BUCKETS * L3, 1), l2_bias);
                 let l3 = builder.new_affine("l3", L3, OUTPUT_BUCKETS);
 
                 let ft = |input, start, end| l0.slice(start, end).forward(input).crelu();
@@ -210,9 +266,11 @@ macro_rules! make_trainer {
                     // Products are >= 0, so truncating is the engine's shift.
                     hl1 = hl1.faux_quantise(PRODUCT_SCALE, false);
                 }
-                let x = (l1w.matmul(hl1) + l1b).select(output_buckets);
+                let l1w_eff = if dual { l1w * s1 } else { l1w };
+                let x = (l1w_eff.matmul(hl1) + l1b).select(output_buckets);
                 let hl2 = if dual { x.screlu().concat(x.crelu()) } else { x.screlu() };
-                let hl3 = l2.forward(hl2).select(output_buckets).screlu();
+                let l2w_eff = if dual { l2w * s2 } else { l2w };
+                let hl3 = (l2w_eff.matmul(hl2) + l2b).select(output_buckets).screlu();
                 l3.forward(hl3).select(output_buckets)
             });
         // The factoriser is added to every bucket's weights: keep both small
@@ -530,7 +588,10 @@ fn train(args: &[String]) -> Result<(), String> {
             end_superbatch: stop,
         },
         wdl_scheduler: wdl::ConstantWDL { value: wdl },
-        lr_scheduler: lr::CosineDecayLR { initial_lr, final_lr, final_superbatch: superbatches },
+        lr_scheduler: LinearWarmup {
+            inner: lr::CosineDecayLR { initial_lr, final_lr, final_superbatch: superbatches },
+            warmup_batches: if dual && !small { WARMUP_BATCHES } else { 0 },
+        },
         save_rate,
     };
     let settings = LocalSettings { threads, test_set: None, output_directory: &out, batch_queue_size: 32 };
