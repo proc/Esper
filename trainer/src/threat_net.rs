@@ -10,6 +10,8 @@
 //! bullet's ready-made value trainer gives a network one set of inputs per
 //! perspective, so this is built from the parts underneath it.
 
+use std::{collections::BTreeMap, sync::Arc};
+
 use bullet::{
     game::{
         inputs::{ChessBucketsMirrored, SparseInputType, get_num_buckets},
@@ -18,15 +20,19 @@ use bullet::{
     trainer::schedule::lr::{self, LrScheduler},
     value::save::save_to_checkpoint,
 };
+use bullet_compiler::tensor::{DType, IRTrace, TType, TValue};
+use bullet_gpu::{
+    buffer::Buffer,
+    kernel::{CompiledKernel, KernelSrc},
+    pointwise::PointwiseBuilder,
+    runtime::{Device, DeviceProps, Gpu, Stream},
+};
 use bullet_trainer::{
     model::{
         DenseInput, InitSettings, ModelDefinition, ModelEvaluator, ModelInputs, ModelInputsMapper, ModelWeights,
         SavedFormat, SparseInput,
     },
-    optimiser::{
-        Optimiser,
-        adam::{AdamW, AdamWParams},
-    },
+    optimiser::{Optimiser, OptimiserState, OptimiserUpdateSync, adam::AdamWParams, utils},
     reader::{DataReader, ReadMapLoader},
     run::{DefaultDevice, HostPool, TrainingSchedule, TrainingSteps, train},
 };
@@ -36,6 +42,141 @@ use crate::{
     L1_BIAS_INIT, L2, L2_BIAS_INIT, L3, LinearWarmup, OUTPUT_BUCKETS, PRODUCT_SCALE, Q0, SCALE, WARMUP_BATCHES,
     head_params, l1_scale, l2_inputs, l2_scale, threats,
 };
+
+/// AdamW with a per-weight learning-rate multiplier (`lr_scale`) folded directly
+/// into the GPU update kernel — zero extra forward/backward ops and identical
+/// checkpoint layout (`momentum.bin` / `velocity.bin`) to bullet's `AdamW`.
+#[derive(Clone, Copy, Debug)]
+struct ScaledAdamWParams {
+    decay: f32,
+    beta1: f32,
+    beta2: f32,
+    min_weight: f32,
+    max_weight: f32,
+    lr_scale: f32,
+}
+
+impl Default for ScaledAdamWParams {
+    fn default() -> Self {
+        Self::from_adamw(AdamWParams::default(), 1.0)
+    }
+}
+
+impl ScaledAdamWParams {
+    fn from_adamw(p: AdamWParams, lr_scale: f32) -> Self {
+        Self { decay: p.decay, beta1: p.beta1, beta2: p.beta2, min_weight: p.min_weight, max_weight: p.max_weight, lr_scale }
+    }
+
+    fn build(&self, size: usize, props: &DeviceProps) -> Result<KernelSrc, IRTrace> {
+        let (builder, p2size) = PointwiseBuilder::vectorised(size);
+        let scalar = TType::new(1, DType::F32);
+        let ty = TType::new(size, DType::F32);
+
+        let adj_buf = builder.new_buffer(scalar);
+        let rate_buf = builder.new_buffer(scalar);
+        let grad_buf = builder.new_buffer(ty);
+        let weight_buf = builder.new_buffer(ty);
+        let momentum_buf = builder.new_buffer(ty);
+        let velocity_buf = builder.new_buffer(ty);
+
+        let adj = adj_buf.read(0, 0).splat(p2size);
+        let rate = rate_buf.read(0, 0).splat(p2size) * self.lr_scale;
+
+        let tid = builder.tid();
+        let grad = adj * grad_buf.read(tid, p2size);
+        let weight = weight_buf.read(tid, p2size);
+        let momentum = momentum_buf.read(tid, p2size);
+        let velocity = velocity_buf.read(tid, p2size);
+
+        let weight = weight * (1.0 - self.decay * rate);
+        let momentum = self.beta1 * momentum + (1.0 - self.beta1) * grad;
+        let velocity = self.beta2 * velocity + (1.0 - self.beta2) * grad * grad;
+
+        let step = momentum * (velocity.sqrt() + 1e-8).recip();
+        let weight = (weight - rate * step).max(self.min_weight).min(self.max_weight);
+
+        weight_buf.write(tid, weight);
+        momentum_buf.write(tid, momentum);
+        velocity_buf.write(tid, velocity);
+
+        builder.ir().eliminate_common_subexprs()?;
+        unsafe { Ok(builder.inner().lower("scaled_adamw".to_string(), props)?) }
+    }
+}
+
+struct ScaledAdamW<G: Gpu> {
+    momentum: Arc<Buffer<G>>,
+    velocity: Arc<Buffer<G>>,
+    op: CompiledKernel<G>,
+}
+
+impl<G: Gpu> OptimiserState<G> for ScaledAdamW<G> {
+    type Params = ScaledAdamWParams;
+
+    fn new(device: &Arc<Device<G>>, size: usize, params: Self::Params) -> Result<Self, G::Error> {
+        if params.max_weight < params.min_weight {
+            return Err(format!("Invalid clipping: {} >= {}", params.min_weight, params.max_weight).into());
+        }
+        let op = params.build(size, device.props()).unwrap().compile(device.clone())?;
+        Ok(Self {
+            momentum: Buffer::from_host(device, &TValue::zeros(DType::F32, size))?,
+            velocity: Buffer::from_host(device, &TValue::zeros(DType::F32, size))?,
+            op,
+        })
+    }
+
+    fn update<'a>(
+        &'a mut self,
+        stream: &Arc<Stream<G>>,
+        weights: Arc<Buffer<G>>,
+        grads: Arc<Buffer<G>>,
+        gradient_factor: Arc<Buffer<G>>,
+        learning_rate: Arc<Buffer<G>>,
+    ) -> Result<OptimiserUpdateSync<'a, G>, G::Error> {
+        let mut sync = OptimiserUpdateSync::default();
+        sync.push_kernel(self.op.execute(
+            stream.clone(),
+            vec![gradient_factor, learning_rate, grads],
+            vec![weights, self.momentum.clone(), self.velocity.clone()],
+        )?);
+        Ok(sync)
+    }
+
+    fn reset(&mut self) -> Result<(), G::Error> {
+        let size = self.momentum.size();
+        self.momentum.copy_from_host(&TValue::zeros(DType::F32, size))?;
+        self.velocity.copy_from_host(&TValue::zeros(DType::F32, size))?;
+        Ok(())
+    }
+
+    fn write_to_checkpoint(map: &BTreeMap<String, &Self>, path: &str) -> Result<(), G::Error> {
+        let momentum: Vec<_> = map.iter().map(|(id, s)| (id, &s.momentum)).collect();
+        let velocity: Vec<_> = map.iter().map(|(id, s)| (id, &s.velocity)).collect();
+        utils::write_weights_to_file::<G>(&momentum, &format!("{path}/momentum.bin"))?;
+        utils::write_weights_to_file::<G>(&velocity, &format!("{path}/velocity.bin"))
+    }
+
+    fn load_from_checkpoint(map: &mut BTreeMap<String, &mut Self>, path: &str) -> Result<(), G::Error> {
+        let mut momentum = utils::load_weights_from_file(&format!("{path}/momentum.bin"));
+        let mut velocity = utils::load_weights_from_file(&format!("{path}/velocity.bin"));
+        momentum.sort_by_key(|(id, _)| id.clone());
+        velocity.sort_by_key(|(id, _)| id.clone());
+        for ((id1, mom), (id2, vel)) in momentum.into_iter().zip(velocity) {
+            assert_eq!(id1, id2);
+            let single = map.get_mut(&id1).unwrap();
+            single.momentum.copy_from_host(&TValue::F32(mom))?;
+            single.velocity.copy_from_host(&TValue::F32(vel))?;
+        }
+        Ok(())
+    }
+
+    fn set_params(&mut self, params: Self::Params) -> Result<(), G::Error> {
+        let size = self.momentum.size();
+        let device = self.momentum.device();
+        self.op = params.build(size, device.props()).unwrap().compile(device)?;
+        Ok(())
+    }
+}
 
 /// Most threat inputs given for one position; the few positions with more
 /// (several promoted queens) lose the extra ones.
@@ -93,9 +234,7 @@ fn definition(inputs: &ModelInputs<Inputs>, hl: usize, ib: usize, qat: bool, dua
             l0t = l0t.faux_quantise(Q0 as f32, true);
         }
 
-        let s1 = l1_scale(dual);
-        let s2 = l2_scale(dual);
-        let l1_std = if dual { (1.0 / hl as f32).sqrt() / s1 } else { (2.0 / hl as f32).sqrt() };
+        let l1_std = if dual { (1.0 / hl as f32).sqrt() } else { (2.0 / hl as f32).sqrt() };
         let l1w = builder.new_weights(
             "l1w",
             (OUTPUT_BUCKETS * L2, hl),
@@ -104,11 +243,10 @@ fn definition(inputs: &ModelInputs<Inputs>, hl: usize, ib: usize, qat: bool, dua
         let l1_bias = if dual { InitSettings::Normal { mean: L1_BIAS_INIT, stdev: 0.0 } } else { InitSettings::Zeroed };
         let l1b = builder.new_weights("l1b", (OUTPUT_BUCKETS * L2, 1), l1_bias);
         let l2_in = l2_inputs(dual);
-        let l2_std = (1.0 / l2_in as f32).sqrt() / s2;
         let l2w = builder.new_weights(
             "l2w",
             (OUTPUT_BUCKETS * L3, l2_in),
-            InitSettings::Normal { mean: 0.0, stdev: l2_std },
+            InitSettings::Normal { mean: 0.0, stdev: (1.0 / l2_in as f32).sqrt() },
         );
         let l2_bias = if dual { InitSettings::Normal { mean: L2_BIAS_INIT, stdev: 0.0 } } else { InitSettings::Zeroed };
         let l2b = builder.new_weights("l2b", (OUTPUT_BUCKETS * L3, 1), l2_bias);
@@ -125,11 +263,9 @@ fn definition(inputs: &ModelInputs<Inputs>, hl: usize, ib: usize, qat: bool, dua
             // Products are >= 0, so truncating is the engine's shift.
             hl1 = hl1.faux_quantise(PRODUCT_SCALE, false);
         }
-        let l1w_eff = if dual { l1w * s1 } else { l1w };
-        let x = (l1w_eff.matmul(hl1) + l1b).select(output_buckets);
+        let x = (l1w.matmul(hl1) + l1b).select(output_buckets);
         let hl2 = if dual { x.screlu().concat(x.crelu()) } else { x.screlu() };
-        let l2w_eff = if dual { l2w * s2 } else { l2w };
-        let hl3 = (l2w_eff.matmul(hl2) + l2b).select(output_buckets).screlu();
+        let hl3 = (l2w.matmul(hl2) + l2b).select(output_buckets).screlu();
         let out = l3.forward(hl3).select(output_buckets);
         let loss = out.sigmoid().squared_error(target);
         (Some(loss.reduce_sum_batch()), vec![("output".to_string(), out)])
@@ -138,9 +274,7 @@ fn definition(inputs: &ModelInputs<Inputs>, hl: usize, ib: usize, qat: bool, dua
 
 /// quantised.bin: the plain network's layers in its order, with the threat
 /// weights (i8, rows of `hl`) after the feature biases.
-fn saved_format(ib: usize, dual: bool) -> Vec<SavedFormat> {
-    let s1 = l1_scale(dual);
-    let s2 = l2_scale(dual);
+fn saved_format(ib: usize) -> Vec<SavedFormat> {
     vec![
         SavedFormat::id("l0w")
             .transform(move |store, weights| {
@@ -151,9 +285,9 @@ fn saved_format(ib: usize, dual: bool) -> Vec<SavedFormat> {
             .quantise::<i16>(Q0),
         SavedFormat::id("l0b").round().quantise::<i16>(Q0),
         SavedFormat::id("l0t").round().quantise::<i8>(Q0),
-        SavedFormat::id("l1w").transform(move |_, w| w.into_iter().map(|v| v * s1).collect()).transpose(),
+        SavedFormat::id("l1w").transpose(),
         SavedFormat::id("l1b"),
-        SavedFormat::id("l2w").transform(move |_, w| w.into_iter().map(|v| v * s2).collect()).transpose(),
+        SavedFormat::id("l2w").transpose(),
         SavedFormat::id("l2b"),
         SavedFormat::id("l3w").transpose(),
         SavedFormat::id("l3b"),
@@ -224,17 +358,32 @@ macro_rules! optimiser {
         let defn = definition($inputs, $hl, $ib, $qat, $dual);
         let weights = ModelWeights::new(&defn, 0x5EED);
         let device = DefaultDevice::new(0).unwrap();
-        let mut optimiser = Optimiser::<_, AdamW<_>>::new(defn, weights, device, AdamWParams::default()).unwrap();
+        let mut optimiser = Optimiser::<_, ScaledAdamW<_>>::new(defn, weights, device, ScaledAdamWParams::default()).unwrap();
         // The factoriser is added to every bucket's weights: keep both small
         // enough that their sum still fits the i16 range after scaling by Q0.
-        let clip = AdamWParams { max_weight: 0.99, min_weight: -0.99, ..Default::default() };
+        let clip = ScaledAdamWParams::from_adamw(AdamWParams { max_weight: 0.99, min_weight: -0.99, ..Default::default() }, 1.0);
         optimiser.set_params_for_weight("l0w", clip);
         optimiser.set_params_for_weight("l0f", clip);
         let i8_range = 127.0 / Q0 as f32;
-        let clip = AdamWParams { max_weight: i8_range, min_weight: -i8_range, ..Default::default() };
+        let clip = ScaledAdamWParams::from_adamw(AdamWParams { max_weight: i8_range, min_weight: -i8_range, ..Default::default() }, 1.0);
         optimiser.set_params_for_weight("l0t", clip);
-        for (id, params) in head_params($dual) {
-            optimiser.set_params_for_weight(id, params);
+        for (id, mut params) in head_params($dual) {
+            let scale = match id {
+                "l1w" => {
+                    let s = l1_scale($dual);
+                    params.min_weight *= s;
+                    params.max_weight *= s;
+                    s
+                }
+                "l2w" => {
+                    let s = l2_scale($dual);
+                    params.min_weight *= s;
+                    params.max_weight *= s;
+                    s
+                }
+                _ => 1.0,
+            };
+            optimiser.set_params_for_weight(id, ScaledAdamWParams::from_adamw(params, scale));
         }
         optimiser
     }};
@@ -248,7 +397,7 @@ pub fn run(cfg: &Config, reader: impl DataReader<ChessBoard>) -> Result<(), Stri
     if let Some(ckpt) = &cfg.resume {
         optimiser.load_from_checkpoint(&format!("{ckpt}/optimiser_state")).map_err(|e| format!("{ckpt}: {e:?}"))?;
     }
-    let format = saved_format(ib, cfg.dual);
+    let format = saved_format(ib);
     let _ = std::fs::create_dir_all(&cfg.out);
     let schedule = TrainingSchedule {
         steps: TrainingSteps {

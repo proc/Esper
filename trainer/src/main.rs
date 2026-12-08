@@ -266,11 +266,17 @@ macro_rules! make_trainer {
                     // Products are >= 0, so truncating is the engine's shift.
                     hl1 = hl1.faux_quantise(PRODUCT_SCALE, false);
                 }
-                let l1w_eff = if dual { l1w * s1 } else { l1w };
-                let x = (l1w_eff.matmul(hl1) + l1b).select(output_buckets);
+                let x = if dual {
+                    l1w.matmul(hl1).select(output_buckets) * s1 + l1b.select(output_buckets)
+                } else {
+                    (l1w.matmul(hl1) + l1b).select(output_buckets)
+                };
                 let hl2 = if dual { x.screlu().concat(x.crelu()) } else { x.screlu() };
-                let l2w_eff = if dual { l2w * s2 } else { l2w };
-                let hl3 = (l2w_eff.matmul(hl2) + l2b).select(output_buckets).screlu();
+                let hl3 = if dual {
+                    (l2w.matmul(hl2).select(output_buckets) * s2 + l2b.select(output_buckets)).screlu()
+                } else {
+                    (l2w.matmul(hl2) + l2b).select(output_buckets).screlu()
+                };
                 l3.forward(hl3).select(output_buckets)
             });
         // The factoriser is added to every bucket's weights: keep both small
