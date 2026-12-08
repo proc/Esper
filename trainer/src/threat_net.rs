@@ -32,7 +32,7 @@ use bullet_trainer::{
 };
 use bulletformat::ChessBoard;
 
-use crate::{L2, L3, OUTPUT_BUCKETS, PRODUCT_SCALE, Q0, SCALE, threats};
+use crate::{L1_BIAS_INIT, L2, L3, OUTPUT_BUCKETS, PRODUCT_SCALE, Q0, SCALE, head_params, l2_inputs, threats};
 
 /// Most threat inputs given for one position; the few positions with more
 /// (several promoted queens) lose the extra ones.
@@ -62,6 +62,8 @@ pub struct Config {
     /// through. Here that is the feature weights and biases and the threat
     /// weights to multiples of 1/Q0, and the pairwise products to bytes.
     pub qat: bool,
+    /// Layer 2 reads layer 1 squared-clipped and clipped (see `L1_BIAS_INIT`).
+    pub dual: bool,
 }
 
 fn inputs(psqt: &ChessBucketsMirrored) -> ModelInputs<Inputs> {
@@ -74,7 +76,7 @@ fn inputs(psqt: &ChessBucketsMirrored) -> ModelInputs<Inputs> {
         .add_dense("targets", (1, 1))
 }
 
-fn definition(inputs: &ModelInputs<Inputs>, hl: usize, ib: usize, qat: bool) -> ModelDefinition {
+fn definition(inputs: &ModelInputs<Inputs>, hl: usize, ib: usize, qat: bool, dual: bool) -> ModelDefinition {
     ModelDefinition::build(inputs, |builder, (((((stm_p, ntm_p), stm_t), ntm_t), output_buckets), target)| {
         let l0f = builder.new_weights("l0f", (hl, 768), InitSettings::Zeroed);
         let mut l0 = builder.new_affine("l0", 768 * ib, hl);
@@ -88,8 +90,14 @@ fn definition(inputs: &ModelInputs<Inputs>, hl: usize, ib: usize, qat: bool) -> 
             l0t = l0t.faux_quantise(Q0 as f32, true);
         }
 
-        let l1 = builder.new_affine("l1", hl, OUTPUT_BUCKETS * L2);
-        let l2 = builder.new_affine("l2", L2, OUTPUT_BUCKETS * L3);
+        let l1w = builder.new_weights(
+            "l1w",
+            (OUTPUT_BUCKETS * L2, hl),
+            InitSettings::Normal { mean: 0.0, stdev: (2.0 / hl as f32).sqrt() },
+        );
+        let l1_bias = if dual { InitSettings::Normal { mean: L1_BIAS_INIT, stdev: 0.0 } } else { InitSettings::Zeroed };
+        let l1b = builder.new_weights("l1b", (OUTPUT_BUCKETS * L2, 1), l1_bias);
+        let l2 = builder.new_affine("l2", l2_inputs(dual), OUTPUT_BUCKETS * L3);
         let l3 = builder.new_affine("l3", L3, OUTPUT_BUCKETS);
 
         let ft = |pieces, threats, start, end| {
@@ -103,7 +111,8 @@ fn definition(inputs: &ModelInputs<Inputs>, hl: usize, ib: usize, qat: bool) -> 
             // Products are >= 0, so truncating is the engine's shift.
             hl1 = hl1.faux_quantise(PRODUCT_SCALE, false);
         }
-        let hl2 = l1.forward(hl1).select(output_buckets).screlu();
+        let x = (l1w.matmul(hl1) + l1b).select(output_buckets);
+        let hl2 = if dual { x.screlu().concat(x.crelu()) } else { x.screlu() };
         let hl3 = l2.forward(hl2).select(output_buckets).screlu();
         let out = l3.forward(hl3).select(output_buckets);
         let loss = out.sigmoid().squared_error(target);
@@ -193,8 +202,8 @@ fn mapper(
 /// The optimiser for the network, with its weight limits. A macro because its
 /// type names the GPU backend, which differs by platform.
 macro_rules! optimiser {
-    ($inputs:expr, $hl:expr, $ib:expr, $qat:expr) => {{
-        let defn = definition($inputs, $hl, $ib, $qat);
+    ($inputs:expr, $hl:expr, $ib:expr, $qat:expr, $dual:expr) => {{
+        let defn = definition($inputs, $hl, $ib, $qat, $dual);
         let weights = ModelWeights::new(&defn, 0x5EED);
         let device = DefaultDevice::new(0).unwrap();
         let mut optimiser = Optimiser::<_, AdamW<_>>::new(defn, weights, device, AdamWParams::default()).unwrap();
@@ -206,6 +215,9 @@ macro_rules! optimiser {
         let i8_range = 127.0 / Q0 as f32;
         let clip = AdamWParams { max_weight: i8_range, min_weight: -i8_range, ..Default::default() };
         optimiser.set_params_for_weight("l0t", clip);
+        for (id, params) in head_params($dual) {
+            optimiser.set_params_for_weight(id, params);
+        }
         optimiser
     }};
 }
@@ -214,7 +226,7 @@ pub fn run(cfg: &Config, reader: impl DataReader<ChessBoard>) -> Result<(), Stri
     let psqt = ChessBucketsMirrored::new(cfg.layout);
     let ib = get_num_buckets(&cfg.layout);
     let inputs = inputs(&psqt);
-    let mut optimiser = optimiser!(&inputs, cfg.hl, ib, cfg.qat);
+    let mut optimiser = optimiser!(&inputs, cfg.hl, ib, cfg.qat, cfg.dual);
     if let Some(ckpt) = &cfg.resume {
         optimiser.load_from_checkpoint(&format!("{ckpt}/optimiser_state")).map_err(|e| format!("{ckpt}: {e:?}"))?;
     }
@@ -255,10 +267,17 @@ pub fn run(cfg: &Config, reader: impl DataReader<ChessBoard>) -> Result<(), Stri
 }
 
 /// The float network's evaluation of each FEN, in centipawns.
-pub fn eval(ckpt: &str, hl: usize, layout: [usize; 32], qat: bool, fens: &[String]) -> Result<Vec<f32>, String> {
+pub fn eval(
+    ckpt: &str,
+    hl: usize,
+    layout: [usize; 32],
+    qat: bool,
+    dual: bool,
+    fens: &[String],
+) -> Result<Vec<f32>, String> {
     let psqt = ChessBucketsMirrored::new(layout);
     let inputs = inputs(&psqt);
-    let mut optimiser = optimiser!(&inputs, hl, get_num_buckets(&layout), qat);
+    let mut optimiser = optimiser!(&inputs, hl, get_num_buckets(&layout), qat, dual);
     optimiser
         .load_weights_from_file(&format!("{ckpt}/optimiser_state/weights.bin"))
         .map_err(|e| format!("{ckpt}: {e:?}"))?;

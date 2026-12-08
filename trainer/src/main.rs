@@ -4,7 +4,8 @@
 //!
 //!   (768 x 10 king buckets, mirrored) -> 1024 per perspective, clipped ReLU,
 //!   pairwise multiplied -> 2 x 512
-//!   -> 16 -> 32 -> 1, one set of these layers for each of 8 material buckets.
+//!   -> 16, squared clipped ReLU and clipped ReLU side by side -> 32 -> 1, one
+//!   set of these layers for each of 8 material buckets.
 //!
 //! Workflow (see "A king-bucketed network" in the README):
 //!
@@ -49,6 +50,10 @@ use std::time::Instant;
 const MAGIC: &[u8; 8] = b"ESPRBKT1";
 /// With threat inputs: their weights follow the feature biases.
 const MAGIC_THREATS: &[u8; 8] = b"ESPRBKT2";
+/// The same two with layer 2 reading `2 * L2` inputs (`dual`): each layer 1
+/// output squared-clipped, then each clipped.
+const MAGIC_DUAL: &[u8; 8] = b"ESPRBKT3";
+const MAGIC_DUAL_THREATS: &[u8; 8] = b"ESPRBKT4";
 const L2: usize = 16;
 const L3: usize = 32;
 const OUTPUT_BUCKETS: usize = 8;
@@ -59,6 +64,42 @@ const Q0: i16 = 255;
 /// row to i8 with its own scale, so the row's largest weight becomes +-127.
 /// Centipawns per unit of network output.
 const SCALE: i32 = 400;
+
+/// `dual` (the default): layer 2 reads each layer 1 output twice, squared
+/// clipped and clipped (as Stockfish does). The clipped copy keeps a gradient
+/// of 1 just above zero, where the squared one's vanishes, and with it fewer
+/// layer 1 outputs die (stay below zero on every position): in the networks
+/// trained without it, 44 of the 128 were alive. Also with `dual`: layer 1
+/// biases start at L1_BIAS_INIT instead of 0, layers 1 to 3 get no weight
+/// decay (it shrank the dead outputs' weights to nothing), and layer 1 weights
+/// stay within +-L1_CLIP, so one large weight does not coarsen the i8 step of
+/// its whole row (`pack`). `dual=0` is the earlier network and recipe, for its
+/// checkpoints.
+const L1_BIAS_INIT: f32 = 0.1;
+const L1_CLIP: f32 = 1.0;
+
+/// Layer 2's input count.
+const fn l2_inputs(dual: bool) -> usize {
+    if dual { 2 * L2 } else { L2 }
+}
+
+fn dual(kv: &HashMap<String, String>) -> Result<bool, String> {
+    match kv.get("dual").map(String::as_str) {
+        None | Some("1") | Some("true") => Ok(true),
+        Some("0") | Some("false") => Ok(false),
+        Some(v) => Err(format!("bad value for dual: {v} (0 or 1)")),
+    }
+}
+
+/// Optimiser settings of layers 1 to 3 for `dual`; none for the earlier recipe.
+fn head_params(dual: bool) -> Vec<(&'static str, AdamWParams)> {
+    if !dual {
+        return Vec::new();
+    }
+    let no_decay = AdamWParams { decay: 0.0, ..Default::default() };
+    let l1w = AdamWParams { max_weight: L1_CLIP, min_weight: -L1_CLIP, ..no_decay };
+    vec![("l1w", l1w), ("l1b", no_decay), ("l2w", no_decay), ("l2b", no_decay), ("l3w", no_decay), ("l3b", no_decay)]
+}
 
 /// King buckets for the king's square on files a-d, from the perspective's own
 /// first rank up; a king on files e-h uses the mirror square, and the board is
@@ -109,14 +150,12 @@ const PRODUCT_SCALE: f32 = (Q0 as f32 * Q0 as f32) / 512.0;
 /// Layer 1's i8 rows are not simulated: `pack` gives each row its own step,
 /// and bullet's fake quantisation takes one scale per tensor.
 macro_rules! make_trainer {
-    ($hl:expr, $layout:expr) => {
-        make_trainer!($hl, $layout, false)
-    };
-    ($hl:expr, $layout:expr, $qat:expr) => {{
+    ($hl:expr, $layout:expr, $qat:expr, $dual:expr) => {{
         let hl: usize = $hl;
         let layout: [usize; 32] = $layout;
         let ib: usize = get_num_buckets(&layout);
         let qat: bool = $qat;
+        let dual: bool = $dual;
         let mut trainer = ValueTrainerBuilder::default()
             .dual_perspective()
             .optimiser(AdamW)
@@ -151,8 +190,15 @@ macro_rules! make_trainer {
                     l0.bias = l0.bias.faux_quantise(Q0 as f32, true);
                 }
 
-                let l1 = builder.new_affine("l1", hl, OUTPUT_BUCKETS * L2);
-                let l2 = builder.new_affine("l2", L2, OUTPUT_BUCKETS * L3);
+                let l1w = builder.new_weights(
+                    "l1w",
+                    Shape::new(OUTPUT_BUCKETS * L2, hl),
+                    InitSettings::Normal { mean: 0.0, stdev: (2.0 / hl as f32).sqrt() },
+                );
+                let l1_bias =
+                    if dual { InitSettings::Normal { mean: L1_BIAS_INIT, stdev: 0.0 } } else { InitSettings::Zeroed };
+                let l1b = builder.new_weights("l1b", Shape::new(OUTPUT_BUCKETS * L2, 1), l1_bias);
+                let l2 = builder.new_affine("l2", l2_inputs(dual), OUTPUT_BUCKETS * L3);
                 let l3 = builder.new_affine("l3", L3, OUTPUT_BUCKETS);
 
                 let ft = |input, start, end| l0.slice(start, end).forward(input).crelu();
@@ -164,7 +210,8 @@ macro_rules! make_trainer {
                     // Products are >= 0, so truncating is the engine's shift.
                     hl1 = hl1.faux_quantise(PRODUCT_SCALE, false);
                 }
-                let hl2 = l1.forward(hl1).select(output_buckets).screlu();
+                let x = (l1w.matmul(hl1) + l1b).select(output_buckets);
+                let hl2 = if dual { x.screlu().concat(x.crelu()) } else { x.screlu() };
                 let hl3 = l2.forward(hl2).select(output_buckets).screlu();
                 l3.forward(hl3).select(output_buckets)
             });
@@ -173,6 +220,9 @@ macro_rules! make_trainer {
         let clip = AdamWParams { max_weight: 0.99, min_weight: -0.99, ..Default::default() };
         trainer.optimiser.set_params_for_weight("l0w", clip);
         trainer.optimiser.set_params_for_weight("l0f", clip);
+        for (id, params) in head_params(dual) {
+            trainer.optimiser.set_params_for_weight(id, params);
+        }
         trainer
     }};
 }
@@ -265,6 +315,9 @@ const USAGE: &str = "usage:
   esper-trainer pack CHECKPOINT OUT.esprnet [hidden=1024]
   esper-trainer eval CHECKPOINT [hidden=1024] [qat=1] FEN...   (bullet's own float evaluation,
                       centipawns; qat=1 with the engine's rounding simulated)
+
+  dual=0 with train, pack or eval: the earlier layer 1 (squared clipped ReLU only, layer 1
+                      to 3 weight decay, no layer 1 clip), for checkpoints trained with it
 
   arch=threats with train, pack or eval: the bucketed network with threat inputs
   buckets=16 with train, pack or eval: 16 king buckets instead of 10
@@ -451,6 +504,7 @@ fn train(args: &[String]) -> Result<(), String> {
     let batches: usize = get(&kv, "batches", 6104)?;
     let (small, hl) = arch(&kv)?;
     let qat = qat(&kv, small)?;
+    let dual = dual(&kv)?;
     let layout = layout(&kv)?;
     let initial_lr: f32 = get(&kv, "lr", 0.001)?;
     let final_lr: f32 = get(&kv, "final-lr", initial_lr * 0.3f32.powi(5))?;
@@ -493,6 +547,7 @@ fn train(args: &[String]) -> Result<(), String> {
                     start,
                     stop,
                     qat,
+                    dual,
                     superbatches,
                     batches,
                     lr: initial_lr,
@@ -510,7 +565,7 @@ fn train(args: &[String]) -> Result<(), String> {
                 }
                 trainer.run(&schedule, &settings, &loader);
             } else {
-                let mut trainer = make_trainer!(hl, layout, qat);
+                let mut trainer = make_trainer!(hl, layout, qat, dual);
                 if let Some(ckpt) = kv.get("resume") {
                     trainer.load_from_checkpoint(ckpt);
                 }
@@ -561,13 +616,23 @@ fn pack(args: &[String]) -> Result<(), String> {
     let ib = get_num_buckets(&layout);
     let threat_bytes = if with_threats(&kv) { threats::COUNT * hl } else { 0 };
     let ft = 2 * 768 * ib * hl + 2 * hl + threat_bytes;
+    let dual = dual(&kv)?;
     let rows = OUTPUT_BUCKETS * L2;
-    let rest = 4 * (rows + OUTPUT_BUCKETS * L3 * L2 + OUTPUT_BUCKETS * L3 + OUTPUT_BUCKETS * L3 + OUTPUT_BUCKETS);
+    let rest =
+        4 * (rows + OUTPUT_BUCKETS * L3 * l2_inputs(dual) + OUTPUT_BUCKETS * L3 + OUTPUT_BUCKETS * L3 + OUTPUT_BUCKETS);
     let need = ft + 4 * rows * hl + rest;
     if body.len() < need {
-        return Err(format!("{q}: {} bytes, a hidden={hl} network needs {need}; wrong hidden= or buckets=?", body.len()));
+        return Err(format!(
+            "{q}: {} bytes, a hidden={hl} network needs {need}; wrong hidden=, buckets= or dual=?",
+            body.len()
+        ));
     }
-    let mut d = if threat_bytes > 0 { MAGIC_THREATS.to_vec() } else { MAGIC.to_vec() };
+    let mut d = match (threat_bytes > 0, dual) {
+        (false, false) => MAGIC.to_vec(),
+        (true, false) => MAGIC_THREATS.to_vec(),
+        (false, true) => MAGIC_DUAL.to_vec(),
+        (true, true) => MAGIC_DUAL_THREATS.to_vec(),
+    };
     for v in [hl, L2, L3, OUTPUT_BUCKETS, ib, Q0 as usize, SCALE as usize] {
         d.extend((v as u32).to_le_bytes());
     }
@@ -622,16 +687,17 @@ fn eval(args: &[String]) -> Result<(), String> {
     let Some((ckpt, fens)) = rest.split_first() else { return Err(USAGE.to_string()) };
     let (small, hl) = arch(&kv)?;
     let qat = qat(&kv, small)?;
+    let dual = dual(&kv)?;
     let layout = layout(&kv)?;
     let weights = format!("{ckpt}/optimiser_state/weights.bin");
     let evals: Vec<f32> = if with_threats(&kv) {
-        threat_net::eval(ckpt, hl, layout, qat, fens)?.iter().map(|v| v / SCALE as f32).collect()
+        threat_net::eval(ckpt, hl, layout, qat, dual, fens)?.iter().map(|v| v / SCALE as f32).collect()
     } else if small {
         let mut trainer = make_small_trainer!(hl);
         trainer.optimiser.load_weights_from_file(&weights).map_err(|e| format!("{e:?}"))?;
         fens.iter().map(|fen| trainer.eval(&format!("{fen} | 0 | 0.5"))).collect()
     } else {
-        let mut trainer = make_trainer!(hl, layout, qat);
+        let mut trainer = make_trainer!(hl, layout, qat, dual);
         trainer.optimiser.load_weights_from_file(&weights).map_err(|e| format!("{e:?}"))?;
         fens.iter().map(|fen| trainer.eval(&format!("{fen} | 0 | 0.5"))).collect()
     };

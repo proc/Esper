@@ -22,6 +22,11 @@
 //!   f32      layer 2 weights, OUTPUT_BUCKETS * L3 rows of L2; biases, OUTPUT_BUCKETS * L3
 //!   f32      layer 3 weights, OUTPUT_BUCKETS rows of L3; biases, OUTPUT_BUCKETS
 //!
+//! "ESPRBKT2" adds threat inputs (see MAGIC_THREATS). "ESPRBKT3" and
+//! "ESPRBKT4" are "ESPRBKT1" and "ESPRBKT2" with layer 2 reading 2 * L2 inputs:
+//! each layer 1 output squared clipped, then each clipped (no square), so its
+//! rows are 2 * L2 long.
+//!
 //! The network's output times SCALE is the evaluation in centipawns.
 //!
 //! Accumulators are kept per search ply and brought up to date lazily, like
@@ -39,6 +44,9 @@ pub const MAGIC: &[u8; 8] = b"ESPRBKT1";
 /// The same file with threat inputs: `threats::COUNT` rows of HL i8 weights
 /// (scaled by Q0 like the feature weights) follow the feature biases.
 pub const MAGIC_THREATS: &[u8; 8] = b"ESPRBKT2";
+/// The two above with layer 2 reading both activations of layer 1.
+pub const MAGIC_DUAL: &[u8; 8] = b"ESPRBKT3";
+pub const MAGIC_DUAL_THREATS: &[u8; 8] = b"ESPRBKT4";
 const L2: usize = 16;
 const L3: usize = 32;
 const OUTPUT_BUCKETS: usize = 8;
@@ -151,7 +159,10 @@ pub struct BucketNet {
     l1_b: Vec<f32>,
     /// Per row: converts a layer 1 integer sum to the float the trainer computes.
     l1_mul: Vec<f32>,
-    /// Layer 2 weights by input: `[output bucket][L2][L3]`.
+    /// Layer 2 reads `2 * L2` inputs: layer 1's outputs squared clipped,
+    /// then clipped.
+    dual: bool,
+    /// Layer 2 weights by input: `[output bucket][L2 or 2 * L2][L3]`.
     l2_t: Vec<f32>,
     l2_b: Vec<f32>,
     l3_w: Vec<f32>,
@@ -162,7 +173,7 @@ pub struct BucketNet {
 
 impl BucketNet {
     pub fn is_bucketed_file(data: &[u8]) -> bool {
-        data.len() >= 8 && (&data[..8] == MAGIC || &data[..8] == MAGIC_THREATS)
+        data.len() >= 8 && [MAGIC, MAGIC_THREATS, MAGIC_DUAL, MAGIC_DUAL_THREATS].iter().any(|m| &data[..8] == *m)
     }
 
     pub fn from_bytes(data: &[u8]) -> Result<BucketNet, String> {
@@ -189,12 +200,15 @@ impl BucketNet {
             let file = sq % 8;
             *b = layout[(sq / 8) * 4 + if file < 4 { file } else { 7 - file }];
         }
-        let threat_rows = if &data[..8] == MAGIC_THREATS { threats::COUNT } else { 0 };
+        let magic = &data[..8];
+        let threat_rows = if magic == MAGIC_THREATS || magic == MAGIC_DUAL_THREATS { threats::COUNT } else { 0 };
+        let dual = magic == MAGIC_DUAL || magic == MAGIC_DUAL_THREATS;
+        let n2 = if dual { 2 * L2 } else { L2 };
         let need = HEADER
             + 2 * (768 * ib * hl + hl)
             + threat_rows * hl
             + ob * L2 * hl
-            + 4 * (ob * L2 + ob * L2 + ob * L3 * L2 + ob * L3 + ob * L3 + ob);
+            + 4 * (ob * L2 + ob * L2 + ob * L3 * n2 + ob * L3 + ob * L3 + ob);
         if data.len() < need {
             return Err(format!("bucketed network file too short: {} bytes, need {need}", data.len()));
         }
@@ -220,12 +234,12 @@ impl BucketNet {
         }
         let l1_step = f32s(take(4 * ob * L2));
         let l1_b = f32s(take(4 * ob * L2));
-        let l2_w = f32s(take(4 * ob * L3 * L2));
-        let mut l2_t = vec![0f32; ob * L3 * L2];
+        let l2_w = f32s(take(4 * ob * L3 * n2));
+        let mut l2_t = vec![0f32; ob * L3 * n2];
         for b in 0..ob {
             for k in 0..L3 {
-                for j in 0..L2 {
-                    l2_t[(b * L2 + j) * L3 + k] = l2_w[(b * L3 + k) * L2 + j];
+                for j in 0..n2 {
+                    l2_t[(b * n2 + j) * L3 + k] = l2_w[(b * L3 + k) * n2 + j];
                 }
             }
         }
@@ -245,6 +259,7 @@ impl BucketNet {
             l1_g,
             l1_b,
             l1_mul: l1_step.iter().map(|s| s / product_scale).collect(),
+            dual,
             l2_t,
             l2_b,
             l3_w,
@@ -256,8 +271,9 @@ impl BucketNet {
     pub fn description(&self) -> String {
         let threats = if self.thr_w.is_empty() { String::new() } else { format!(" + {} threats", threats::COUNT) };
         let pages = if self.ft_w._large.is_some() || self.thr_w._large.is_some() { ", in large pages" } else { "" };
+        let l1 = if self.dual { format!("{L2} (x2: squared and plain)") } else { format!("{L2}") };
         format!(
-            "bucketed network, (768x{}{threats} -> {})x2 -> {L2} -> {L3} -> 1, {OUTPUT_BUCKETS} output buckets{pages}",
+            "bucketed network, (768x{}{threats} -> {})x2 -> {l1} -> {L3} -> 1, {OUTPUT_BUCKETS} output buckets{pages}",
             self.input_buckets, self.hl
         )
     }
@@ -623,36 +639,64 @@ fn layer1_scalar(x: &[u8], nnz: &[u16], w: &[i8], out: &mut [i32; L2]) {
     }
 }
 
+/// Layer 2's input count: `L2`, or `2 * L2` for a `DUAL` network.
+const fn l2_inputs(dual: bool) -> usize {
+    if dual { 2 * L2 } else { L2 }
+}
+
 /// Layers 2 and 3 of one output bucket from the layer 1 sums. `w2` is layer 2
-/// by input, `[L2][L3]`. Each layer 2 output adds its inputs in order; layer 3
-/// adds in eight lanes (lane `l` takes outputs `l, l + 8, ...`) and then the
-/// lanes pairwise. The SIMD path adds in exactly this order.
+/// by input, `[l2_inputs(DUAL)][L3]`; with `DUAL` its inputs are the `L2`
+/// squared clipped outputs of layer 1 and then the same clipped. Each layer 2
+/// output adds its inputs in order; layer 3 adds in eight lanes (lane `l`
+/// takes outputs `l, l + 8, ...`) and then the lanes pairwise. The SIMD path
+/// adds in exactly this order.
 #[inline]
-fn tail(sums: &[i32; L2], mul: &[f32], b1: &[f32], w2: &[f32], b2: &[f32], w3: &[f32], b3: f32) -> f32 {
-    debug_assert!(mul.len() >= L2 && b1.len() >= L2 && w2.len() >= L2 * L3 && b2.len() >= L3 && w3.len() >= L3);
+fn tail<const DUAL: bool>(
+    sums: &[i32; L2],
+    mul: &[f32],
+    b1: &[f32],
+    w2: &[f32],
+    b2: &[f32],
+    w3: &[f32],
+    b3: f32,
+) -> f32 {
+    debug_assert!(
+        mul.len() >= L2 && b1.len() >= L2 && w2.len() >= l2_inputs(DUAL) * L3 && b2.len() >= L3 && w3.len() >= L3
+    );
     match simd::level() {
         // SAFETY: AVX2 is present on these paths; the slices are as asserted.
         #[cfg(target_arch = "x86_64")]
         Level::Avx2 | Level::Avx2Vnni | Level::Avx512 | Level::Avx512Vnni => unsafe {
-            x86::tail_avx2(sums, mul, b1, w2, b2, w3, b3)
+            x86::tail_avx2::<DUAL>(sums, mul, b1, w2, b2, w3, b3)
         },
         // SAFETY: NEON is present on these paths; the slices are as asserted.
         #[cfg(target_arch = "aarch64")]
-        Level::Neon | Level::NeonDot => unsafe { arm::tail_neon(sums, mul, b1, w2, b2, w3, b3) },
-        _ => tail_scalar(sums, mul, b1, w2, b2, w3, b3),
+        Level::Neon | Level::NeonDot => unsafe { arm::tail_neon::<DUAL>(sums, mul, b1, w2, b2, w3, b3) },
+        _ => tail_scalar::<DUAL>(sums, mul, b1, w2, b2, w3, b3),
     }
 }
 
-fn tail_scalar(sums: &[i32; L2], mul: &[f32], b1: &[f32], w2: &[f32], b2: &[f32], w3: &[f32], b3: f32) -> f32 {
-    let mut h1 = [0f32; L2];
+fn tail_scalar<const DUAL: bool>(
+    sums: &[i32; L2],
+    mul: &[f32],
+    b1: &[f32],
+    w2: &[f32],
+    b2: &[f32],
+    w3: &[f32],
+    b3: f32,
+) -> f32 {
+    let mut h1 = [0f32; 2 * L2];
     for j in 0..L2 {
         let v = (sums[j] as f32 * mul[j] + b1[j]).clamp(0.0, 1.0);
         h1[j] = v * v;
+        if DUAL {
+            h1[L2 + j] = v;
+        }
     }
     let mut h2 = [0f32; L3];
     for (k, o) in h2.iter_mut().enumerate() {
         let mut s = h1[0] * w2[k];
-        for j in 1..L2 {
+        for j in 1..l2_inputs(DUAL) {
             s = s + h1[j] * w2[j * L3 + k];
         }
         let v = (s + b2[k]).clamp(0.0, 1.0);
@@ -1169,24 +1213,37 @@ mod x86 {
 
     /// `tail_scalar`, eight outputs at a time, adding in the same order.
     #[target_feature(enable = "avx2")]
-    pub unsafe fn tail_avx2(sums: &[i32; L2], mul: &[f32], b1: &[f32], w2: &[f32], b2: &[f32], w3: &[f32], b3: f32) -> f32 {
+    pub unsafe fn tail_avx2<const DUAL: bool>(
+        sums: &[i32; L2],
+        mul: &[f32],
+        b1: &[f32],
+        w2: &[f32],
+        b2: &[f32],
+        w3: &[f32],
+        b3: f32,
+    ) -> f32 {
         let (zero, one) = (_mm256_setzero_ps(), _mm256_set1_ps(1.0));
+        let clip = |v: __m256| _mm256_min_ps(_mm256_max_ps(v, zero), one);
         let clip_sq = |v: __m256| {
-            let v = _mm256_min_ps(_mm256_max_ps(v, zero), one);
+            let v = clip(v);
             _mm256_mul_ps(v, v)
         };
-        let mut h1 = [0f32; L2];
+        let mut h1 = [0f32; 2 * L2];
         for q in 0..L2 / 8 {
             let s = _mm256_cvtepi32_ps(_mm256_loadu_si256(sums.as_ptr().add(8 * q) as *const _));
             let v = _mm256_add_ps(_mm256_mul_ps(s, _mm256_loadu_ps(mul.as_ptr().add(8 * q))), _mm256_loadu_ps(b1.as_ptr().add(8 * q)));
-            _mm256_storeu_ps(h1.as_mut_ptr().add(8 * q), clip_sq(v));
+            let c = clip(v);
+            _mm256_storeu_ps(h1.as_mut_ptr().add(8 * q), _mm256_mul_ps(c, c));
+            if DUAL {
+                _mm256_storeu_ps(h1.as_mut_ptr().add(L2 + 8 * q), c);
+            }
         }
         let mut h2 = [_mm256_setzero_ps(); L3 / 8];
         let h0 = _mm256_set1_ps(h1[0]);
         for (q, o) in h2.iter_mut().enumerate() {
             *o = _mm256_mul_ps(h0, _mm256_loadu_ps(w2.as_ptr().add(8 * q)));
         }
-        for j in 1..L2 {
+        for j in 1..super::l2_inputs(DUAL) {
             let hj = _mm256_set1_ps(h1[j]);
             let row = w2.as_ptr().add(j * L3);
             for (q, o) in h2.iter_mut().enumerate() {
@@ -1664,17 +1721,29 @@ mod arm {
     /// `tail_scalar`, four outputs at a time, adding in the same order. `h1`
     /// stays in 4 NEON registers (`vmulq_laneq_f32`) with no stack round-trip.
     #[target_feature(enable = "neon")]
-    pub unsafe fn tail_neon(sums: &[i32; L2], mul: &[f32], b1: &[f32], w2: &[f32], b2: &[f32], w3: &[f32], b3: f32) -> f32 {
+    pub unsafe fn tail_neon<const DUAL: bool>(
+        sums: &[i32; L2],
+        mul: &[f32],
+        b1: &[f32],
+        w2: &[f32],
+        b2: &[f32],
+        w3: &[f32],
+        b3: f32,
+    ) -> f32 {
         let (zero, one) = (vdupq_n_f32(0.0), vdupq_n_f32(1.0));
+        let clip = |v: float32x4_t| vminq_f32(vmaxq_f32(v, zero), one);
         let clip_sq = |v: float32x4_t| {
-            let v = vminq_f32(vmaxq_f32(v, zero), one);
+            let v = clip(v);
             vmulq_f32(v, v)
         };
-        let mut h1 = [zero; L2 / 4];
-        for (q, dst) in h1.iter_mut().enumerate() {
+        let mut h1 = [zero; 2 * L2 / 4];
+        for q in 0..L2 / 4 {
             let s = vcvtq_f32_s32(vld1q_s32(sums.as_ptr().add(4 * q)));
             let v = vaddq_f32(vmulq_f32(s, vld1q_f32(mul.as_ptr().add(4 * q))), vld1q_f32(b1.as_ptr().add(4 * q)));
-            *dst = clip_sq(v);
+            h1[q] = clip_sq(v);
+            if DUAL {
+                h1[L2 / 4 + q] = clip(v);
+            }
         }
         // Layer 2: each input's row of 32 weights, times the input lane, added
         // to the 32 running outputs in 8 registers.
@@ -1694,7 +1763,7 @@ mod arm {
         add_row!(1, h1[0], 1);
         add_row!(2, h1[0], 2);
         add_row!(3, h1[0], 3);
-        for g in 1..L2 / 4 {
+        for g in 1..super::l2_inputs(DUAL) / 4 {
             let hv = h1[g];
             add_row!(4 * g, hv, 0);
             add_row!(4 * g + 1, hv, 1);
@@ -2091,15 +2160,13 @@ impl BucketState {
             layer1(&self.x, &self.nnz[..n], &net.l1_g[ob * hl * L2..(ob + 1) * hl * L2], &mut sums);
         }
         let (r1, r2) = (ob * L2..(ob + 1) * L2, ob * L3..(ob + 1) * L3);
-        tail(
-            &sums,
-            &net.l1_mul[r1.clone()],
-            &net.l1_b[r1],
-            &net.l2_t[ob * L2 * L3..(ob + 1) * L2 * L3],
-            &net.l2_b[r2.clone()],
-            &net.l3_w[r2],
-            net.l3_b[ob],
-        )
+        let (mul, b1, b2, w3, b3) = (&net.l1_mul[r1.clone()], &net.l1_b[r1], &net.l2_b[r2.clone()], &net.l3_w[r2], net.l3_b[ob]);
+        if net.dual {
+            let n2 = l2_inputs(true);
+            tail::<true>(&sums, mul, b1, &net.l2_t[ob * n2 * L3..(ob + 1) * n2 * L3], b2, w3, b3)
+        } else {
+            tail::<false>(&sums, mul, b1, &net.l2_t[ob * L2 * L3..(ob + 1) * L2 * L3], b2, w3, b3)
+        }
     }
 
     /// The network output in centipawns for the position alone.
@@ -2314,6 +2381,63 @@ mod tests {
             d.extend((rnd(1000) as f32 / 1000.0).to_le_bytes());
         }
         d
+    }
+
+    /// `plain` (a network file without `dual`) with layer 2 reading the clipped
+    /// copy of layer 1 too: `extra()` gives each of its weights.
+    fn dual_of(plain: &[u8], mut extra: impl FnMut() -> f32) -> Vec<u8> {
+        let net = BucketNet::from_bytes(plain).unwrap();
+        let mut d = plain.to_vec();
+        d[..8].copy_from_slice(if net.thr_w.is_empty() { MAGIC_DUAL } else { MAGIC_DUAL_THREATS });
+        // Layer 2 weights start after layer 1's weights, steps and biases.
+        let l2_at = plain.len() - 4 * (OUTPUT_BUCKETS * L3 * L2 + OUTPUT_BUCKETS * L3 + OUTPUT_BUCKETS * L3 + OUTPUT_BUCKETS);
+        let rows = &plain[l2_at..l2_at + 4 * OUTPUT_BUCKETS * L3 * L2];
+        d.truncate(l2_at);
+        for row in rows.chunks_exact(4 * L2) {
+            d.extend(row);
+            for _ in 0..L2 {
+                d.extend(extra().to_le_bytes());
+            }
+        }
+        d.extend(&plain[l2_at + rows.len()..]);
+        d
+    }
+
+    #[test]
+    fn dual_network_reads_both_activations() {
+        crate::bitboard::init();
+        let plain_file = random_net(64);
+        let plain = BucketNet::from_bytes(&plain_file).unwrap();
+        // With the clipped copy's weights zero, the dual network is the plain one.
+        let zero = BucketNet::from_bytes(&dual_of(&plain_file, || 0.0)).unwrap();
+        let mut seed = 0x0DDB_A11u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+        };
+        let dual = BucketNet::from_bytes(&dual_of(&plain_file, &mut rnd)).unwrap();
+        assert!(dual.description().contains("squared and plain") && !plain.description().contains("squared"));
+        let (mut a, mut b, mut c) = (BucketState::new(&plain, 2), BucketState::new(&zero, 2), BucketState::new(&dual, 2));
+        let mut pos = Position::startpos();
+        let mut differ = 0;
+        for i in 0..400u64 {
+            let moves = legal_moves(&pos);
+            if moves.is_empty() {
+                pos = Position::startpos();
+                continue;
+            }
+            pos = pos.make(moves[(i * 7919 % moves.len() as u64) as usize]);
+            for s in [&mut a, &mut b, &mut c] {
+                s.reset();
+            }
+            let p = std::slice::from_ref(&pos);
+            let want = a.evaluate(&plain, p, 0);
+            assert_eq!(b.evaluate(&zero, p, 0), want, "{}", pos.to_fen());
+            differ += usize::from(c.evaluate(&dual, p, 0) != want);
+        }
+        assert!(differ > 100, "the clipped copy should change evaluations ({differ})");
     }
 
     #[test]
@@ -2666,9 +2790,29 @@ mod tests {
             let b2: Vec<f32> = (0..L3).map(|_| f(0.5)).collect();
             let w3: Vec<f32> = (0..L3).map(|_| f(2.0)).collect();
             let b3 = f(0.5);
-            let a = tail_scalar(&sums, &mul, &b1, &w2, &b2, &w3, b3);
-            let b = tail(&sums, &mul, &b1, &w2, &b2, &w3, b3);
+            let a = tail_scalar::<false>(&sums, &mul, &b1, &w2, &b2, &w3, b3);
+            let b = tail::<false>(&sums, &mul, &b1, &w2, &b2, &w3, b3);
             assert_eq!(a.to_bits(), b.to_bits());
+            // Both activations: the SIMD path bit for bit, and the plain f64
+            // arithmetic to rounding.
+            let w2d: Vec<f32> = (0..2 * L2 * L3).map(|_| f(1.0)).collect();
+            let a = tail_scalar::<true>(&sums, &mul, &b1, &w2d, &b2, &w3, b3);
+            let b = tail::<true>(&sums, &mul, &b1, &w2d, &b2, &w3, b3);
+            assert_eq!(a.to_bits(), b.to_bits());
+            let h1: Vec<f64> = (0..2 * L2)
+                .map(|j| {
+                    let v = (sums[j % L2] as f64 * mul[j % L2] as f64 + b1[j % L2] as f64).clamp(0.0, 1.0);
+                    if j < L2 { v * v } else { v }
+                })
+                .collect();
+            let want: f64 = (0..L3)
+                .map(|k| {
+                    let s: f64 = (0..2 * L2).map(|j| h1[j] * w2d[j * L3 + k] as f64).sum::<f64>() + b2[k] as f64;
+                    s.clamp(0.0, 1.0).powi(2) * w3[k] as f64
+                })
+                .sum::<f64>()
+                + b3 as f64;
+            assert!((a as f64 - want).abs() < 1e-4, "{a} vs {want}");
         }
     }
 
