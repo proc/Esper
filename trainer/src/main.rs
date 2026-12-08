@@ -70,9 +70,23 @@ const BUCKET_LAYOUT: [usize; 32] = [
 ];
 const INPUT_BUCKETS: usize = get_num_buckets(&BUCKET_LAYOUT);
 
+/// Byte value of a pairwise product of 1.0: the engine computes `(a * b) >> 9`
+/// from clipped activations `a`, `b` in 0..=Q0 (src/bucketed.rs, PRODUCT_SHIFT).
+const PRODUCT_SCALE: f32 = (Q0 as f32 * Q0 as f32) / 512.0;
+
+/// `qat` (quantisation-aware training): the forward pass rounds as the engine
+/// does, with gradients passed straight through. Feature weights and biases
+/// become multiples of 1/Q0 (the factoriser is added first, as `pack` stores
+/// the sum), and each pairwise product is truncated to the engine's byte.
+/// Layer 1's i8 rows are not simulated: `pack` gives each row its own step,
+/// and bullet's fake quantisation takes one scale per tensor.
 macro_rules! make_trainer {
-    ($hl:expr) => {{
+    ($hl:expr) => {
+        make_trainer!($hl, false)
+    };
+    ($hl:expr, $qat:expr) => {{
         let hl: usize = $hl;
+        let qat: bool = $qat;
         let mut trainer = ValueTrainerBuilder::default()
             .dual_perspective()
             .optimiser(AdamW)
@@ -102,6 +116,10 @@ macro_rules! make_trainer {
                 let mut l0 = builder.new_affine("l0", 768 * INPUT_BUCKETS, hl);
                 l0.init_with_effective_input_size(32);
                 l0.weights = l0.weights + l0f.repeat(INPUT_BUCKETS);
+                if qat {
+                    l0.weights = l0.weights.faux_quantise(Q0 as f32, true);
+                    l0.bias = l0.bias.faux_quantise(Q0 as f32, true);
+                }
 
                 let l1 = builder.new_affine("l1", hl, OUTPUT_BUCKETS * L2);
                 let l2 = builder.new_affine("l2", L2, OUTPUT_BUCKETS * L3);
@@ -111,7 +129,11 @@ macro_rules! make_trainer {
                 let stm_hidden = ft(stm_inputs, 0, hl / 2) * ft(stm_inputs, hl / 2, hl);
                 let ntm_hidden = ft(ntm_inputs, 0, hl / 2) * ft(ntm_inputs, hl / 2, hl);
 
-                let hl1 = stm_hidden.concat(ntm_hidden);
+                let mut hl1 = stm_hidden.concat(ntm_hidden);
+                if qat {
+                    // Products are >= 0, so truncating is the engine's shift.
+                    hl1 = hl1.faux_quantise(PRODUCT_SCALE, false);
+                }
                 let hl2 = l1.forward(hl1).select(output_buckets).screlu();
                 let hl3 = l2.forward(hl2).select(output_buckets).screlu();
                 l3.forward(hl3).select(output_buckets)
@@ -166,6 +188,19 @@ fn arch(kv: &HashMap<String, String>) -> Result<(bool, usize), String> {
     Ok((small, hl))
 }
 
+/// `qat=1` (or `true`): quantisation-aware training of the bucketed network.
+fn qat(kv: &HashMap<String, String>, small: bool) -> Result<bool, String> {
+    let on = match kv.get("qat").map(String::as_str) {
+        None | Some("0") | Some("false") => false,
+        Some("1") | Some("true") => true,
+        Some(v) => return Err(format!("bad value for qat: {v} (0 or 1)")),
+    };
+    if on && small {
+        return Err("qat is for the bucketed network, not arch=small".into());
+    }
+    Ok(on)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
@@ -184,13 +219,16 @@ fn main() {
 const USAGE: &str = "usage:
   esper-trainer convert out=FILE IN...          datagen text or train.py .packed -> bulletformat
   esper-trainer train data=FILE[,FILE...] [out=DIR] [superbatches=400] [batches=6104] [hidden=1024]
-                      [lr=0.001] [final-lr=LR*0.3^5] [wdl=0.75] [threads=4] [save=10] [resume=CHECKPOINT start=N]
+                      [lr=0.001] [final-lr=LR*0.3^5] [wdl=0.75] [threads=4] [save=10] [resume=CHECKPOINT start=N] [stop=N]
+                      [qat=1]  (train with the engine's rounding simulated; best for the
+                      last superbatches, resumed from a checkpoint trained without it)
   esper-trainer train binpack=FILE_OR_DIR[,...] [buffer-mb=4096] [units-per-cp=2.7] ...
                       Stockfish .binpack data instead of data= (a directory means every .binpack
                       file in it; positions are filtered and shuffled buffer-mb megabytes at a
                       time as they are read; a score of units-per-cp counts as one centipawn)
   esper-trainer pack CHECKPOINT OUT.esprnet [hidden=1024]
-  esper-trainer eval CHECKPOINT [hidden=1024] FEN...   (bullet's own float evaluation, centipawns)
+  esper-trainer eval CHECKPOINT [hidden=1024] [qat=1] FEN...   (bullet's own float evaluation,
+                      centipawns; qat=1 with the engine's rounding simulated)
 
   arch=small with train, pack or eval: the small network instead (768 -> hidden, default 256, x2 -> 1)";
 
@@ -374,12 +412,17 @@ fn train(args: &[String]) -> Result<(), String> {
     let superbatches: usize = get(&kv, "superbatches", 400)?;
     let batches: usize = get(&kv, "batches", 6104)?;
     let (small, hl) = arch(&kv)?;
+    let qat = qat(&kv, small)?;
     let initial_lr: f32 = get(&kv, "lr", 0.001)?;
     let final_lr: f32 = get(&kv, "final-lr", initial_lr * 0.3f32.powi(5))?;
     let wdl: f32 = get(&kv, "wdl", 0.75)?;
     let threads: usize = get(&kv, "threads", 4)?;
     let save_rate: usize = get(&kv, "save", 10)?;
     let start: usize = get(&kv, "start", 1)?;
+    let stop: usize = get(&kv, "stop", superbatches)?;
+    if stop < start || stop > superbatches {
+        return Err(format!("stop={stop} must be from start ({start}) to superbatches ({superbatches})"));
+    }
     if hl % 64 != 0 {
         return Err("hidden must be a multiple of 64".into());
     }
@@ -391,7 +434,7 @@ fn train(args: &[String]) -> Result<(), String> {
             batch_size: 16_384,
             batches_per_superbatch: batches,
             start_superbatch: start,
-            end_superbatch: superbatches,
+            end_superbatch: stop,
         },
         wdl_scheduler: wdl::ConstantWDL { value: wdl },
         lr_scheduler: lr::CosineDecayLR { initial_lr, final_lr, final_superbatch: superbatches },
@@ -409,7 +452,7 @@ fn train(args: &[String]) -> Result<(), String> {
                 }
                 trainer.run(&schedule, &settings, &loader);
             } else {
-                let mut trainer = make_trainer!(hl);
+                let mut trainer = make_trainer!(hl, qat);
                 if let Some(ckpt) = kv.get("resume") {
                     trainer.load_from_checkpoint(ckpt);
                 }
@@ -517,13 +560,14 @@ fn eval(args: &[String]) -> Result<(), String> {
     let (kv, rest) = parse(args);
     let Some((ckpt, fens)) = rest.split_first() else { return Err(USAGE.to_string()) };
     let (small, hl) = arch(&kv)?;
+    let qat = qat(&kv, small)?;
     let weights = format!("{ckpt}/optimiser_state/weights.bin");
     let evals: Vec<f32> = if small {
         let mut trainer = make_small_trainer!(hl);
         trainer.optimiser.load_weights_from_file(&weights).map_err(|e| format!("{e:?}"))?;
         fens.iter().map(|fen| trainer.eval(&format!("{fen} | 0 | 0.5"))).collect()
     } else {
-        let mut trainer = make_trainer!(hl);
+        let mut trainer = make_trainer!(hl, qat);
         trainer.optimiser.load_weights_from_file(&weights).map_err(|e| format!("{e:?}"))?;
         fens.iter().map(|fen| trainer.eval(&format!("{fen} | 0 | 0.5"))).collect()
     };

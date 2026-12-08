@@ -35,17 +35,29 @@ const BENCH_FENS: [&str; 12] = [
     "4rrk1/pp1n1pp1/q5p1/P1pP4/2n3P1/7P/1P3PB1/R1BQ1RK1 w - - 3 22",
 ];
 
+/// How many recent moves the lag estimate looks at, how many it needs before
+/// it says anything, how many moves at the start of a game it ignores, and how
+/// many times the median a single move may count for.
+const LAG_SAMPLES: usize = 15;
+const LAG_SPIKE_CAP: f64 = 3.0;
+const LAG_MIN_SAMPLES: usize = 3;
+const LAG_SKIP_MOVES: u32 = 3;
+
 /// Learns how much clock time each move costs beyond the engine's own thinking:
 /// GUI and pipe delays, and above all network lag when playing on a server.
 ///
 /// Every `go` reports our clock. Comparing it with the previous report, less the
 /// time the last search took, plus the increment, gives what the move really
-/// cost. The estimate adapts quickly to sustained lag and decays slowly, and
-/// replaces `Move Overhead` whenever it is the larger of the two.
+/// cost. The estimate is a mean of the last `LAG_SAMPLES` moves with outliers
+/// cut down to a multiple of their median, so that sustained lag is learned
+/// within a few moves while a single slow move is not: a server's opening moves can each cost over a second, and an average
+/// that took those at face value planned with 300-800 ms a move for a whole
+/// 30 s game, leaving the search 1 ms. The estimate replaces `Move Overhead`
+/// whenever it is the larger of the two.
 #[derive(Default)]
 struct LagMeter {
-    /// Learned cost per move in milliseconds.
-    estimate: f64,
+    /// What the most recent moves cost, in milliseconds, oldest first.
+    samples: std::collections::VecDeque<f64>,
     /// The search in progress: our clock when it was started, our increment,
     /// our colour, and when our clock began to run (`None` while pondering).
     pending: Option<(u64, u64, usize, Option<Instant>)>,
@@ -58,15 +70,19 @@ struct LagMeter {
 
 impl LagMeter {
     /// A search for `side` starts with `time` on its clock.
-    fn on_go(&mut self, side: usize, time: u64, inc: u64, started: Option<Instant>) {
+    /// `fullmove` is the game's move number.
+    fn on_go(&mut self, side: usize, fullmove: u32, time: u64, inc: u64, started: Option<Instant>) {
         if let Some((expected, s)) = self.expected.take() {
             let lag = expected - time as i64;
             // A clock well above the expected one is a new game or a clock
             // that was not running (a server's first moves): no information.
-            if s == side && (-20..=10_000).contains(&lag) {
-                let lag = lag.max(0) as f64;
-                let alpha = if lag > self.estimate { 0.30 } else { 0.10 };
-                self.estimate += alpha * (lag - self.estimate);
+            // Nor do the first moves of a game tell what the later ones cost:
+            // the game is still being set up on both ends.
+            if s == side && fullmove > LAG_SKIP_MOVES + 1 && (-20..=10_000).contains(&lag) {
+                if self.samples.len() == LAG_SAMPLES {
+                    self.samples.pop_front();
+                }
+                self.samples.push_back(lag.max(0) as f64);
             }
         }
         self.pending = Some((time, inc, side, started));
@@ -92,10 +108,26 @@ impl LagMeter {
         self.expected = None;
     }
 
+    /// Learned cost per move in milliseconds: the mean of the recent moves,
+    /// each counted as at most `LAG_SPIKE_CAP` times their median, and nothing
+    /// until there are enough of them. A spike thus counts for something (the
+    /// reserve has to pay for those too) without setting the pace.
+    fn estimate(&self) -> f64 {
+        if self.samples.len() < LAG_MIN_SAMPLES {
+            return 0.0;
+        }
+        let mut v: Vec<f64> = self.samples.iter().copied().collect();
+        v.sort_by(f64::total_cmp);
+        let mid = v.len() / 2;
+        let median = if v.len() % 2 == 1 { v[mid] } else { (v[mid - 1] + v[mid]) / 2.0 };
+        let cap = LAG_SPIKE_CAP * median;
+        v.iter().map(|&x| x.min(cap)).sum::<f64>() / v.len() as f64
+    }
+
     /// The overhead to plan with, given the `Move Overhead` option.
     fn overhead(&self, option: u64) -> u64 {
         // A quarter on top: lag varies from move to move.
-        option.max((self.estimate * 1.25) as u64).min(5000)
+        option.max((self.estimate() * 1.25) as u64).min(5000)
     }
 }
 
@@ -637,7 +669,7 @@ impl Engine {
                     }
                     if let Some(t) = limits.time[self.pos.stm] {
                         let mut lag = self.lag.lock().unwrap();
-                        lag.on_go(self.pos.stm, t, limits.inc[self.pos.stm], limits.received);
+                        lag.on_go(self.pos.stm, self.pos.fullmove as u32, t, limits.inc[self.pos.stm], limits.received);
                         lag.on_bestmove();
                     }
                     return;
@@ -651,7 +683,10 @@ impl Engine {
             let us = self.pos.stm;
             let mut lag = self.lag.lock().unwrap();
             match limits.time[us] {
-                Some(t) => lag.on_go(us, t, limits.inc[us], (!limits.ponder).then_some(limits.received.unwrap())),
+                Some(t) => {
+                    let started = (!limits.ponder).then_some(limits.received.unwrap());
+                    lag.on_go(us, self.pos.fullmove as u32, t, limits.inc[us], started)
+                }
                 None => lag.reset(),
             }
             if self.auto_overhead {

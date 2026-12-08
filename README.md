@@ -202,6 +202,24 @@ FEN...` prints bullet's own evaluation of positions, for checking the engine's
 (`eval` after `position fen ...`); the two agree to within a few centipawns,
 which is rounding in the integer network.
 
+`qat=1` (quantisation-aware training) makes the training forward pass round as
+the engine does: feature weights and biases to multiples of 1/255, and the
+pairwise products to the engine's bytes, with gradients passing straight
+through the rounding. The network then learns around the rounding instead of
+having it added afterwards by `pack`. Layer 1's i8 weights are not simulated
+(`pack` gives each row its own step). Training from scratch with it is noisy, so
+train most of the run without it and switch it on for the end, resuming with the
+same `superbatches=` so the learning rate carries on along its curve
+(`stop=N` ends a run at superbatch N without changing that curve):
+
+```bash
+trainer/target/release/esper-trainer train data=shuffled.bin out=checkpoints superbatches=200 stop=180
+trainer/target/release/esper-trainer train data=shuffled.bin out=checkpoints superbatches=200 resume=checkpoints/esper-180 start=181 qat=1
+```
+
+`eval ... qat=1` gives the same rounded evaluation, which is closer to the
+engine's than the plain one.
+
 ### The Stockfish architecture, on your data
 
 ```bash

@@ -92,9 +92,14 @@ const TM_TIGHT_MS: f64 = 60_000.0;
 /// move number, and always for at least the next `LAG_RESERVE_MOVES` moves.
 /// Nothing pays the overhead back, so a game that outlasts the reserve is lost
 /// on time however fast the engine moves; a reserve for a fixed 80 moves ahead
-/// at every point of the game instead left much of the clock unused.
-const LAG_RESERVE_UNTIL_MOVE: f64 = 100.0;
-const LAG_RESERVE_MOVES: f64 = 40.0;
+/// at every point of the game instead left much of the clock unused. So did a
+/// reserve up to move 100: with 200 ms of lag it took 20 s of a 30 s game, and
+/// a game was lost by move 38 on searches of a few milliseconds with 18 s
+/// unused. The floor of `LAG_RESERVE_MOVES` is what guards a long game: the
+/// clock cannot fall below it by thinking, and it pays for that many more
+/// moves played instantly.
+const LAG_RESERVE_UNTIL_MOVE: f64 = 80.0;
+const LAG_RESERVE_MOVES: f64 = 50.0;
 const TM_RELAXED_MS: f64 = 180_000.0;
 /// Apply those limits at all. Off: Stockfish's own limits at every clock. The
 /// long thinks they allow come when the score is falling or the best move keeps
