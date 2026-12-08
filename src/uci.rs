@@ -1359,6 +1359,14 @@ impl Engine {
                     Err(e) => println!("info string datagen: {e}"),
                 }
             }
+            "netstats" => match crate::bucketed::stats_command(args) {
+                Ok(done) => {
+                    for line in done.lines() {
+                        println!("info string netstats: {line}");
+                    }
+                }
+                Err(e) => println!("info string netstats: {e}"),
+            },
             "reordernet" => match crate::bucketed::reorder_command(args) {
                 Ok(done) => println!("info string reordernet: {done}"),
                 Err(e) => println!("info string reordernet: {e}"),

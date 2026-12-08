@@ -2300,7 +2300,6 @@ pub fn reorder(data: &[u8], positions: &[Position]) -> Result<Reordered, String>
 /// `reordernet IN OUT POSITIONS [samples=20000]`: writes `IN` reordered for
 /// positions taken evenly from the first part of a datagen text file.
 pub fn reorder_command(args: &[&str]) -> Result<String, String> {
-    use std::io::BufRead;
     let [input, output, sample_file, rest @ ..] = args else {
         return Err("usage: reordernet IN.esprnet OUT.esprnet POSITIONS.txt [samples]".into());
     };
@@ -2312,7 +2311,22 @@ pub fn reorder_command(args: &[&str]) -> Result<String, String> {
     if !BucketNet::is_bucketed_file(&data) {
         return Err(format!("{input}: not a bucketed network file"));
     }
-    // Every 25th line: nearby lines are consecutive positions of one game.
+    let positions = sample_positions(sample_file, samples)?;
+    let r = reorder(&data, &positions)?;
+    std::fs::write(output, &r.file).map_err(|e| format!("{output}: {e}"))?;
+    Ok(format!(
+        "{} positions; nonzero groups per evaluation {:.1} -> {:.1} of {}; evaluations unchanged; wrote {output}",
+        positions.len(),
+        r.groups_before,
+        r.groups_after,
+        r.groups_total
+    ))
+}
+
+/// Up to `samples` positions from a datagen text file, every 25th line: nearby
+/// lines are consecutive positions of one game.
+fn sample_positions(sample_file: &str, samples: usize) -> Result<Vec<Position>, String> {
+    use std::io::BufRead;
     let file = std::fs::File::open(sample_file).map_err(|e| format!("{sample_file}: {e}"))?;
     let mut positions = Vec::with_capacity(samples);
     for line in std::io::BufReader::new(file).lines().step_by(25) {
@@ -2324,15 +2338,154 @@ pub fn reorder_command(args: &[&str]) -> Result<String, String> {
             break;
         }
     }
-    let r = reorder(&data, &positions)?;
-    std::fs::write(output, &r.file).map_err(|e| format!("{output}: {e}"))?;
-    Ok(format!(
-        "{} positions; nonzero groups per evaluation {:.1} -> {:.1} of {}; evaluations unchanged; wrote {output}",
-        positions.len(),
-        r.groups_before,
-        r.groups_after,
-        r.groups_total
-    ))
+    Ok(positions)
+}
+
+/// `netstats NET POSITIONS [samples=20000]`: how much of a network the sample
+/// positions use. A hidden unit that is never above zero, a pairwise product
+/// that is never nonzero and a later unit stuck at 0 or 1 add nothing to any
+/// evaluation ("dead"); weights at the trainer's limits were cut off there.
+pub fn stats_command(args: &[&str]) -> Result<String, String> {
+    use std::fmt::Write;
+    let [input, sample_file, rest @ ..] = args else {
+        return Err("usage: netstats NET.esprnet POSITIONS.txt [samples]".into());
+    };
+    let samples: usize = match rest.first() {
+        Some(v) => v.parse().map_err(|_| format!("samples needs a number, got {v}"))?,
+        None => 20_000,
+    };
+    let data = std::fs::read(input).map_err(|e| format!("{input}: {e}"))?;
+    let net = BucketNet::from_bytes(&data)?;
+    let positions = sample_positions(sample_file, samples)?;
+    if positions.is_empty() {
+        return Err("no positions to measure on".into());
+    }
+    let (hl, half, q0) = (net.hl, net.hl / 2, net.q0);
+    // Per hidden unit, over both perspectives of every position.
+    let (mut pos_n, mut sat_n) = (vec![0u64; hl], vec![0u64; hl]);
+    let mut prod_n = vec![0u64; half];
+    let mut prod_sum = vec![0u64; half];
+    // Per output bucket: positions, and per later unit how often it is 0 / 1.
+    let mut ob_n = [0u64; OUTPUT_BUCKETS];
+    let mut h1 = vec![[0u64; 2]; OUTPUT_BUCKETS * L2];
+    let mut h2 = vec![[0u64; 2]; OUTPUT_BUCKETS * L3];
+    let mut state = BucketState::new(&net, 2);
+    for pos in &positions {
+        state.reset();
+        state.evaluate(&net, std::slice::from_ref(pos), 0);
+        let ob = (popcount(pos.by_color[0] | pos.by_color[1]) as usize - 2) / 4;
+        let us = state.acc[pos.stm * hl..(pos.stm + 1) * hl].to_vec();
+        let them = state.acc[(pos.stm ^ 1) * hl..((pos.stm ^ 1) + 1) * hl].to_vec();
+        for acc in [&us, &them] {
+            for (u, &v) in acc.iter().enumerate() {
+                pos_n[u] += u64::from(v > 0);
+                sat_n[u] += u64::from(v as i32 >= q0);
+            }
+        }
+        let n = activate_scalar(&us, &them, q0, &mut state.x, &mut state.nnz);
+        for i in 0..hl {
+            prod_n[i % half] += u64::from(state.x[i] != 0);
+            prod_sum[i % half] += state.x[i] as u64;
+        }
+        let mut sums = [0i32; L2];
+        layer1_scalar(&state.x, &state.nnz[..n], &net.l1_g[ob * hl * L2..(ob + 1) * hl * L2], &mut sums);
+        ob_n[ob] += 1;
+        let n2 = l2_inputs(net.dual);
+        let mut a1 = [0f32; 2 * L2];
+        for j in 0..L2 {
+            let v = sums[j] as f32 * net.l1_mul[ob * L2 + j] + net.l1_b[ob * L2 + j];
+            h1[ob * L2 + j][0] += u64::from(v <= 0.0);
+            h1[ob * L2 + j][1] += u64::from(v >= 1.0);
+            a1[j] = v.clamp(0.0, 1.0).powi(2);
+            a1[L2 + j] = v.clamp(0.0, 1.0);
+        }
+        for k in 0..L3 {
+            let v = net.l2_b[ob * L3 + k] + (0..n2).map(|j| a1[j] * net.l2_t[(ob * n2 + j) * L3 + k]).sum::<f32>();
+            h2[ob * L3 + k][0] += u64::from(v <= 0.0);
+            h2[ob * L3 + k][1] += u64::from(v >= 1.0);
+        }
+    }
+    let total = 2 * positions.len() as u64;
+    let rare = (total / 1000).max(1);
+    let mut out = format!("{} positions, hidden size {hl}\n", positions.len());
+    let never = (0..hl).filter(|&u| pos_n[u] == 0).count();
+    let seldom = (0..hl).filter(|&u| pos_n[u] > 0 && pos_n[u] < rare).count();
+    let always = (0..hl).filter(|&u| sat_n[u] + rare > total).count();
+    let _ = writeln!(out, "hidden units: {never} never above zero, {seldom} above zero in under 0.1%, {always} at the top in over 99.9%");
+    let dead = (0..half).filter(|&k| prod_n[k] == 0).count();
+    let faint = (0..half).filter(|&k| prod_n[k] > 0 && prod_n[k] < rare).count();
+    let _ = writeln!(out, "pairwise products ({half}): {dead} never nonzero, {faint} nonzero in under 0.1%");
+    let mut act: Vec<f64> = (0..half).map(|k| prod_n[k] as f64 / total as f64).collect();
+    act.sort_by(|a, b| a.total_cmp(b));
+    let q = |f: f64| 100.0 * act[((half - 1) as f64 * f) as usize];
+    let _ = writeln!(
+        out,
+        "  share of evaluations a product is nonzero in: least {:.2}%, 5th percentile {:.2}%, quarter {:.1}%, median {:.1}%, three quarters {:.1}%, most {:.1}%",
+        q(0.0), q(0.05), q(0.25), q(0.5), q(0.75), q(1.0)
+    );
+    let mean: f64 = prod_sum.iter().sum::<u64>() as f64 / (total as f64 * half as f64);
+    let _ = writeln!(out, "  mean product {mean:.2} of {}", (q0 * q0) >> PRODUCT_SHIFT);
+    // Layer 1's weights for each input, over every bucket and row.
+    let l1_max = |i: usize| -> i32 {
+        (0..OUTPUT_BUCKETS * L2)
+            .map(|r| {
+                let (b, j) = (r / L2, r % L2);
+                (net.l1_g[b * hl * L2 + (i / 4) * 4 * L2 + j * 4 + i % 4] as i32).abs()
+            })
+            .max()
+            .unwrap_or(0)
+    };
+    let zero_in = (0..hl).filter(|&i| l1_max(i) == 0).count();
+    let weak_in = (0..hl).filter(|&i| (1..=2).contains(&l1_max(i))).count();
+    let _ = writeln!(out, "layer 1 inputs ({hl}): {zero_in} with every weight zero, {weak_in} with none beyond 2 of 127");
+    for (name, units, counts) in [("layer 1 outputs", L2, &h1), ("layer 2 outputs", L3, &h2)] {
+        let (mut zero, mut one, mut seen) = (0, 0, 0);
+        for b in 0..OUTPUT_BUCKETS {
+            if ob_n[b] < 200 {
+                continue;
+            }
+            seen += units;
+            let lim = ob_n[b] - ob_n[b] / 1000;
+            zero += (0..units).filter(|&j| counts[b * units + j][0] >= lim).count();
+            one += (0..units).filter(|&j| counts[b * units + j][1] >= lim).count();
+        }
+        let _ = writeln!(out, "{name} ({seen} in buckets with 200+ positions): {zero} at zero in over 99.9%, {one} at one in over 99.9%");
+    }
+    let _ = writeln!(out, "positions per output bucket: {ob_n:?}");
+    for b in 0..OUTPUT_BUCKETS {
+        let n = ob_n[b].max(1) as f64;
+        let live: Vec<String> = (0..L2).map(|j| format!("{:.0}", 100.0 * (ob_n[b] - h1[b * L2 + j][0]) as f64 / n)).collect();
+        let bias: Vec<String> = (0..L2).map(|j| format!("{:.2}", net.l1_b[b * L2 + j])).collect();
+        let _ = writeln!(out, "  bucket {b} layer 1: % above zero [{}]; biases [{}]", live.join(" "), bias.join(" "));
+    }
+    // Weights at the trainer's limits.
+    let lim = (0.99 * q0 as f32) as i32;
+    let ft_at = net.ft_w.iter().filter(|&&w| (w as i32).abs() >= lim).count();
+    let ft_zero = net.ft_w.iter().filter(|&&w| w == 0).count();
+    let n = net.ft_w.len() as f64;
+    let _ = writeln!(out, "piece weights: {:.3}% at the limit (+-{lim}), {:.1}% zero", 100.0 * ft_at as f64 / n, 100.0 * ft_zero as f64 / n);
+    let col = |u: usize| (0..net.ft_w.len() / hl).map(|r| (net.ft_w[r * hl + u] as i32).abs()).max().unwrap_or(0);
+    let flat = (0..hl).filter(|&u| col(u) <= 2).count();
+    let _ = writeln!(out, "  hidden units with no piece weight beyond 2: {flat}");
+    if !net.thr_w.is_empty() {
+        let n = net.thr_w.len() as f64;
+        let at = net.thr_w.iter().filter(|&&w| w == 127 || w <= -127).count();
+        let zero = net.thr_w.iter().filter(|&&w| w == 0).count();
+        let small = net.thr_w.iter().filter(|&&w| (-1..=1).contains(&w)).count();
+        let rows = net.thr_w.len() / hl;
+        let empty = (0..rows).filter(|&r| net.thr_w[r * hl..(r + 1) * hl].iter().all(|&w| w == 0)).count();
+        let _ = writeln!(
+            out,
+            "threat weights: {:.3}% at the limit (+-127), {:.1}% zero, {:.1}% within 1; {empty} of {rows} threats with every weight zero",
+            100.0 * at as f64 / n, 100.0 * zero as f64 / n, 100.0 * small as f64 / n
+        );
+        let col = |u: usize| (0..rows).map(|r| (net.thr_w[r * hl + u] as i32).abs()).max().unwrap_or(0);
+        let flat = (0..hl).filter(|&u| col(u) <= 2).count();
+        let _ = writeln!(out, "  hidden units with no threat weight beyond 2: {flat}");
+    }
+    let b_low = net.ft_b.iter().filter(|&&b| (b as i32) <= -q0).count();
+    let _ = write!(out, "hidden unit biases: {b_low} at -{q0} or lower, lowest {}, highest {}", net.ft_b.iter().min().unwrap(), net.ft_b.iter().max().unwrap());
+    Ok(out)
 }
 
 #[cfg(test)]
