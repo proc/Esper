@@ -27,6 +27,20 @@
 //! each layer 1 output squared clipped, then each clipped (no square), so its
 //! rows are 2 * L2 long.
 //!
+//! "ESPRBKT5" is "ESPRBKT4" with any of three additions. After the king
+//! buckets comes a u32 saying which, and the rest of the file is as before
+//! but for what each changes:
+//!
+//!   bit 0  pawn-pair inputs (threats.rs): `threats::PAIRS` more rows of HL i8
+//!          weights after the threat inputs'
+//!   bit 1  a wide output layer: layer 3's rows are 2 * L2 + 2 * L3 long, for
+//!          layer 2's inputs (layer 1 squared clipped, then clipped) and then
+//!          layer 2's outputs squared clipped, then clipped; and layer 1's
+//!          last two sums are added to the output, the second negated
+//!   bit 2  heads by material: OUTPUT_BUCKETS in the header is the number of
+//!          sets of later layers (up to 192), and 192 bytes after the u32 give
+//!          the set each kind of position uses (`threats::raw_head`)
+//!
 //! The network's output times SCALE is the evaluation in centipawns.
 //!
 //! Accumulators are kept per search ply and brought up to date lazily, like
@@ -47,9 +61,17 @@ pub const MAGIC_THREATS: &[u8; 8] = b"ESPRBKT2";
 /// The two above with layer 2 reading both activations of layer 1.
 pub const MAGIC_DUAL: &[u8; 8] = b"ESPRBKT3";
 pub const MAGIC_DUAL_THREATS: &[u8; 8] = b"ESPRBKT4";
+/// "ESPRBKT4" with pawn-pair inputs, a wide output layer or heads by material.
+pub const MAGIC_NEXT: &[u8; 8] = b"ESPRBKT5";
 const L2: usize = 16;
 const L3: usize = 32;
+/// Sets of later layers when they are chosen by piece count.
 const OUTPUT_BUCKETS: usize = 8;
+/// Layer 3's inputs in a wide network.
+const L3_WIDE: usize = 2 * L2 + 2 * L3;
+/// Most rows of the threat table one list can name: every threat and every
+/// pawn pair (120, all sixteen pawns within a file of each other) at once.
+const MAX_ROWS: usize = MAX_THREATS + 128;
 const HEADER: usize = 8 + 4 * 7 + 32;
 /// Internal score units per pawn (search::NORMALIZE_PAWN), over centipawns.
 const INTERNAL_PER_100CP: f32 = 290.0;
@@ -162,6 +184,18 @@ pub struct BucketNet {
     /// Layer 2 reads `2 * L2` inputs: layer 1's outputs squared clipped,
     /// then clipped.
     dual: bool,
+    /// Pawn-pair inputs: their rows follow the threat inputs' in `thr_w`.
+    pairs: bool,
+    /// Layer 3 reads both hidden layers (`L3_WIDE` inputs), and layer 1's
+    /// last two sums go straight to the output.
+    wide: bool,
+    /// Sets of later layers ("output buckets"), and whether a position's is
+    /// chosen by its material through `head_of` or by its piece count.
+    heads: usize,
+    material: bool,
+    head_of: [u8; threats::RAW_HEADS],
+    /// Where the weights begin in the file.
+    body_at: usize,
     /// Layer 2 weights by input: `[output bucket][L2 or 2 * L2][L3]`.
     l2_t: Vec<f32>,
     l2_b: Vec<f32>,
@@ -173,7 +207,7 @@ pub struct BucketNet {
 
 impl BucketNet {
     pub fn is_bucketed_file(data: &[u8]) -> bool {
-        data.len() >= 8 && [MAGIC, MAGIC_THREATS, MAGIC_DUAL, MAGIC_DUAL_THREATS].iter().any(|m| &data[..8] == *m)
+        data.len() >= 8 && [MAGIC, MAGIC_THREATS, MAGIC_DUAL, MAGIC_DUAL_THREATS, MAGIC_NEXT].iter().any(|m| &data[..8] == *m)
     }
 
     pub fn from_bytes(data: &[u8]) -> Result<BucketNet, String> {
@@ -185,7 +219,30 @@ impl BucketNet {
         if hl == 0 || hl % 64 != 0 || hl > 4096 {
             return Err(format!("bucketed network: unsupported hidden size {hl}"));
         }
-        if l2 != L2 || l3 != L3 || ob != OUTPUT_BUCKETS {
+        let magic = &data[..8];
+        let next = magic == MAGIC_NEXT;
+        let mut body_at = HEADER;
+        let (mut pairs, mut wide, mut material) = (false, false, false);
+        let mut head_of = [0u8; threats::RAW_HEADS];
+        if next {
+            if data.len() < HEADER + 4 + threats::RAW_HEADS {
+                return Err("bucketed network file too short".into());
+            }
+            let flags = u32_at(HEADER);
+            if flags == 0 || flags > 7 {
+                return Err(format!("bucketed network: additions {flags:#x} this build does not know"));
+            }
+            (pairs, wide, material) = (flags & 1 != 0, flags & 2 != 0, flags & 4 != 0);
+            body_at += 4;
+            if material {
+                head_of.copy_from_slice(&data[body_at..body_at + threats::RAW_HEADS]);
+                body_at += threats::RAW_HEADS;
+                if ob == 0 || ob > threats::RAW_HEADS || head_of.iter().any(|&h| h as usize >= ob) {
+                    return Err("bucketed network: bad table of heads".into());
+                }
+            }
+        }
+        if l2 != L2 || l3 != L3 || (!material && ob != OUTPUT_BUCKETS) {
             return Err(format!("bucketed network: layers {l2}/{l3}/{ob} buckets, this build reads {L2}/{L3}/{OUTPUT_BUCKETS}"));
         }
         if ib == 0 || ib > 32 || q0 == 0 || q0 > 255 || scale == 0 || scale > 10_000 {
@@ -200,19 +257,23 @@ impl BucketNet {
             let file = sq % 8;
             *b = layout[(sq / 8) * 4 + if file < 4 { file } else { 7 - file }];
         }
-        let magic = &data[..8];
-        let threat_rows = if magic == MAGIC_THREATS || magic == MAGIC_DUAL_THREATS { threats::COUNT } else { 0 };
-        let dual = magic == MAGIC_DUAL || magic == MAGIC_DUAL_THREATS;
+        let threat_rows = if next || magic == MAGIC_THREATS || magic == MAGIC_DUAL_THREATS {
+            threats::COUNT + if pairs { threats::PAIRS } else { 0 }
+        } else {
+            0
+        };
+        let dual = next || magic == MAGIC_DUAL || magic == MAGIC_DUAL_THREATS;
         let n2 = if dual { 2 * L2 } else { L2 };
-        let need = HEADER
+        let n3 = if wide { L3_WIDE } else { L3 };
+        let need = body_at
             + 2 * (768 * ib * hl + hl)
             + threat_rows * hl
             + ob * L2 * hl
-            + 4 * (ob * L2 + ob * L2 + ob * L3 * n2 + ob * L3 + ob * L3 + ob);
+            + 4 * (ob * L2 + ob * L2 + ob * L3 * n2 + ob * L3 + ob * n3 + ob);
         if data.len() < need {
             return Err(format!("bucketed network file too short: {} bytes, need {need}", data.len()));
         }
-        let mut at = HEADER;
+        let mut at = body_at;
         let mut take = |n: usize| {
             let s = &data[at..at + n];
             at += n;
@@ -244,7 +305,7 @@ impl BucketNet {
             }
         }
         let l2_b = f32s(take(4 * ob * L3));
-        let l3_w = f32s(take(4 * ob * L3));
+        let l3_w = f32s(take(4 * ob * n3));
         let l3_b = f32s(take(4 * ob));
         let product_scale = (q0 * q0) as f32 / (1u32 << PRODUCT_SHIFT) as f32;
         Ok(BucketNet {
@@ -260,6 +321,12 @@ impl BucketNet {
             l1_b,
             l1_mul: l1_step.iter().map(|s| s / product_scale).collect(),
             dual,
+            pairs,
+            wide,
+            heads: ob,
+            material,
+            head_of,
+            body_at,
             l2_t,
             l2_b,
             l3_w,
@@ -269,13 +336,31 @@ impl BucketNet {
     }
 
     pub fn description(&self) -> String {
-        let threats = if self.thr_w.is_empty() { String::new() } else { format!(" + {} threats", threats::COUNT) };
+        let mut threats = if self.thr_w.is_empty() { String::new() } else { format!(" + {} threats", threats::COUNT) };
+        if self.pairs {
+            threats += &format!(" + {} pawn pairs", threats::PAIRS);
+        }
         let pages = if self.ft_w._large.is_some() || self.thr_w._large.is_some() { ", in large pages" } else { "" };
         let l1 = if self.dual { format!("{L2} (x2: squared and plain)") } else { format!("{L2}") };
+        let out = if self.wide { "1 (reading both layers)" } else { "1" };
+        let heads = if self.material { format!("{} heads by material", self.heads) } else { format!("{} output buckets", self.heads) };
         format!(
-            "bucketed network, (768x{}{threats} -> {})x2 -> {l1} -> {L3} -> 1, {OUTPUT_BUCKETS} output buckets{pages}",
+            "bucketed network, (768x{}{threats} -> {})x2 -> {l1} -> {L3} -> {out}, {heads}{pages}",
             self.input_buckets, self.hl
         )
+    }
+
+    /// The set of later layers that evaluates `pos`.
+    #[inline(always)]
+    fn head(&self, pos: &Position) -> usize {
+        let pieces = popcount(pos.by_color[0] | pos.by_color[1]) as u32;
+        if !self.material {
+            return (pieces as usize - 2) / 4;
+        }
+        let queen = |c: usize| pos.by_color[c] & pos.by_type[QUEEN] != 0;
+        let officers = |c: usize| popcount(pos.by_color[c] & !(pos.by_type[PAWN] | pos.by_type[KING])) as u32;
+        let raw = threats::raw_head(pieces, [queen(pos.stm), queen(pos.stm ^ 1)], pos.by_type[PAWN], officers(0).max(officers(1)));
+        self.head_of[raw] as usize
     }
 
     /// The perspective's king bucket and mirroring, as one number:
@@ -312,11 +397,13 @@ fn apply(dst: &mut [i16], src: &[i16], net: &BucketNet, adds: &[usize], subs: &[
 // ---------------------------------------------------------------------------
 
 const _: () = assert!(threats::COUNT == THREAT_DIMS);
+// Rows of the threat table are named by u16, pawn pairs included.
+const _: () = assert!(threats::COUNT + threats::PAIRS <= 1 << 16);
 
 /// The inputs for `persp` (king key `key`) of the threats `list`, less the ones
 /// that do not count; returns how many.
 #[inline(always)]
-fn threat_rows(luts: &ThreatLuts, list: &[u32], persp: usize, key: usize, rows: &mut [u16; MAX_THREATS]) -> usize {
+fn threat_rows(luts: &ThreatLuts, list: &[u32], persp: usize, key: usize, rows: &mut [u16; MAX_ROWS]) -> usize {
     let orient = (56 * persp) ^ if key & 1 != 0 { 7 } else { 0 };
     let mut n = 0;
     for &t in list.iter().take(MAX_THREATS) {
@@ -328,18 +415,65 @@ fn threat_rows(luts: &ThreatLuts, list: &[u32], persp: usize, key: usize, rows: 
     n
 }
 
+/// Appends to `rows` (`n` of them so far) the pawn-pair inputs for `persp`
+/// (king key `key`) of every pair with at least one pawn in `updated`, among
+/// the `white` and `black` pawns: rows of the threat table, after the threats'.
+#[inline(always)]
+fn pair_rows(persp: usize, key: usize, updated: u64, white: u64, black: u64, rows: &mut [u16; MAX_ROWS], n: &mut usize) {
+    const FILE_A: u64 = 0x0101_0101_0101_0101;
+    let orient = (56 * persp) ^ if key & 1 != 0 { 7 } else { 0 };
+    // A pawn's number: its square from `persp` less 8, enemy pawns after own.
+    let id = |sq: usize| 48 * (((black >> sq) & 1) as usize ^ persp) + (sq ^ orient) - 8;
+    let unchanged = (white | black) & !updated;
+    let mut u = updated;
+    while u != 0 {
+        let a = u.trailing_zeros() as usize;
+        u &= u - 1;
+        let file = FILE_A << (a & 7);
+        let near = file | ((file & !(FILE_A << 7)) << 1) | ((file & !FILE_A) >> 1);
+        // Each pair once: partners not updated, and updated ones not yet done.
+        let mut partners = near & (unchanged | u);
+        let ia = id(a);
+        while partners != 0 {
+            let b = partners.trailing_zeros() as usize;
+            partners &= partners - 1;
+            if *n < MAX_ROWS {
+                rows[*n] = (THREAT_DIMS + threats::pair_index(ia, id(b))) as u16;
+                *n += 1;
+            }
+        }
+    }
+}
+
+/// Each colour's pawns.
+#[inline(always)]
+fn pawns(pos: &Position) -> [u64; 2] {
+    [pos.by_color[0] & pos.by_type[PAWN], pos.by_color[1] & pos.by_type[PAWN]]
+}
+
 /// The threat rows one step adds and removes for one perspective.
 /// Stored as `u16` (`THREAT_DIMS = 59,808 < 65,536`) to keep the working set 4x smaller.
 struct ThreatStep {
-    a: [u16; MAX_THREATS],
-    s: [u16; MAX_THREATS],
+    a: [u16; MAX_ROWS],
+    s: [u16; MAX_ROWS],
     na: usize,
     ns: usize,
 }
 
 impl ThreatStep {
     fn new() -> ThreatStep {
-        ThreatStep { a: [0; MAX_THREATS], s: [0; MAX_THREATS], na: 0, ns: 0 }
+        ThreatStep { a: [0; MAX_ROWS], s: [0; MAX_ROWS], na: 0, ns: 0 }
+    }
+
+    /// Adds the pawn-pair rows that pawns changing from `was` to `now` start
+    /// and end.
+    #[inline(always)]
+    fn pair_step(&mut self, persp: usize, key: usize, was: [u64; 2], now: [u64; 2]) {
+        if was == now {
+            return;
+        }
+        pair_rows(persp, key, (now[0] & !was[0]) | (now[1] & !was[1]), now[0], now[1], &mut self.a, &mut self.na);
+        pair_rows(persp, key, (was[0] & !now[0]) | (was[1] & !now[1]), was[0], was[1], &mut self.s, &mut self.ns);
     }
     #[inline(always)]
     fn adds(&self) -> &[u16] {
@@ -648,10 +782,13 @@ const fn l2_inputs(dual: bool) -> usize {
 /// by input, `[l2_inputs(DUAL)][L3]`; with `DUAL` its inputs are the `L2`
 /// squared clipped outputs of layer 1 and then the same clipped. Each layer 2
 /// output adds its inputs in order; layer 3 adds in eight lanes (lane `l`
-/// takes outputs `l, l + 8, ...`) and then the lanes pairwise. The SIMD path
-/// adds in exactly this order.
+/// takes inputs `l, l + 8, ...`) and then the lanes pairwise. The SIMD path
+/// adds in exactly this order. Layer 3's inputs are layer 2's outputs squared
+/// clipped; with `WIDE` (which needs `DUAL`) they are layer 2's inputs, then
+/// those, then layer 2's outputs clipped, `L3_WIDE` in all, and layer 1's
+/// last two sums are added at the end, the second negated.
 #[inline]
-fn tail<const DUAL: bool>(
+fn tail<const DUAL: bool, const WIDE: bool>(
     sums: &[i32; L2],
     mul: &[f32],
     b1: &[f32],
@@ -661,22 +798,27 @@ fn tail<const DUAL: bool>(
     b3: f32,
 ) -> f32 {
     debug_assert!(
-        mul.len() >= L2 && b1.len() >= L2 && w2.len() >= l2_inputs(DUAL) * L3 && b2.len() >= L3 && w3.len() >= L3
+        mul.len() >= L2
+            && b1.len() >= L2
+            && w2.len() >= l2_inputs(DUAL) * L3
+            && b2.len() >= L3
+            && w3.len() >= if WIDE { L3_WIDE } else { L3 }
+            && (DUAL || !WIDE)
     );
     match simd::level() {
         // SAFETY: AVX2 is present on these paths; the slices are as asserted.
         #[cfg(target_arch = "x86_64")]
         Level::Avx2 | Level::Avx2Vnni | Level::Avx512 | Level::Avx512Vnni => unsafe {
-            x86::tail_avx2::<DUAL>(sums, mul, b1, w2, b2, w3, b3)
+            x86::tail_avx2::<DUAL, WIDE>(sums, mul, b1, w2, b2, w3, b3)
         },
         // SAFETY: NEON is present on these paths; the slices are as asserted.
         #[cfg(target_arch = "aarch64")]
-        Level::Neon | Level::NeonDot => unsafe { arm::tail_neon::<DUAL>(sums, mul, b1, w2, b2, w3, b3) },
-        _ => tail_scalar::<DUAL>(sums, mul, b1, w2, b2, w3, b3),
+        Level::Neon | Level::NeonDot => unsafe { arm::tail_neon::<DUAL, WIDE>(sums, mul, b1, w2, b2, w3, b3) },
+        _ => tail_scalar::<DUAL, WIDE>(sums, mul, b1, w2, b2, w3, b3),
     }
 }
 
-fn tail_scalar<const DUAL: bool>(
+fn tail_scalar<const DUAL: bool, const WIDE: bool>(
     sums: &[i32; L2],
     mul: &[f32],
     b1: &[f32],
@@ -686,36 +828,47 @@ fn tail_scalar<const DUAL: bool>(
     b3: f32,
 ) -> f32 {
     let mut h1 = [0f32; 2 * L2];
+    let mut raw = [0f32; L2];
     for j in 0..L2 {
-        let v = (sums[j] as f32 * mul[j] + b1[j]).clamp(0.0, 1.0);
+        raw[j] = sums[j] as f32 * mul[j] + b1[j];
+        let v = raw[j].clamp(0.0, 1.0);
         h1[j] = v * v;
         if DUAL {
             h1[L2 + j] = v;
         }
     }
-    let mut h2 = [0f32; L3];
-    for (k, o) in h2.iter_mut().enumerate() {
+    // Layer 3's inputs.
+    let mut z = [0f32; L3_WIDE];
+    let (at, n3) = if WIDE { (2 * L2, L3_WIDE) } else { (0, L3) };
+    if WIDE {
+        z[..2 * L2].copy_from_slice(&h1);
+    }
+    for k in 0..L3 {
         let mut s = h1[0] * w2[k];
         for j in 1..l2_inputs(DUAL) {
             s = s + h1[j] * w2[j * L3 + k];
         }
         let v = (s + b2[k]).clamp(0.0, 1.0);
-        *o = v * v;
+        z[at + k] = v * v;
+        if WIDE {
+            z[at + L3 + k] = v;
+        }
     }
     let mut lane = [0f32; 8];
     for (l, p) in lane.iter_mut().enumerate() {
-        *p = h2[l] * w3[l];
-        for r in 1..L3 / 8 {
-            *p = *p + h2[8 * r + l] * w3[8 * r + l];
+        *p = z[l] * w3[l];
+        for r in 1..n3 / 8 {
+            *p = *p + z[8 * r + l] * w3[8 * r + l];
         }
     }
     let q = [lane[0] + lane[4], lane[1] + lane[5], lane[2] + lane[6], lane[3] + lane[7]];
-    ((q[0] + q[2]) + (q[1] + q[3])) + b3
+    let out = ((q[0] + q[2]) + (q[1] + q[3])) + b3;
+    if WIDE { out + (raw[L2 - 2] - raw[L2 - 1]) } else { out }
 }
 
 #[cfg(target_arch = "x86_64")]
 mod x86 {
-    use super::{L2, L3, MAX_THREATS, prefetch_threat_tile_l1, prefetch_threat_tile_l2, push_nnz};
+    use super::{L2, L3, L3_WIDE, MAX_ROWS, prefetch_threat_tile_l1, prefetch_threat_tile_l2, push_nnz};
     use std::arch::x86_64::*;
 
     /// `dst = src + rows(adds) - rows(subs)` of `ft` `+ rows(t_adds) -
@@ -728,8 +881,8 @@ mod x86 {
             const TILE: usize = REGS * 32;
             let hl = dst.len();
             debug_assert!(src.len() == hl && hl.is_multiple_of(TILE));
-            let mut ta = [std::mem::MaybeUninit::<*const i8>::uninit(); MAX_THREATS];
-            let mut ts = [std::mem::MaybeUninit::<*const i8>::uninit(); MAX_THREATS];
+            let mut ta = [std::mem::MaybeUninit::<*const i8>::uninit(); MAX_ROWS];
+            let mut ts = [std::mem::MaybeUninit::<*const i8>::uninit(); MAX_ROWS];
             let wp = w.as_ptr();
             for (d, &r) in ta.iter_mut().zip(t_adds) {
                 d.write(wp.add(r as usize * hl));
@@ -795,8 +948,8 @@ mod x86 {
             const REGS: usize = 16;
             const TILE: usize = REGS * 32;
             let hl = dst.len();
-            let mut ta = [std::mem::MaybeUninit::<*const i8>::uninit(); MAX_THREATS];
-            let mut ts = [std::mem::MaybeUninit::<*const i8>::uninit(); MAX_THREATS];
+            let mut ta = [std::mem::MaybeUninit::<*const i8>::uninit(); MAX_ROWS];
+            let mut ts = [std::mem::MaybeUninit::<*const i8>::uninit(); MAX_ROWS];
             let wp = w.as_ptr();
             for (d, &r) in ta.iter_mut().zip(adds) {
                 let p = wp.add(r as usize * hl);
@@ -873,8 +1026,8 @@ mod x86 {
             const TILE: usize = REGS * 16;
             let hl = dst.len();
             debug_assert!(src.len() == hl && hl.is_multiple_of(TILE));
-            let mut ta = [std::mem::MaybeUninit::<*const i8>::uninit(); MAX_THREATS];
-            let mut ts = [std::mem::MaybeUninit::<*const i8>::uninit(); MAX_THREATS];
+            let mut ta = [std::mem::MaybeUninit::<*const i8>::uninit(); MAX_ROWS];
+            let mut ts = [std::mem::MaybeUninit::<*const i8>::uninit(); MAX_ROWS];
             let wp = w.as_ptr();
             for (d, &r) in ta.iter_mut().zip(t_adds) {
                 d.write(wp.add(r as usize * hl));
@@ -936,8 +1089,8 @@ mod x86 {
             const REGS: usize = 8;
             const TILE: usize = REGS * 16;
             let hl = dst.len();
-            let mut ta = [std::mem::MaybeUninit::<*const i8>::uninit(); MAX_THREATS];
-            let mut ts = [std::mem::MaybeUninit::<*const i8>::uninit(); MAX_THREATS];
+            let mut ta = [std::mem::MaybeUninit::<*const i8>::uninit(); MAX_ROWS];
+            let mut ts = [std::mem::MaybeUninit::<*const i8>::uninit(); MAX_ROWS];
             let wp = w.as_ptr();
             for (d, &r) in ta.iter_mut().zip(adds) {
                 let p = wp.add(r as usize * hl);
@@ -1213,7 +1366,7 @@ mod x86 {
 
     /// `tail_scalar`, eight outputs at a time, adding in the same order.
     #[target_feature(enable = "avx2")]
-    pub unsafe fn tail_avx2<const DUAL: bool>(
+    pub unsafe fn tail_avx2<const DUAL: bool, const WIDE: bool>(
         sums: &[i32; L2],
         mul: &[f32],
         b1: &[f32],
@@ -1224,14 +1377,15 @@ mod x86 {
     ) -> f32 {
         let (zero, one) = (_mm256_setzero_ps(), _mm256_set1_ps(1.0));
         let clip = |v: __m256| _mm256_min_ps(_mm256_max_ps(v, zero), one);
-        let clip_sq = |v: __m256| {
-            let v = clip(v);
-            _mm256_mul_ps(v, v)
-        };
         let mut h1 = [0f32; 2 * L2];
+        // Layer 1's last eight sums as they are, for the last two of them.
+        let mut raw = [0f32; 8];
         for q in 0..L2 / 8 {
             let s = _mm256_cvtepi32_ps(_mm256_loadu_si256(sums.as_ptr().add(8 * q) as *const _));
             let v = _mm256_add_ps(_mm256_mul_ps(s, _mm256_loadu_ps(mul.as_ptr().add(8 * q))), _mm256_loadu_ps(b1.as_ptr().add(8 * q)));
+            if WIDE && q == L2 / 8 - 1 {
+                _mm256_storeu_ps(raw.as_mut_ptr(), v);
+            }
             let c = clip(v);
             _mm256_storeu_ps(h1.as_mut_ptr().add(8 * q), _mm256_mul_ps(c, c));
             if DUAL {
@@ -1250,22 +1404,35 @@ mod x86 {
                 *o = _mm256_add_ps(*o, _mm256_mul_ps(hj, _mm256_loadu_ps(row.add(8 * q))));
             }
         }
-        for (q, o) in h2.iter_mut().enumerate() {
-            *o = clip_sq(_mm256_add_ps(*o, _mm256_loadu_ps(b2.as_ptr().add(8 * q))));
+        // Layer 3's inputs, eight to a register.
+        let mut z = [zero; L3_WIDE / 8];
+        let (at, n) = if WIDE { (2 * L2 / 8, L3_WIDE / 8) } else { (0, L3 / 8) };
+        if WIDE {
+            for (q, o) in z[..at].iter_mut().enumerate() {
+                *o = _mm256_loadu_ps(h1.as_ptr().add(8 * q));
+            }
         }
-        let mut lane = _mm256_mul_ps(h2[0], _mm256_loadu_ps(w3.as_ptr()));
-        for r in 1..L3 / 8 {
-            lane = _mm256_add_ps(lane, _mm256_mul_ps(h2[r], _mm256_loadu_ps(w3.as_ptr().add(8 * r))));
+        for (q, o) in h2.iter().enumerate() {
+            let c = clip(_mm256_add_ps(*o, _mm256_loadu_ps(b2.as_ptr().add(8 * q))));
+            z[at + q] = _mm256_mul_ps(c, c);
+            if WIDE {
+                z[at + L3 / 8 + q] = c;
+            }
+        }
+        let mut lane = _mm256_mul_ps(z[0], _mm256_loadu_ps(w3.as_ptr()));
+        for r in 1..n {
+            lane = _mm256_add_ps(lane, _mm256_mul_ps(z[r], _mm256_loadu_ps(w3.as_ptr().add(8 * r))));
         }
         let q = _mm_add_ps(_mm256_castps256_ps128(lane), _mm256_extractf128_ps::<1>(lane));
         let r = _mm_add_ps(q, _mm_movehl_ps(q, q));
-        _mm_cvtss_f32(_mm_add_ss(r, _mm_shuffle_ps::<1>(r, r))) + b3
+        let out = _mm_cvtss_f32(_mm_add_ss(r, _mm_shuffle_ps::<1>(r, r))) + b3;
+        if WIDE { out + (raw[6] - raw[7]) } else { out }
     }
 }
 
 #[cfg(target_arch = "aarch64")]
 mod arm {
-    use super::{L2, L3, MAX_THREATS, NNZ_TABLE, prefetch_threat_tile_l1, prefetch_threat_tile_l2};
+    use super::{L2, L3, L3_WIDE, MAX_ROWS, NNZ_TABLE, prefetch_threat_tile_l1, prefetch_threat_tile_l2};
     use std::arch::aarch64::*;
 
     /// Fused one-pass NEON step: `dst = src + ft_adds - ft_subs + thr_adds - thr_subs`.
@@ -1297,8 +1464,8 @@ mod arm {
         let pa = std::slice::from_raw_parts(pa.as_ptr() as *const *const i16, adds.len());
         let ps = std::slice::from_raw_parts(ps.as_ptr() as *const *const i16, subs.len());
 
-        let mut ta = [std::mem::MaybeUninit::<*const i8>::uninit(); MAX_THREATS];
-        let mut ts = [std::mem::MaybeUninit::<*const i8>::uninit(); MAX_THREATS];
+        let mut ta = [std::mem::MaybeUninit::<*const i8>::uninit(); MAX_ROWS];
+        let mut ts = [std::mem::MaybeUninit::<*const i8>::uninit(); MAX_ROWS];
         let wp = w.as_ptr();
         for (d, &r) in ta.iter_mut().zip(t_adds) {
             d.write(wp.add(r as usize * hl));
@@ -1364,8 +1531,8 @@ mod arm {
     pub unsafe fn threats_neon(acc: &mut [i16], w: &[i8], adds: &[u16], subs: &[u16]) {
         const TILE: usize = 128;
         let hl = acc.len();
-        let mut ta = [std::mem::MaybeUninit::<*const i8>::uninit(); MAX_THREATS];
-        let mut ts = [std::mem::MaybeUninit::<*const i8>::uninit(); MAX_THREATS];
+        let mut ta = [std::mem::MaybeUninit::<*const i8>::uninit(); MAX_ROWS];
+        let mut ts = [std::mem::MaybeUninit::<*const i8>::uninit(); MAX_ROWS];
         let wp = w.as_ptr();
         for (d, &r) in ta.iter_mut().zip(adds) {
             let p = wp.add(r as usize * hl);
@@ -1422,8 +1589,8 @@ mod arm {
     pub unsafe fn threats_refresh_neon<const ZERO: bool>(dst: &mut [i16], thr: &mut [i16], w: &[i8], adds: &[u16], subs: &[u16]) {
         const TILE: usize = 128;
         let hl = dst.len();
-        let mut ta = [std::mem::MaybeUninit::<*const i8>::uninit(); MAX_THREATS];
-        let mut ts = [std::mem::MaybeUninit::<*const i8>::uninit(); MAX_THREATS];
+        let mut ta = [std::mem::MaybeUninit::<*const i8>::uninit(); MAX_ROWS];
+        let mut ts = [std::mem::MaybeUninit::<*const i8>::uninit(); MAX_ROWS];
         let wp = w.as_ptr();
         for (d, &r) in ta.iter_mut().zip(adds) {
             let p = wp.add(r as usize * hl);
@@ -1721,7 +1888,7 @@ mod arm {
     /// `tail_scalar`, four outputs at a time, adding in the same order. `h1`
     /// stays in 4 NEON registers (`vmulq_laneq_f32`) with no stack round-trip.
     #[target_feature(enable = "neon")]
-    pub unsafe fn tail_neon<const DUAL: bool>(
+    pub unsafe fn tail_neon<const DUAL: bool, const WIDE: bool>(
         sums: &[i32; L2],
         mul: &[f32],
         b1: &[f32],
@@ -1737,9 +1904,14 @@ mod arm {
             vmulq_f32(v, v)
         };
         let mut h1 = [zero; 2 * L2 / 4];
+        // Layer 1's last two sums as they are, the second taken from the first.
+        let mut skip = 0f32;
         for q in 0..L2 / 4 {
             let s = vcvtq_f32_s32(vld1q_s32(sums.as_ptr().add(4 * q)));
             let v = vaddq_f32(vmulq_f32(s, vld1q_f32(mul.as_ptr().add(4 * q))), vld1q_f32(b1.as_ptr().add(4 * q)));
+            if WIDE && q == L2 / 4 - 1 {
+                skip = vgetq_lane_f32::<2>(v) - vgetq_lane_f32::<3>(v);
+            }
             h1[q] = clip_sq(v);
             if DUAL {
                 h1[L2 / 4 + q] = clip(v);
@@ -1770,19 +1942,30 @@ mod arm {
             add_row!(4 * g + 2, hv, 2);
             add_row!(4 * g + 3, hv, 3);
         }
-        for (q, o) in h2.iter_mut().enumerate() {
-            *o = clip_sq(vaddq_f32(*o, vld1q_f32(b2.as_ptr().add(4 * q))));
+        // Layer 3's inputs, four to a register.
+        let mut z = [zero; L3_WIDE / 4];
+        let (at, n) = if WIDE { (2 * L2 / 4, L3_WIDE / 8) } else { (0, L3 / 8) };
+        if WIDE {
+            z[..at].copy_from_slice(&h1);
+        }
+        for (q, o) in h2.iter().enumerate() {
+            let c = clip(vaddq_f32(*o, vld1q_f32(b2.as_ptr().add(4 * q))));
+            z[at + q] = vmulq_f32(c, c);
+            if WIDE {
+                z[at + L3 / 4 + q] = c;
+            }
         }
         // Layer 3: the scalar code's eight lanes are two registers here.
-        let term = |q: usize| vmulq_f32(h2[q], vld1q_f32(w3.as_ptr().add(4 * q)));
+        let term = |q: usize| vmulq_f32(z[q], vld1q_f32(w3.as_ptr().add(4 * q)));
         let (mut lo, mut hi) = (term(0), term(1));
-        for r in 1..L3 / 8 {
+        for r in 1..n {
             lo = vaddq_f32(lo, term(2 * r));
             hi = vaddq_f32(hi, term(2 * r + 1));
         }
         let q = vaddq_f32(lo, hi);
         let r = vadd_f32(vget_low_f32(q), vget_high_f32(q));
-        (vget_lane_f32::<0>(r) + vget_lane_f32::<1>(r)) + b3
+        let out = (vget_lane_f32::<0>(r) + vget_lane_f32::<1>(r)) + b3;
+        if WIDE { out + skip } else { out }
     }
 }
 
@@ -1900,6 +2083,7 @@ impl BucketState {
                 }
             }
         }
+        let was_pawns = [e.by_color[0] & e.by_type[PAWN], e.by_color[1] & e.by_type[PAWN]];
         e.by_color = pos.by_color;
         e.by_type = pos.by_type;
         let at = (ply * 2 + persp) * hl;
@@ -1940,6 +2124,10 @@ impl BucketState {
             let rows = &mut self.thr_rows[persp];
             rows.na = threat_rows(&net.luts, add_slice, persp, key, &mut rows.a);
             rows.ns = threat_rows(&net.luts, rem_slice, persp, key, &mut rows.s);
+            if net.pairs {
+                // The cached sum holds the cached position's pawn pairs too.
+                rows.pair_step(persp, key, if from_zero { [0; 2] } else { was_pawns }, pawns(pos));
+            }
             let dst = &mut self.acc[at..at + hl];
             apply_threats_refresh(dst, &mut e.thr, &net.thr_w, rows.adds(), rows.subs(), from_zero);
             e.thr_list[..n].copy_from_slice(list);
@@ -2015,6 +2203,9 @@ impl BucketState {
         let rows = &mut self.thr_rows[persp];
         rows.na = threat_rows(&net.luts, self.thr_added.as_slice(), persp, key, &mut rows.a);
         rows.ns = threat_rows(&net.luts, self.thr_removed.as_slice(), persp, key, &mut rows.s);
+        if net.pairs {
+            rows.pair_step(persp, key, pawns(p0), pawns(p1));
+        }
         let w = net.thr_w.as_ptr();
         for &r in rows.adds().iter().chain(rows.subs()) {
             prefetch_threat_row(w.wrapping_add(r as usize * self.hl));
@@ -2132,7 +2323,7 @@ impl BucketState {
             self.ensure(net, stack, ply, BLACK);
         }
         let pos = &stack[ply];
-        let out = self.forward(net, ply, pos.stm, (popcount(pos.by_color[0] | pos.by_color[1]) as usize - 2) / 4);
+        let out = self.forward(net, ply, pos.stm, net.head(pos));
         (out * net.out_mul).round().clamp(-30_000.0, 30_000.0) as i32
     }
 
@@ -2160,12 +2351,14 @@ impl BucketState {
             layer1(&self.x, &self.nnz[..n], &net.l1_g[ob * hl * L2..(ob + 1) * hl * L2], &mut sums);
         }
         let (r1, r2) = (ob * L2..(ob + 1) * L2, ob * L3..(ob + 1) * L3);
-        let (mul, b1, b2, w3, b3) = (&net.l1_mul[r1.clone()], &net.l1_b[r1], &net.l2_b[r2.clone()], &net.l3_w[r2], net.l3_b[ob]);
-        if net.dual {
-            let n2 = l2_inputs(true);
-            tail::<true>(&sums, mul, b1, &net.l2_t[ob * n2 * L3..(ob + 1) * n2 * L3], b2, w3, b3)
-        } else {
-            tail::<false>(&sums, mul, b1, &net.l2_t[ob * L2 * L3..(ob + 1) * L2 * L3], b2, w3, b3)
+        let n3 = if net.wide { L3_WIDE } else { L3 };
+        let (mul, b1, b2, w3, b3) = (&net.l1_mul[r1.clone()], &net.l1_b[r1], &net.l2_b[r2], &net.l3_w[ob * n3..(ob + 1) * n3], net.l3_b[ob]);
+        let n2 = l2_inputs(net.dual);
+        let w2 = &net.l2_t[ob * n2 * L3..(ob + 1) * n2 * L3];
+        match (net.dual, net.wide) {
+            (true, true) => tail::<true, true>(&sums, mul, b1, w2, b2, w3, b3),
+            (true, false) => tail::<true, false>(&sums, mul, b1, w2, b2, w3, b3),
+            _ => tail::<false, false>(&sums, mul, b1, w2, b2, w3, b3),
         }
     }
 
@@ -2175,8 +2368,7 @@ impl BucketState {
         self.reset();
         let stack = [pos.clone()];
         self.evaluate(net, &stack, 0);
-        let ob = (popcount(pos.by_color[0] | pos.by_color[1]) as usize - 2) / 4;
-        self.forward(net, 0, pos.stm, ob) * net.out_mul * 100.0 / INTERNAL_PER_100CP
+        self.forward(net, 0, pos.stm, net.head(pos)) * net.out_mul * 100.0 / INTERNAL_PER_100CP
     }
 }
 
@@ -2274,9 +2466,9 @@ pub fn reorder(data: &[u8], positions: &[Position]) -> Result<Reordered, String>
     // New unit `n` is old unit `order[n]`, in both halves of every row.
     let old = |n: usize| if n < half { order[n] } else { half + order[n - half] };
     let mut file = data.to_vec();
-    let mut at = HEADER;
+    let mut at = net.body_at;
     let threat_rows = net.thr_w.len() / hl;
-    for (rows, size) in [(768 * net.input_buckets + 1, 2), (threat_rows, 1), (OUTPUT_BUCKETS * L2, 1)] {
+    for (rows, size) in [(768 * net.input_buckets + 1, 2), (threat_rows, 1), (net.heads * L2, 1)] {
         for _ in 0..rows {
             for n in 0..hl {
                 let from = at + old(n) * size;
@@ -2366,14 +2558,15 @@ pub fn stats_command(args: &[&str]) -> Result<String, String> {
     let mut prod_n = vec![0u64; half];
     let mut prod_sum = vec![0u64; half];
     // Per output bucket: positions, and per later unit how often it is 0 / 1.
-    let mut ob_n = [0u64; OUTPUT_BUCKETS];
-    let mut h1 = vec![[0u64; 2]; OUTPUT_BUCKETS * L2];
-    let mut h2 = vec![[0u64; 2]; OUTPUT_BUCKETS * L3];
+    let heads = net.heads;
+    let mut ob_n = vec![0u64; heads];
+    let mut h1 = vec![[0u64; 2]; heads * L2];
+    let mut h2 = vec![[0u64; 2]; heads * L3];
     let mut state = BucketState::new(&net, 2);
     for pos in &positions {
         state.reset();
         state.evaluate(&net, std::slice::from_ref(pos), 0);
-        let ob = (popcount(pos.by_color[0] | pos.by_color[1]) as usize - 2) / 4;
+        let ob = net.head(pos);
         let us = state.acc[pos.stm * hl..(pos.stm + 1) * hl].to_vec();
         let them = state.acc[(pos.stm ^ 1) * hl..((pos.stm ^ 1) + 1) * hl].to_vec();
         for acc in [&us, &them] {
@@ -2427,7 +2620,7 @@ pub fn stats_command(args: &[&str]) -> Result<String, String> {
     let _ = writeln!(out, "  mean product {mean:.2} of {}", (q0 * q0) >> PRODUCT_SHIFT);
     // Layer 1's weights for each input, over every bucket and row.
     let l1_max = |i: usize| -> i32 {
-        (0..OUTPUT_BUCKETS * L2)
+        (0..heads * L2)
             .map(|r| {
                 let (b, j) = (r / L2, r % L2);
                 (net.l1_g[b * hl * L2 + (i / 4) * 4 * L2 + j * 4 + i % 4] as i32).abs()
@@ -2440,7 +2633,7 @@ pub fn stats_command(args: &[&str]) -> Result<String, String> {
     let _ = writeln!(out, "layer 1 inputs ({hl}): {zero_in} with every weight zero, {weak_in} with none beyond 2 of 127");
     for (name, units, counts) in [("layer 1 outputs", L2, &h1), ("layer 2 outputs", L3, &h2)] {
         let (mut zero, mut one, mut seen) = (0, 0, 0);
-        for b in 0..OUTPUT_BUCKETS {
+        for b in 0..heads {
             if ob_n[b] < 200 {
                 continue;
             }
@@ -2452,7 +2645,7 @@ pub fn stats_command(args: &[&str]) -> Result<String, String> {
         let _ = writeln!(out, "{name} ({seen} in buckets with 200+ positions): {zero} at zero in over 99.9%, {one} at one in over 99.9%");
     }
     let _ = writeln!(out, "positions per output bucket: {ob_n:?}");
-    for b in 0..OUTPUT_BUCKETS {
+    for b in (0..heads).filter(|&b| heads <= OUTPUT_BUCKETS || ob_n[b] >= 200) {
         let n = ob_n[b].max(1) as f64;
         let live: Vec<String> = (0..L2).map(|j| format!("{:.0}", 100.0 * (ob_n[b] - h1[b * L2 + j][0]) as f64 / n)).collect();
         let bias: Vec<String> = (0..L2).map(|j| format!("{:.2}", net.l1_b[b * L2 + j])).collect();
@@ -2476,8 +2669,9 @@ pub fn stats_command(args: &[&str]) -> Result<String, String> {
         let empty = (0..rows).filter(|&r| net.thr_w[r * hl..(r + 1) * hl].iter().all(|&w| w == 0)).count();
         let _ = writeln!(
             out,
-            "threat weights: {:.3}% at the limit (+-127), {:.1}% zero, {:.1}% within 1; {empty} of {rows} threats with every weight zero",
-            100.0 * at as f64 / n, 100.0 * zero as f64 / n, 100.0 * small as f64 / n
+            "threat weights: {:.3}% at the limit (+-127), {:.1}% zero, {:.1}% within 1; {empty} of {rows} threats{} with every weight zero",
+            100.0 * at as f64 / n, 100.0 * zero as f64 / n, 100.0 * small as f64 / n,
+            if net.pairs { " and pawn pairs" } else { "" }
         );
         let col = |u: usize| (0..rows).map(|r| (net.thr_w[r * hl + u] as i32).abs()).max().unwrap_or(0);
         let flat = (0..hl).filter(|&u| col(u) <= 2).count();
@@ -2645,11 +2839,15 @@ mod tests {
                 board[sq ^ orient] = (1 + (piece_color(pc) ^ persp) * 6 + piece_type(pc) - 1) as u8;
             }
         }
-        threats::for_each(&board, |row| {
+        let mut add = |row: usize| {
             for (a, &w) in acc.iter_mut().zip(&net.thr_w[row * net.hl..]) {
                 *a += w as i16;
             }
-        });
+        };
+        threats::for_each(&board, &mut add);
+        if net.pairs {
+            threats::for_each_pair(&board, |i| add(threats::COUNT + i));
+        }
         acc
     }
 
@@ -2943,14 +3141,14 @@ mod tests {
             let b2: Vec<f32> = (0..L3).map(|_| f(0.5)).collect();
             let w3: Vec<f32> = (0..L3).map(|_| f(2.0)).collect();
             let b3 = f(0.5);
-            let a = tail_scalar::<false>(&sums, &mul, &b1, &w2, &b2, &w3, b3);
-            let b = tail::<false>(&sums, &mul, &b1, &w2, &b2, &w3, b3);
+            let a = tail_scalar::<false, false>(&sums, &mul, &b1, &w2, &b2, &w3, b3);
+            let b = tail::<false, false>(&sums, &mul, &b1, &w2, &b2, &w3, b3);
             assert_eq!(a.to_bits(), b.to_bits());
             // Both activations: the SIMD path bit for bit, and the plain f64
             // arithmetic to rounding.
             let w2d: Vec<f32> = (0..2 * L2 * L3).map(|_| f(1.0)).collect();
-            let a = tail_scalar::<true>(&sums, &mul, &b1, &w2d, &b2, &w3, b3);
-            let b = tail::<true>(&sums, &mul, &b1, &w2d, &b2, &w3, b3);
+            let a = tail_scalar::<true, false>(&sums, &mul, &b1, &w2d, &b2, &w3, b3);
+            let b = tail::<true, false>(&sums, &mul, &b1, &w2d, &b2, &w3, b3);
             assert_eq!(a.to_bits(), b.to_bits());
             let h1: Vec<f64> = (0..2 * L2)
                 .map(|j| {
@@ -2966,7 +3164,141 @@ mod tests {
                 .sum::<f64>()
                 + b3 as f64;
             assert!((a as f64 - want).abs() < 1e-4, "{a} vs {want}");
+            // The wide output layer, the same two ways.
+            let w3w: Vec<f32> = (0..L3_WIDE).map(|_| f(2.0)).collect();
+            let a = tail_scalar::<true, true>(&sums, &mul, &b1, &w2d, &b2, &w3w, b3);
+            let b = tail::<true, true>(&sums, &mul, &b1, &w2d, &b2, &w3w, b3);
+            assert_eq!(a.to_bits(), b.to_bits());
+            let raw = |j: usize| sums[j] as f64 * mul[j] as f64 + b1[j] as f64;
+            let mut want: f64 = b3 as f64 + raw(L2 - 2) - raw(L2 - 1);
+            want += (0..2 * L2).map(|j| h1[j] * w3w[j] as f64).sum::<f64>();
+            for k in 0..L3 {
+                let s: f64 = (0..2 * L2).map(|j| h1[j] * w2d[j * L3 + k] as f64).sum::<f64>() + b2[k] as f64;
+                let v = s.clamp(0.0, 1.0);
+                want += v * v * w3w[2 * L2 + k] as f64 + v * w3w[2 * L2 + L3 + k] as f64;
+            }
+            assert!((a as f64 - want).abs() < 1e-3 * (1.0 + want.abs()), "{a} vs {want}");
         }
+    }
+
+    /// An "ESPRBKT5" network with pseudo-random weights: with or without
+    /// pawn-pair inputs and the wide output layer, and with `heads` sets of
+    /// later layers chosen by material, or eight by piece count.
+    fn random_next(hl: usize, pairs: bool, wide: bool, heads: Option<usize>) -> Vec<u8> {
+        let mut seed = 0x6A09_E667_F3BC_C908u64;
+        let mut rnd = move |range: i32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            ((seed >> 20) as i32).rem_euclid(2 * range + 1) - range
+        };
+        let (ib, ob) = (10, heads.unwrap_or(OUTPUT_BUCKETS));
+        let mut d = MAGIC_NEXT.to_vec();
+        for v in [hl, L2, L3, ob, ib, 255, 400] {
+            d.extend((v as u32).to_le_bytes());
+        }
+        d.extend([0, 1, 2, 3, 4, 4, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7, 8, 8, 8, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9, 9, 9]);
+        d.extend((pairs as u32 | (wide as u32) << 1 | (heads.is_some() as u32) << 2).to_le_bytes());
+        if let Some(n) = heads {
+            d.extend((0..threats::RAW_HEADS).map(|raw| (raw * 7 % n) as u8));
+        }
+        for _ in 0..768 * ib * hl {
+            d.extend((rnd(40) as i16).to_le_bytes());
+        }
+        for _ in 0..hl {
+            d.extend((rnd(40) as i16 + 120).to_le_bytes());
+        }
+        for _ in 0..(threats::COUNT + if pairs { threats::PAIRS } else { 0 }) * hl {
+            d.push(rnd(12) as i8 as u8);
+        }
+        for _ in 0..ob * L2 * hl {
+            d.push(rnd(60) as i8 as u8);
+        }
+        for _ in 0..ob * L2 {
+            d.extend((1.0f32 / 64.0).to_le_bytes());
+        }
+        let n3 = if wide { L3_WIDE } else { L3 };
+        for _ in 0..ob * L2 + ob * L3 * 2 * L2 + ob * L3 + ob * n3 + ob {
+            d.extend((rnd(1000) as f32 / 1000.0).to_le_bytes());
+        }
+        d
+    }
+
+    #[test]
+    fn next_format_follows_the_moves() {
+        crate::bitboard::init();
+        // All three additions, then each alone.
+        for (pairs, wide, heads, games) in [(true, true, Some(5), 40), (true, false, None, 6), (false, true, None, 3), (false, false, Some(43), 3)] {
+            let file = random_next(64, pairs, wide, heads);
+            let net = BucketNet::from_bytes(&file).unwrap();
+            assert_eq!((net.pairs, net.wide, net.material, net.heads), (pairs, wide, heads.is_some(), heads.unwrap_or(8)));
+            assert_eq!(net.description().contains("pawn pairs"), pairs);
+            if let Some(n) = heads {
+                // The starting position is kind 187 of 192.
+                assert_eq!(net.head(&Position::startpos()), 187 * 7 % n);
+            }
+            let mut inc = BucketState::new(&net, 300);
+            let mut seed = 0xD1B5_4A32_D192_ED03u64;
+            let (mut checked, mut values, mut used) = (0, std::collections::HashSet::new(), std::collections::HashSet::new());
+            for _ in 0..games {
+                let mut stack = vec![Position::startpos()];
+                inc.reset();
+                for ply in 0..250 {
+                    let moves = legal_moves(&stack[ply]);
+                    if moves.is_empty() {
+                        break;
+                    }
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    stack.push(stack[ply].make(moves[(seed % moves.len() as u64) as usize]));
+                    inc.push(ply + 1);
+                    if seed & 0x300 != 0 {
+                        let pos = &stack[ply + 1];
+                        let got = inc.evaluate(&net, &stack, ply + 1);
+                        for persp in 0..2 {
+                            let at = ((ply + 1) * 2 + persp) * net.hl;
+                            assert_eq!(inc.acc[at..at + net.hl], plain_accumulator(&net, pos, persp)[..], "{} perspective {persp}", pos.to_fen());
+                        }
+                        let mut fresh = BucketState::new(&net, 2);
+                        assert_eq!(got, fresh.evaluate(&net, std::slice::from_ref(pos), 0), "{}", pos.to_fen());
+                        values.insert(got);
+                        used.insert(net.head(pos));
+                        checked += 1;
+                    }
+                }
+            }
+            assert!(checked > 50 * games && values.len() > 25 * games, "{checked} positions, {} values", values.len());
+            assert!(used.len() > 2, "heads used: {used:?}");
+        }
+    }
+
+    #[test]
+    fn reordering_keeps_a_next_network() {
+        crate::bitboard::init();
+        let data = random_next(64, true, true, Some(5));
+        let mut positions = Vec::new();
+        let mut seed = 0xA5A5_5A5A_1234_4321u64;
+        let mut pos = Position::startpos();
+        for _ in 0..300 {
+            let moves = legal_moves(&pos);
+            if moves.is_empty() {
+                pos = Position::startpos();
+                continue;
+            }
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            pos = pos.make(moves[(seed % moves.len() as u64) as usize]);
+            positions.push(pos.clone());
+        }
+        let r = reorder(&data, &positions).unwrap();
+        assert_eq!(r.file.len(), data.len());
+        assert_ne!(r.file, data);
+        // A table of heads that names a set the file does not have.
+        let mut bad = data.clone();
+        bad[HEADER + 4 + 100] = 5;
+        assert!(BucketNet::from_bytes(&bad).is_err());
     }
 
     /// Time spent in each part of an evaluation of the real network (set

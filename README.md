@@ -240,6 +240,26 @@ trainer/target/release/esper-trainer train arch=threats buckets=16 binpack=data.
 trainer/target/release/esper-trainer pack arch=threats buckets=16 checkpoints/esper-200 threats.esprnet
 ```
 
+Three more things can be added to `arch=threats`, each with its own switch
+(on `train`, `pack` and `eval` alike) and each taken from Stockfish's network:
+
+- `pairs=1`: pawn-pair inputs, one for each two pawns of either colour on the
+  same or neighbouring files (4,560 per perspective), so the network is told
+  about pawn structure two pawns at a time.
+- `wide=1`: the output layer reads both hidden layers instead of the last one
+  only, and two of the first hidden layer's sums go straight to the output.
+- `heads=1`: the layers after the first are chosen by material instead of by
+  piece count alone. Stockfish tells 192 kinds of position apart (piece count,
+  which sides have a queen, pawns on one wing or both, pieces left); the 43
+  that are common in the training data get layers of their own, and a rare
+  kind uses the nearest one's. `esper-trainer heads binpack=FILE` counts the
+  kinds in a data file.
+
+```bash
+trainer/target/release/esper-trainer train arch=threats buckets=16 pairs=1 wide=1 heads=1 binpack=data.binpack out=checkpoints superbatches=400
+trainer/target/release/esper-trainer pack arch=threats buckets=16 pairs=1 wide=1 heads=1 checkpoints/esper-400 next.esprnet
+```
+
 Several binpack files are read one after another, not mixed, so a run sees one
 month at a time. `tools/interleave_binpacks.py OUT IN...` copies their chunks
 into one file in random order first.

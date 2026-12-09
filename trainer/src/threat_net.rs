@@ -39,8 +39,8 @@ use bullet_trainer::{
 use bulletformat::ChessBoard;
 
 use crate::{
-    L1_BIAS_INIT, L2, L2_BIAS_INIT, L3, LinearWarmup, OUTPUT_BUCKETS, PRODUCT_SCALE, Q0, SCALE, WARMUP_BATCHES,
-    head_params, l1_scale, l2_inputs, l2_scale, threats,
+    Extras, L1_BIAS_INIT, L2, L2_BIAS_INIT, L3, LinearWarmup, OUTPUT_BUCKETS, PRODUCT_SCALE, Q0, SCALE, WARMUP_BATCHES,
+    head_map, head_params, l1_scale, l2_inputs, l2_scale, raw_head, threats,
 };
 
 /// AdamW with a per-weight learning-rate multiplier (`lr_scale`) folded directly
@@ -181,6 +181,10 @@ impl<G: Gpu> OptimiserState<G> for ScaledAdamW<G> {
 /// Most threat inputs given for one position; the few positions with more
 /// (several promoted queens) lose the extra ones.
 const MAX_THREATS: usize = 128;
+/// Most pawn-pair inputs given for one position, after its threat inputs in
+/// the same list: 44 was the most in 2 million positions of test80-mix7
+/// (16 pawns all within a file of each other would be 120).
+const MAX_PAIRS: usize = 64;
 
 type Inputs = (((((SparseInput, SparseInput), SparseInput), SparseInput), SparseInput), DenseInput<f32>);
 
@@ -208,26 +212,37 @@ pub struct Config {
     pub qat: bool,
     /// Layer 2 reads layer 1 squared-clipped and clipped (see `L1_BIAS_INIT`).
     pub dual: bool,
+    /// Pawn-pair inputs, the wide output layer, heads by material.
+    pub extras: Extras,
 }
 
-fn inputs(psqt: &ChessBucketsMirrored) -> ModelInputs<Inputs> {
+fn inputs(psqt: &ChessBucketsMirrored, extras: Extras) -> ModelInputs<Inputs> {
+    let slots = MAX_THREATS + if extras.pairs { MAX_PAIRS } else { 0 };
     ModelInputs::default()
         .add_sparse("stm/pieces", (psqt.num_inputs(), 1), psqt.max_active())
         .add_sparse("ntm/pieces", (psqt.num_inputs(), 1), psqt.max_active())
-        .add_sparse("stm/threats", (threats::COUNT, 1), MAX_THREATS)
-        .add_sparse("ntm/threats", (threats::COUNT, 1), MAX_THREATS)
-        .add_sparse("buckets", (OUTPUT_BUCKETS, 1), 1)
+        .add_sparse("stm/threats", (extras.threat_inputs(), 1), slots)
+        .add_sparse("ntm/threats", (extras.threat_inputs(), 1), slots)
+        .add_sparse("buckets", (extras.head_count(), 1), 1)
         .add_dense("targets", (1, 1))
 }
 
-fn definition(inputs: &ModelInputs<Inputs>, hl: usize, ib: usize, qat: bool, dual: bool) -> ModelDefinition {
+fn definition(
+    inputs: &ModelInputs<Inputs>,
+    hl: usize,
+    ib: usize,
+    qat: bool,
+    dual: bool,
+    extras: Extras,
+) -> ModelDefinition {
+    let (t_in, ob) = (extras.threat_inputs(), extras.head_count());
     ModelDefinition::build(inputs, |builder, (((((stm_p, ntm_p), stm_t), ntm_t), output_buckets), target)| {
         let l0f = builder.new_weights("l0f", (hl, 768), InitSettings::Zeroed);
         let mut l0 = builder.new_affine("l0", 768 * ib, hl);
         l0.init_with_effective_input_size(32);
         l0.weights = l0.weights + l0f.repeat(ib);
         let small = InitSettings::Normal { mean: 0.0, stdev: (2.0 / threats::COUNT as f32).sqrt() };
-        let mut l0t = builder.new_weights("l0t", (hl, threats::COUNT), small);
+        let mut l0t = builder.new_weights("l0t", (hl, t_in), small);
         if qat {
             l0.weights = l0.weights.faux_quantise(Q0 as f32, true);
             l0.bias = l0.bias.faux_quantise(Q0 as f32, true);
@@ -237,20 +252,20 @@ fn definition(inputs: &ModelInputs<Inputs>, hl: usize, ib: usize, qat: bool, dua
         let l1_std = if dual { (1.0 / hl as f32).sqrt() } else { (2.0 / hl as f32).sqrt() };
         let l1w = builder.new_weights(
             "l1w",
-            (OUTPUT_BUCKETS * L2, hl),
+            (ob * L2, hl),
             InitSettings::Normal { mean: 0.0, stdev: l1_std },
         );
         let l1_bias = if dual { InitSettings::Normal { mean: L1_BIAS_INIT, stdev: 0.0 } } else { InitSettings::Zeroed };
-        let l1b = builder.new_weights("l1b", (OUTPUT_BUCKETS * L2, 1), l1_bias);
+        let l1b = builder.new_weights("l1b", (ob * L2, 1), l1_bias);
         let l2_in = l2_inputs(dual);
         let l2w = builder.new_weights(
             "l2w",
-            (OUTPUT_BUCKETS * L3, l2_in),
+            (ob * L3, l2_in),
             InitSettings::Normal { mean: 0.0, stdev: (1.0 / l2_in as f32).sqrt() },
         );
         let l2_bias = if dual { InitSettings::Normal { mean: L2_BIAS_INIT, stdev: 0.0 } } else { InitSettings::Zeroed };
-        let l2b = builder.new_weights("l2b", (OUTPUT_BUCKETS * L3, 1), l2_bias);
-        let l3 = builder.new_affine("l3", L3, OUTPUT_BUCKETS);
+        let l2b = builder.new_weights("l2b", (ob * L3, 1), l2_bias);
+        let l3 = builder.new_affine("l3", extras.l3_inputs(), ob);
 
         let ft = |pieces, threats, start, end| {
             (l0.slice(start, end).forward(pieces) + l0t.slice_rows(start, end).matmul(threats)).crelu()
@@ -265,8 +280,15 @@ fn definition(inputs: &ModelInputs<Inputs>, hl: usize, ib: usize, qat: bool, dua
         }
         let x = (l1w.matmul(hl1) + l1b).select(output_buckets);
         let hl2 = if dual { x.screlu().concat(x.crelu()) } else { x.screlu() };
-        let hl3 = (l2w.matmul(hl2) + l2b).select(output_buckets).screlu();
-        let out = l3.forward(hl3).select(output_buckets);
+        let y = (l2w.matmul(hl2) + l2b).select(output_buckets);
+        let out = if extras.wide {
+            // Both hidden layers, each squared clipped and clipped, and two
+            // of layer 1's sums as they are: one added, one subtracted.
+            let all = hl2.concat(y.screlu()).concat(y.crelu());
+            l3.forward(all).select(output_buckets) + x.slice_rows(L2 - 2, L2 - 1) - x.slice_rows(L2 - 1, L2)
+        } else {
+            l3.forward(y.screlu()).select(output_buckets)
+        };
         let loss = out.sigmoid().squared_error(target);
         (Some(loss.reduce_sum_batch()), vec![("output".to_string(), out)])
     })
@@ -294,9 +316,9 @@ fn saved_format(ib: usize) -> Vec<SavedFormat> {
     ]
 }
 
-/// The threat inputs of both perspectives of `pos`, each list ended by -1 when
-/// it is not full.
-fn map_threats(pos: &ChessBoard, stm: &mut [i32], ntm: &mut [i32]) {
+/// The threat inputs of both perspectives of `pos` and, with `pairs`, their
+/// pawn-pair inputs after them, each list ended by -1 when it is not full.
+fn map_threats(pos: &ChessBoard, stm: &mut [i32], ntm: &mut [i32], pairs: bool) {
     // bulletformat: the side to move's view, its pieces first; bit 3 of a
     // piece is "the opponent's", the low bits pawn..king as 0..5.
     let mut kings = [0usize; 2];
@@ -320,10 +342,38 @@ fn map_threats(pos: &ChessBoard, stm: &mut [i32], ntm: &mut [i32]) {
                 n += 1;
             }
         });
-        if n < MAX_THREATS {
+        if pairs {
+            threats::for_each_pair(board, |i| {
+                if n < out.len() {
+                    out[n] = (threats::COUNT + i) as i32;
+                    n += 1;
+                }
+            });
+        }
+        if n < out.len() {
             out[n] = -1;
         }
     }
+}
+
+/// How many threat inputs and pawn-pair inputs one perspective of `pos` has
+/// (the other has as many).
+pub fn input_counts(pos: &ChessBoard) -> (usize, usize) {
+    let mut king = 0;
+    for (pc, sq) in pos.into_iter() {
+        if pc == 5 {
+            king = usize::from(sq);
+        }
+    }
+    let orient = if king % 8 > 3 { 7 } else { 0 };
+    let mut board = [0u8; 64];
+    for (pc, sq) in pos.into_iter() {
+        board[usize::from(sq) ^ orient] = (1 + usize::from(pc & 8 > 0) * 6 + usize::from(pc & 7)) as u8;
+    }
+    let (mut t, mut p) = (0, 0);
+    threats::for_each(&board, |_| t += 1);
+    threats::for_each_pair(&board, |_| p += 1);
+    (t, p)
 }
 
 fn mapper(
@@ -331,7 +381,9 @@ fn mapper(
     psqt: ChessBucketsMirrored,
     eval_scale: f32,
     wdl: f32,
+    extras: Extras,
 ) -> ModelInputsMapper<ChessBoard> {
+    let heads = head_map();
     ModelInputsMapper::build(inputs, move |pos, _, (((((stm_p, ntm_p), stm_t), ntm_t), bucket), target)| {
         let mut n = 0;
         psqt.map_features(pos, |stm, ntm| {
@@ -343,8 +395,12 @@ fn mapper(
             stm_p[n] = -1;
             ntm_p[n] = -1;
         }
-        map_threats(pos, stm_t, ntm_t);
-        bucket[0] = i32::from(MaterialCount::<OUTPUT_BUCKETS>.bucket(pos));
+        map_threats(pos, stm_t, ntm_t, extras.pairs);
+        bucket[0] = if extras.heads {
+            i32::from(heads[raw_head(pos)])
+        } else {
+            i32::from(MaterialCount::<OUTPUT_BUCKETS>.bucket(pos))
+        };
         let score = 1.0 / (1.0 + (-f32::from(pos.score) / eval_scale).exp());
         let result = f32::from(pos.result) / 2.0;
         target[0] = wdl * result + (1.0 - wdl) * score;
@@ -354,8 +410,8 @@ fn mapper(
 /// The optimiser for the network, with its weight limits. A macro because its
 /// type names the GPU backend, which differs by platform.
 macro_rules! optimiser {
-    ($inputs:expr, $hl:expr, $ib:expr, $qat:expr, $dual:expr) => {{
-        let defn = definition($inputs, $hl, $ib, $qat, $dual);
+    ($inputs:expr, $hl:expr, $ib:expr, $qat:expr, $dual:expr, $extras:expr) => {{
+        let defn = definition($inputs, $hl, $ib, $qat, $dual, $extras);
         let weights = ModelWeights::new(&defn, 0x5EED);
         let device = DefaultDevice::new(0).unwrap();
         let mut optimiser = Optimiser::<_, ScaledAdamW<_>>::new(defn, weights, device, ScaledAdamWParams::default()).unwrap();
@@ -392,8 +448,8 @@ macro_rules! optimiser {
 pub fn run(cfg: &Config, reader: impl DataReader<ChessBoard>) -> Result<(), String> {
     let psqt = ChessBucketsMirrored::new(cfg.layout);
     let ib = get_num_buckets(&cfg.layout);
-    let inputs = inputs(&psqt);
-    let mut optimiser = optimiser!(&inputs, cfg.hl, ib, cfg.qat, cfg.dual);
+    let inputs = inputs(&psqt, cfg.extras);
+    let mut optimiser = optimiser!(&inputs, cfg.hl, ib, cfg.qat, cfg.dual, cfg.extras);
     if let Some(ckpt) = &cfg.resume {
         optimiser.load_from_checkpoint(&format!("{ckpt}/optimiser_state")).map_err(|e| format!("{ckpt}: {e:?}"))?;
     }
@@ -415,6 +471,15 @@ pub fn run(cfg: &Config, reader: impl DataReader<ChessBoard>) -> Result<(), Stri
         track_grad_norms: false,
     };
     println!("threat network: {} piece inputs + {} threat inputs -> {}", 768 * ib, threats::COUNT, cfg.hl);
+    if cfg.extras.pairs {
+        println!("pawn-pair inputs       : {}", threats::PAIRS);
+    }
+    if cfg.extras.wide {
+        println!("output layer           : reads both hidden layers ({} inputs) and two of layer 1's sums", cfg.extras.l3_inputs());
+    }
+    if cfg.extras.heads {
+        println!("later layers           : {} sets, chosen by material", cfg.extras.head_count());
+    }
     println!("Eval Scale             : {}", cfg.eval_scale);
     if cfg.qat {
         println!("quantisation-aware: weights and products rounded as the engine rounds them");
@@ -422,7 +487,7 @@ pub fn run(cfg: &Config, reader: impl DataReader<ChessBoard>) -> Result<(), Stri
     train(
         &mut optimiser,
         schedule,
-        ReadMapLoader::new(reader, mapper(&inputs, psqt, cfg.eval_scale, cfg.wdl), cfg.threads as u8),
+        ReadMapLoader::new(reader, mapper(&inputs, psqt, cfg.eval_scale, cfg.wdl, cfg.extras), cfg.threads as u8),
         |_, _, _| {},
         |optimiser, step| {
             let superbatch = step.superbatch();
@@ -443,18 +508,19 @@ pub fn eval(
     layout: [usize; 32],
     qat: bool,
     dual: bool,
+    extras: Extras,
     fens: &[String],
 ) -> Result<Vec<f32>, String> {
     let psqt = ChessBucketsMirrored::new(layout);
-    let inputs = inputs(&psqt);
-    let mut optimiser = optimiser!(&inputs, hl, get_num_buckets(&layout), qat, dual);
+    let inputs = inputs(&psqt, extras);
+    let mut optimiser = optimiser!(&inputs, hl, get_num_buckets(&layout), qat, dual, extras);
     optimiser
         .load_weights_from_file(&format!("{ckpt}/optimiser_state/weights.bin"))
         .map_err(|e| format!("{ckpt}: {e:?}"))?;
     let device = optimiser.device();
     let mut evaluator = ModelEvaluator::new(optimiser.definition(), device.clone()).map_err(|e| format!("{e:?}"))?;
     evaluator.load_device_weights(optimiser.weights()).map_err(|e| format!("{e:?}"))?;
-    let mapper = mapper(&inputs, psqt, SCALE as f32, 0.0);
+    let mapper = mapper(&inputs, psqt, SCALE as f32, 0.0, extras);
     let pool = HostPool::new(device.clone());
     let mut out = Vec::new();
     for fen in fens {

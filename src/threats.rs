@@ -2,9 +2,10 @@
 //! that piece on that square", so the network is told about attacks and
 //! defences instead of having to work them out from where the pieces stand.
 //!
-//! This file only numbers the inputs. It depends on nothing else, because the
-//! trainer (`trainer/src/main.rs`) compiles the same file: the two must agree
-//! on every index.
+//! This file only numbers the inputs (and, further down, the pawn-pair inputs
+//! and the kinds of position the network's heads are chosen by). It depends on
+//! nothing else, because the trainer (`trainer/src/main.rs`) compiles the same
+//! file: the two must agree on every index.
 //!
 //! Everything here is from one perspective, on that perspective's oriented
 //! board: its own pieces move up the board (a black perspective is flipped top
@@ -206,9 +207,125 @@ pub fn for_each(board: &[u8; 64], mut f: impl FnMut(usize)) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Pawn-pair inputs: one input for each two pawns (of either colour) standing
+// on the same file or on neighbouring files, so the network is told about
+// pawn structure (doubled, connected, blocked, passed) two pawns at a time.
+// Stockfish's choice and numbering again: a pawn's number is its square less
+// 8 (pawns stand on the second to seventh ranks), plus 48 for an enemy pawn,
+// and the pair of pawns `hi > lo` is input `hi * (hi - 1) / 2 + lo`. Pairs
+// more than a file apart have numbers too, which are never used.
+// ---------------------------------------------------------------------------
+
+/// Number of pawn-pair inputs per perspective.
+pub const PAIRS: usize = 96 * 95 / 2;
+
+/// The input for the pawns numbered `a` and `b` (see above; `a != b`).
+#[inline(always)]
+pub fn pair_index(a: usize, b: usize) -> usize {
+    let (hi, lo) = if a > b { (a, b) } else { (b, a) };
+    hi * (hi - 1) / 2 + lo
+}
+
+/// Every pawn-pair input of an oriented board (as for `for_each`), numbered
+/// from 0.
+pub fn for_each_pair(board: &[u8; 64], mut f: impl FnMut(usize)) {
+    // Each pawn's file and number, in square order.
+    let mut pawns = [(0usize, 0usize); 48];
+    let mut n = 0;
+    for sq in 8..56 {
+        match board[sq] {
+            1 => pawns[n] = (sq % 8, sq - 8),
+            7 => pawns[n] = (sq % 8, 48 + sq - 8),
+            _ => continue,
+        }
+        n += 1;
+    }
+    for a in 1..n {
+        for b in 0..a {
+            if pawns[a].0.abs_diff(pawns[b].0) <= 1 {
+                f(pair_index(pawns[a].1, pawns[b].1));
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Material heads: which of the network's sets of later layers evaluates a
+// position, chosen by what is on the board and not only by how much. This is
+// Stockfish's choice of 192 kinds of position:
+//
+//   8 bands of piece count (1-4, 5-8, ... 29-32)
+//   x 4: whether the side to move has a queen, and whether the other side has
+//   x 3: pawns on both wings (files a-d and e-h), on one wing only, or none
+//   x 2: whether either side has two or more pieces besides king and pawns
+//
+// Many of the 192 are rare or cannot happen, so a network keeps a set of
+// layers for the common ones only, with a table from each kind to the set it
+// uses (the trainer chooses; the table is in the network file).
+// ---------------------------------------------------------------------------
+
+/// Kinds of position `raw_head` tells apart.
+pub const RAW_HEADS: usize = 192;
+
+/// The kind of a position: `pieces` on the board, kings included; whether the
+/// side to move and the other side have a queen; all pawns as a bitboard
+/// (bit 0 = a1; mirroring and flipping the board do not change the answer);
+/// and the larger of the two sides' counts of knights, bishops, rooks and
+/// queens.
+#[inline(always)]
+pub fn raw_head(pieces: u32, queens: [bool; 2], pawns: u64, officers: u32) -> usize {
+    const WING: u64 = 0x0F0F_0F0F_0F0F_0F0F;
+    let band = ((pieces - 1) / 4) as usize;
+    let queens = 2 * queens[0] as usize + queens[1] as usize;
+    let layout = if pawns == 0 {
+        2
+    } else if pawns & WING != 0 && pawns & !WING != 0 {
+        0
+    } else {
+        1
+    };
+    ((band * 4 + queens) * 3 + layout) * 2 + (officers >= 2) as usize
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pawn_pairs_are_numbered_apart() {
+        let mut seen = vec![false; PAIRS];
+        for a in 0..96 {
+            for b in 0..a {
+                let i = pair_index(a, b);
+                assert_eq!(i, pair_index(b, a));
+                assert!(!seen[i]);
+                seen[i] = true;
+            }
+        }
+        assert!(seen.iter().all(|&s| s));
+        // Own pawns a2, b3, d2 and an enemy pawn on b7: a2-b3, a2-b7 and
+        // b3-b7 are within a file of each other; d2 is not within one of any.
+        let mut board = [0u8; 64];
+        (board[8], board[17], board[11], board[49]) = (1, 1, 1, 7);
+        let mut got = Vec::new();
+        for_each_pair(&board, |i| got.push(i));
+        got.sort_unstable();
+        let mut want = vec![pair_index(0, 9), pair_index(0, 48 + 41), pair_index(9, 48 + 41)];
+        want.sort_unstable();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn heads_follow_the_material() {
+        // The starting position: 32 pieces, both queens, pawns on both wings.
+        assert_eq!(raw_head(32, [true, true], 0x00FF_0000_0000_FF00, 7), ((7 * 4 + 3) * 3) * 2 + 1);
+        // King and pawn against king, the pawn on the h-file.
+        assert_eq!(raw_head(3, [false, false], 1 << 15, 0), 2);
+        // Bare queen against rook, the side to move having the rook.
+        assert_eq!(raw_head(4, [false, true], 0, 1), (1 * 3 + 2) * 2);
+        assert!(raw_head(32, [true, true], 1, 9) < RAW_HEADS);
+    }
 
     #[test]
     fn the_count_is_what_the_geometry_says() {

@@ -54,6 +54,10 @@ const MAGIC_THREATS: &[u8; 8] = b"ESPRBKT2";
 /// output squared-clipped, then each clipped.
 const MAGIC_DUAL: &[u8; 8] = b"ESPRBKT3";
 const MAGIC_DUAL_THREATS: &[u8; 8] = b"ESPRBKT4";
+/// "ESPRBKT4" with any of `pairs`, `wide` and `heads` (see `Extras`): after
+/// the king bucket layout comes a u32 saying which (bit 0 pairs, 1 wide,
+/// 2 heads) and, with heads, the 192 bytes of `head_map`.
+const MAGIC_NEXT: &[u8; 8] = b"ESPRBKT5";
 const L2: usize = 16;
 const L3: usize = 32;
 const OUTPUT_BUCKETS: usize = 8;
@@ -132,6 +136,106 @@ fn dual(kv: &HashMap<String, String>) -> Result<bool, String> {
         Some("0") | Some("false") => Ok(false),
         Some(v) => Err(format!("bad value for dual: {v} (0 or 1)")),
     }
+}
+
+/// Three additions to `arch=threats` (with `dual`), each on its own switch and
+/// each taken from Stockfish's network:
+///
+///   `pairs=1`  pawn-pair inputs (src/threats.rs), their weights after the
+///              threat inputs' in the same table;
+///   `wide=1`   the output layer reads both hidden layers, each squared
+///              clipped and clipped (2 * L2 + 2 * L3 inputs), and the last two
+///              sums of layer 1 go straight to the output, one added and one
+///              subtracted;
+///   `heads=1`  the later layers are chosen by material (`STORED_HEADS`)
+///              instead of by piece count alone.
+#[derive(Clone, Copy, Default)]
+pub struct Extras {
+    pub pairs: bool,
+    pub wide: bool,
+    pub heads: bool,
+}
+
+impl Extras {
+    fn any(&self) -> bool {
+        self.pairs || self.wide || self.heads
+    }
+
+    /// Threat inputs and, after them, pawn-pair inputs.
+    pub fn threat_inputs(&self) -> usize {
+        threats::COUNT + if self.pairs { threats::PAIRS } else { 0 }
+    }
+
+    /// Sets of later layers.
+    pub fn head_count(&self) -> usize {
+        if self.heads { STORED_HEADS.len() } else { OUTPUT_BUCKETS }
+    }
+
+    pub fn l3_inputs(&self) -> usize {
+        if self.wide { 2 * L2 + 2 * L3 } else { L3 }
+    }
+}
+
+fn switch(kv: &HashMap<String, String>, k: &str) -> Result<bool, String> {
+    match kv.get(k).map(String::as_str) {
+        None | Some("0") | Some("false") => Ok(false),
+        Some("1") | Some("true") => Ok(true),
+        Some(v) => Err(format!("bad value for {k}: {v} (0 or 1)")),
+    }
+}
+
+fn extras(kv: &HashMap<String, String>) -> Result<Extras, String> {
+    let x = Extras { pairs: switch(kv, "pairs")?, wide: switch(kv, "wide")?, heads: switch(kv, "heads")? };
+    if x.any() && !(with_threats(kv) && dual(kv)?) {
+        return Err("pairs=1, wide=1 and heads=1 are for arch=threats, without dual=0".into());
+    }
+    Ok(x)
+}
+
+/// The kinds of position (`threats::raw_head`) that get a set of later layers
+/// of their own with `heads=1`: those that are at least 0.08% of the training
+/// positions, as `esper-trainer heads min-share=0.08` counts them in the first
+/// 33 million of test80-mix7 (98.9% of the positions together). A network
+/// trained with one list cannot be packed or resumed with another.
+#[rustfmt::skip]
+const STORED_HEADS: &[u8] = &[
+    2, 4, 22, 24, 25, 26, 27, 29, 33, 39, 42, 44, 45, 48, 49, 50,
+    51, 55, 57, 61, 63, 66, 67, 68, 69, 72, 73, 75, 79, 85, 90, 91,
+    93, 96, 97, 103, 109, 115, 121, 139, 145, 163, 187,
+];
+
+/// The set of later layers (an index into `STORED_HEADS`) each kind of
+/// position uses: its own, or else the nearest kind's that has one. Nearest
+/// is by piece-count band first, then by which sides have a queen, then by
+/// where the pawns are, then by the number of pieces.
+pub fn head_map() -> [u8; threats::RAW_HEADS] {
+    let parts = |h: usize| [h / 24, h / 6 % 4, h / 2 % 3, h % 2];
+    std::array::from_fn(|raw| {
+        let p = parts(raw);
+        let cost = |&s: &u8| {
+            let q = parts(s as usize);
+            16 * p[0].abs_diff(q[0]) + 4 * (p[1] ^ q[1]).count_ones() as usize + 2 * p[2].abs_diff(q[2]) + p[3].abs_diff(q[3])
+        };
+        (0..STORED_HEADS.len()).min_by_key(|&i| cost(&STORED_HEADS[i])).unwrap() as u8
+    })
+}
+
+/// The kind of position `pos` is.
+pub fn raw_head(pos: &ChessBoard) -> usize {
+    let (mut queens, mut officers, mut pawns, mut pieces) = ([false; 2], [0u32; 2], 0u64, 0);
+    for (pc, sq) in pos.into_iter() {
+        let (theirs, kind) = (usize::from(pc & 8 > 0), pc & 7);
+        pieces += 1;
+        match kind {
+            0 => pawns |= 1 << sq,
+            1..=4 => {
+                officers[theirs] += 1;
+                queens[theirs] |= kind == 4;
+            }
+            _ => {}
+        }
+    }
+    threats::raw_head(pieces, queens, pawns, officers[0].max(officers[1]))
 }
 
 /// Optimiser settings of layers 1 to 3 for `dual`; none for the earlier recipe.
@@ -358,6 +462,7 @@ fn main() {
         Some("train") => train(&args[1..]),
         Some("pack") => pack(&args[1..]),
         Some("eval") => eval(&args[1..]),
+        Some("heads") => heads(&args[1..]),
         _ => Err(USAGE.to_string()),
     };
     if let Err(e) = result {
@@ -384,6 +489,11 @@ const USAGE: &str = "usage:
                       to 3 weight decay, no layer 1 clip), for checkpoints trained with it
 
   arch=threats with train, pack or eval: the bucketed network with threat inputs
+  pairs=1, wide=1, heads=1 with arch=threats (train, pack or eval): pawn-pair inputs; the output
+                      layer reading both hidden layers; later layers chosen by material
+  esper-trainer heads binpack=FILE[,...] [positions=20000000] [min-share=0.1]
+                      how the training positions divide over the kinds of position heads=1
+                      tells apart, and the list of those at least min-share percent of them
   buckets=16 with train, pack or eval: 16 king buckets instead of 10
   arch=small with train, pack or eval: the small network instead (768 -> hidden, default 256, x2 -> 1)";
 
@@ -615,6 +725,7 @@ fn train(args: &[String]) -> Result<(), String> {
                     stop,
                     qat,
                     dual,
+                    extras: extras(&kv)?,
                     superbatches,
                     batches,
                     lr: initial_lr,
@@ -681,29 +792,38 @@ fn pack(args: &[String]) -> Result<(), String> {
     }
     let layout = layout(&kv)?;
     let ib = get_num_buckets(&layout);
-    let threat_bytes = if with_threats(&kv) { threats::COUNT * hl } else { 0 };
+    let x = extras(&kv)?;
+    let threat_bytes = if with_threats(&kv) { x.threat_inputs() * hl } else { 0 };
     let ft = 2 * 768 * ib * hl + 2 * hl + threat_bytes;
     let dual = dual(&kv)?;
-    let rows = OUTPUT_BUCKETS * L2;
-    let rest =
-        4 * (rows + OUTPUT_BUCKETS * L3 * l2_inputs(dual) + OUTPUT_BUCKETS * L3 + OUTPUT_BUCKETS * L3 + OUTPUT_BUCKETS);
+    let ob = x.head_count();
+    let rows = ob * L2;
+    let rest = 4 * (rows + ob * L3 * l2_inputs(dual) + ob * L3 + ob * x.l3_inputs() + ob);
     let need = ft + 4 * rows * hl + rest;
-    if body.len() < need {
+    // bullet pads the file to a multiple of 64 bytes.
+    if body.len() < need || (x.any() && body.len() - need >= 64) {
         return Err(format!(
-            "{q}: {} bytes, a hidden={hl} network needs {need}; wrong hidden=, buckets= or dual=?",
+            "{q}: {} bytes, this hidden={hl} network needs {need}; wrong hidden=, buckets=, dual=, pairs=, wide= or heads=?",
             body.len()
         ));
     }
     let mut d = match (threat_bytes > 0, dual) {
+        _ if x.any() => MAGIC_NEXT.to_vec(),
         (false, false) => MAGIC.to_vec(),
         (true, false) => MAGIC_THREATS.to_vec(),
         (false, true) => MAGIC_DUAL.to_vec(),
         (true, true) => MAGIC_DUAL_THREATS.to_vec(),
     };
-    for v in [hl, L2, L3, OUTPUT_BUCKETS, ib, Q0 as usize, SCALE as usize] {
+    for v in [hl, L2, L3, ob, ib, Q0 as usize, SCALE as usize] {
         d.extend((v as u32).to_le_bytes());
     }
     d.extend(layout.iter().map(|&b| b as u8));
+    if x.any() {
+        d.extend((x.pairs as u32 | (x.wide as u32) << 1 | (x.heads as u32) << 2).to_le_bytes());
+        if x.heads {
+            d.extend(head_map());
+        }
+    }
     d.extend(&body[..ft]);
     // Layer 1: each row as i8 with its own step, then the steps.
     let l1: Vec<f32> =
@@ -758,7 +878,7 @@ fn eval(args: &[String]) -> Result<(), String> {
     let layout = layout(&kv)?;
     let weights = format!("{ckpt}/optimiser_state/weights.bin");
     let evals: Vec<f32> = if with_threats(&kv) {
-        threat_net::eval(ckpt, hl, layout, qat, dual, fens)?.iter().map(|v| v / SCALE as f32).collect()
+        threat_net::eval(ckpt, hl, layout, qat, dual, extras(&kv)?, fens)?.iter().map(|v| v / SCALE as f32).collect()
     } else if small {
         let mut trainer = make_small_trainer!(hl);
         trainer.optimiser.load_weights_from_file(&weights).map_err(|e| format!("{e:?}"))?;
@@ -770,6 +890,70 @@ fn eval(args: &[String]) -> Result<(), String> {
     };
     for (v, fen) in evals.iter().zip(fens) {
         println!("{:.3}\t{fen}", v * SCALE as f32);
+    }
+    Ok(())
+}
+
+/// `heads`: counts the kinds of position in the training data.
+fn heads(args: &[String]) -> Result<(), String> {
+    use bullet_trainer::reader::DataReader;
+    let (kv, _) = parse(args);
+    let files = kv.get("binpack").ok_or("heads needs binpack=FILE")?;
+    let paths: Vec<&str> = files.split(',').filter(|p| !p.is_empty()).collect();
+    let want: u64 = get(&kv, "positions", 20_000_000)?;
+    let min_share: f64 = get(&kv, "min-share", 0.1)?;
+    let loader = SfBinpackLoader::new_concat_multiple(&paths, 1024, 4, keep_binpack_entry);
+    let mut counts = [0u64; threats::RAW_HEADS];
+    let mut n = 0u64;
+    // Threat inputs, pawn-pair inputs and both together, of every 16th position.
+    let mut inputs = [[0u64; 400]; 3];
+    loader.read_chunks(0, |chunk| {
+        for pos in chunk {
+            counts[raw_head(pos)] += 1;
+        }
+        for pos in chunk.iter().step_by(16) {
+            let (t, p) = threat_net::input_counts(pos);
+            for (h, v) in inputs.iter_mut().zip([t, p, t + p]) {
+                h[v.min(399)] += 1;
+            }
+        }
+        n += chunk.len() as u64;
+        n >= want
+    });
+    println!("{n} positions");
+    for (name, h) in ["threat inputs", "pawn-pair inputs", "both together"].iter().zip(&inputs) {
+        let total: u64 = h.iter().sum();
+        let mean = h.iter().enumerate().map(|(v, &c)| v as u64 * c).sum::<u64>() as f64 / total as f64;
+        // The smallest count that at most `share` of the positions exceed.
+        let cut = |share: f64| {
+            let mut over = total;
+            (0..400).find(|&v| { over -= h[v]; over as f64 <= share * total as f64 }).unwrap_or(399)
+        };
+        println!(
+            "{name}: mean {mean:.1}; 1% of positions have more than {}, 0.1% more than {}, 0.01% more than {}; most {}",
+            cut(0.01), cut(0.001), cut(0.0001), cut(0.0)
+        );
+    }
+    let share = |h: usize| 100.0 * counts[h] as f64 / n as f64;
+    for h in (0..threats::RAW_HEADS).filter(|&h| counts[h] > 0) {
+        println!(
+            "{h:3}  band {} queens {}{} pawns {} pieces {}  {:.3}%",
+            h / 24,
+            h / 12 % 2,
+            h / 6 % 2,
+            ["both wings", "one wing", "none"][h / 2 % 3],
+            ["0-1", "2+"][h % 2],
+            share(h)
+        );
+    }
+    let stored: Vec<usize> = (0..threats::RAW_HEADS).filter(|&h| share(h) >= min_share).collect();
+    println!(
+        "{} kinds are at least {min_share}% each, {:.2}% of the positions together:",
+        stored.len(),
+        stored.iter().map(|&h| share(h)).sum::<f64>()
+    );
+    for row in stored.chunks(16) {
+        println!("    {}", row.iter().map(|h| format!("{h},")).collect::<Vec<_>>().join(" "));
     }
     Ok(())
 }
