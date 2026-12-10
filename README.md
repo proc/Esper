@@ -5,9 +5,9 @@
 <h1 align="center">Esper</h1>
 
 Esper is a UCI chess engine written in Rust. It evaluates positions with its own
-king-bucketed NNUE network, `next.esprnet` (Stockfish's `nn-cffaa7088d7d.nnue`
-can be loaded instead), and has a Stockfish-style search with Lazy SMP, Syzygy
-tablebase support, and NEON, AVX2 and AVX-512 code paths.
+NNUE network, `next.esprnet`, trained with the trainer in `trainer/`, and has a
+Stockfish-style search with Lazy SMP, Syzygy tablebase support, and NEON, AVX2
+and AVX-512 code paths.
 
 ## Quick start
 
@@ -28,12 +28,12 @@ Chess960; FENs can give castling rights as `KQkq` or as rook files, Shredder-FEN
 
 | Command | Result |
 |---|---|
-| `cargo build --release` | Optimised build, default network (`next.esprnet`) and opening book embedded; picks its SIMD path at run time. Stockfish's network is not embedded: `EvalFile <stockfish>` reads `nn-cffaa7088d7d.nnue` from the working directory or next to the binary |
+| `cargo build --release` | Optimised build, network (`next.esprnet`) and opening book embedded; picks its SIMD path at run time |
 | `cargo build --release --no-default-features` | Network and opening book left out; the network is loaded from `next.esprnet` in the working directory or next to the binary |
-| `cargo build --release --no-default-features --features embed` | Default network embedded, opening book left out |
+| `cargo build --release --no-default-features --features embed` | Network embedded, opening book left out |
 | `cargo build --release --features portable` | Hand-written SIMD left unused (for checking the SIMD paths) |
 | `cargo build --release --features tune` | Search parameters exposed as `T_*` UCI options for SPSA |
-| `tools/pgo.sh` (`tools\pgo.ps1` on Windows) | Profile-guided build (`target/release/esper-pgo`; with `--install` also copied to `target/release/esper`): instruments, runs the bench (with the embedded network and with every other `*.nnue` and `*.esprnet` file in the repository, or those in `PGO_NETS`), rebuilds with the profile. Needs an `llvm-profdata` matching rustc's LLVM (rustup's `llvm-tools` or Homebrew's `llvm`) |
+| `tools/pgo.sh` (`tools\pgo.ps1` on Windows) | Profile-guided build (`target/release/esper-pgo`; with `--install` also copied to `target/release/esper`): instruments, runs the bench (with the embedded network and with every other network file in the repository, or those in `PGO_NETS`), rebuilds with the profile. Needs an `llvm-profdata` matching rustc's LLVM (rustup's `llvm-tools` or Homebrew's `llvm`) |
 
 Building needs Rust (2021 edition) and a C compiler, since `build.rs` compiles the
 vendored Fathom tablebase prober. The release profile uses fat LTO, one codegen
@@ -71,7 +71,8 @@ time and ignores the variable.
 ## Training your own network
 
 `esper datagen` plays self-play games and writes the positions it meets, scored
-by the search, with the game result. Three trainers can use them.
+by the search, with the game result. Two trainers can use them: `tools/train.py`
+for a small network, and `trainer/` for the kind of network Esper ships with.
 
 Games can also come from PGN files instead of self-play:
 
@@ -131,7 +132,7 @@ given after a finished run, or from where it had got to after a run that was
 stopped part-way. `--resume FILE` starts from another checkpoint or from a
 network file. `python3 tools/train.py --help` has the details.
 
-Expect far less strength than the Stockfish network: this is a much simpler
+Expect far less strength than the embedded network: this is a much simpler
 network, and it needs a lot of data (a hundred million positions is a sensible
 start; `datagen` produces roughly a thousand a second on eight cores at 5000
 nodes). Compare networks with
@@ -139,10 +140,11 @@ nodes). Compare networks with
 
 ### A king-bucketed network, trained with bullet
 
-For data in the billions of positions, `trainer/` trains a larger network with
+This is how `next.esprnet` is made. For data in the billions of positions,
+`trainer/` trains a larger network with
 [bullet](https://github.com/jw1912/bullet) on the GPU: Apple Metal on macOS, NVIDIA CUDA
 elsewhere (needs the CUDA toolkit; `trainer/Cargo.toml` says how to switch to
-AMD's ROCm). `src/bucketed.rs` reads it:
+AMD's ROCm). `src/bucketed.rs` reads it. The plain architecture:
 
 * inputs: 768 per perspective in each of 10 king buckets, with the board
   mirrored left-right when that side's king is on files e-h;
@@ -178,8 +180,8 @@ is saved every `save=10` superbatches, and `resume=checkpoints/esper-100
 start=101` carries on from one. An M1 Max trains about 240,000 positions a
 second, so a superbatch takes about 7 minutes and 200 of them about a day.
 
-Stockfish's own training data (`.binpack` files, published on Hugging Face) can
-be trained on as it is, with no converting or shuffling first:
+Stockfish's published training data (`.binpack` files, on Hugging Face) can be
+trained on as it is, with no converting or shuffling first:
 
 ```bash
 trainer/target/release/esper-trainer train binpack=data/ out=checkpoints superbatches=200
@@ -228,9 +230,9 @@ board is split more finely. The engine reads the layout from the file.
 
 `arch=threats` (with `train`, `pack` and `eval`) adds threat inputs to the
 network: one input for each "this piece on this square attacks that piece on
-that square", 59,808 of them per perspective, the same ones Stockfish's
-network uses (`src/threats.rs` numbers them; the engine finds them with that
-network's code in `src/nnue.rs`). The network sees attacks and defences
+that square", 59,808 of them per perspective, defined as in Stockfish's
+networks (`src/threats.rs` numbers them; the engine finds them with the code in
+`src/nnue.rs`). The network sees attacks and defences
 directly instead of working them out from the pieces. It costs speed in both
 places: training runs at about a third of the pace, and the engine searches
 about 35% fewer nodes per second, because one move changes many threats. The
@@ -243,7 +245,7 @@ trainer/target/release/esper-trainer pack arch=threats buckets=16 checkpoints/es
 ```
 
 Three more things can be added to `arch=threats`, each with its own switch
-(on `train`, `pack` and `eval` alike) and each taken from Stockfish's network:
+(on `train`, `pack` and `eval` alike) and each modelled on Stockfish's networks:
 
 - `pairs=1`: pawn-pair inputs, one for each two pawns of either colour on the
   same or neighbouring files (4,560 per perspective), so the network is told
@@ -257,6 +259,8 @@ Three more things can be added to `arch=threats`, each with its own switch
   kind uses the nearest one's. `esper-trainer heads binpack=FILE` counts the
   kinds in a data file.
 
+With all three, this is the recipe for the embedded network:
+
 ```bash
 trainer/target/release/esper-trainer train arch=threats buckets=16 pairs=1 wide=1 heads=1 binpack=data.binpack out=checkpoints superbatches=400
 trainer/target/release/esper-trainer pack arch=threats buckets=16 pairs=1 wide=1 heads=1 checkpoints/esper-400 next.esprnet
@@ -266,19 +270,8 @@ Several binpack files are read one after another, not mixed, so a run sees one
 month at a time. `tools/interleave_binpacks.py OUT IN...` copies their chunks
 into one file in random order first.
 
-### The Stockfish architecture, on your data
-
-```bash
-target/release/esper datagen out=data.plain games=200000 nodes=5000 format=plain
-```
-
-writes Stockfish's "plain" training text (every position, with the move played).
-Stockfish's tools convert that to `.binpack`, which the
-[nnue-pytorch](https://github.com/official-stockfish/nnue-pytorch) trainer reads;
-its serialised `.nnue` output loads with `EvalFile` as long as it has the
-architecture of Stockfish's network. This route has not been run by the author:
-the plain output is written to the documented layout but has not been through
-the converter or the trainer.
+`datagen ... format=plain` writes Stockfish's "plain" training text instead
+(every position, with the move played), for Stockfish's own data tools.
 
 ## In a web page (WebAssembly)
 
@@ -293,7 +286,7 @@ cargo build --release --target wasm32-unknown-unknown --no-default-features
 writes `target/wasm32-unknown-unknown/release/esper.wasm` (about 560 KB), the
 whole engine as a WebAssembly module with no network inside it: the page hands
 it one. That is what a small network of your own is for (a few hundred
-kilobytes); Stockfish's 138 MB network loads too, but is slow here, since the
+kilobytes); the 92 MB `next.esprnet` loads too, but is slow here, since the
 module has none of the hand-written SIMD.
 
 `web/` has what a page needs. `esper.mjs` wraps the module for JavaScript (a
@@ -351,7 +344,7 @@ esper -t 4 bench
 | `Ponder` | false | Pondering is supported through `go ponder` and `ponderhit` |
 | `UCI_ShowWDL` | false | Adds `wdl` win/draw/loss figures to `info` lines |
 | `UCI_Chess960` | false | Write and read castling as the king taking its own rook, as Chess960 GUIs expect. Castling itself works the same either way |
-| `EvalFile` | `<embedded>` | `<embedded>` for the default network (`next.esprnet`, Esper's own king-bucketed net; `<next>` is accepted as an old name for it), `<stockfish>` for Stockfish's network (read from `nn-cffaa7088d7d.nnue` in the working directory or next to the binary), or a path to a network file. Loading a network also sets the search parameters to that kind of network's profile (see `src/tune.rs`) |
+| `EvalFile` | `<embedded>` | `<embedded>` for the embedded network (`next.esprnet`; `<next>` is accepted as an old name for it), or a path to a network file. Loading a network also sets the search parameters to that kind of network's profile (see `src/tune.rs`). Stockfish-format `.nnue` files still load, by path or as `<stockfish>` for `nn-cffaa7088d7d.nnue`, but Esper no longer uses one |
 | `SyzygyPath` | `<empty>` | Syzygy table directories, separated by `:` (`;` on Windows) |
 | `SyzygyProbeDepth` | 1 | Minimum remaining depth for probing inside the search |
 | `Syzygy50MoveRule` | true | Treat wins and losses that the 50-move rule would draw as draws |
@@ -402,29 +395,36 @@ histories. Perft matches the published counts for the standard test positions.
 
 ### Evaluation
 
-The default network, `next.esprnet`, is Esper's own king-bucketed network,
-trained with bullet as described under "Training your own network" above, and
-evaluated by `src/bucketed.rs`.
+The network, `next.esprnet` (92 MB), is Esper's own, trained with bullet as
+described under "Training your own network" above and evaluated by
+`src/bucketed.rs`. Each side's 1024-wide first layer (int16) is fed by three
+sets of inputs:
 
-Stockfish's network (`EvalFile <stockfish>`, file version `0x6A448AFA`) has a 1024-wide feature transformer with
-int8 weights fed by three feature sets:
+- piece-squares in 16 king buckets (768 inputs each), the board mirrored
+  left-right when that side's king is on files e-h;
+- piece-attacks-piece threats (59,808 inputs);
+- pawn pairs (4,560 inputs).
 
-- king-bucketed piece-squares in three material blocks (K32H3),
-- piece-attacks-piece threats (FullThreats, 59,808 features),
-- pawn pairs (PP_3Wide).
+The two halves of each side's sums are clipped and multiplied pairwise into
+1024 bytes, which feed layer 1 (int8 weights, 16 outputs) four at a time,
+skipping groups that are all zero. Each layer 1 output is used both squared and
+plain, giving 32 inputs to layer 2 (32 outputs); the output layer reads both
+hidden layers, and two of layer 1's sums go straight to it. The layers after the
+first come in 43 sets ("heads"), chosen by the material on the board. Layers 2
+and 3 work in floats, added in one fixed order, so every SIMD path gives exactly
+the same evaluation.
 
-A 1024 → 32 → 32 → 1 head follows, one of up to 192, chosen by material. Esper
-reproduces Stockfish's raw output for this network exactly.
+Accumulators are updated lazily and incrementally. A move does no network work;
+the accumulators of a node are brought up to date, from the nearest ancestor
+that has them, only when it is evaluated, adding and removing just the rows of
+the pieces and threats that changed. When a king changes bucket or crosses between the d- and
+e-files (which flips the mirroring), that side's sums are rebuilt from a cache
+kept per side, king bucket and mirroring, which holds the piece and threat sums
+apart.
 
-Accumulators are updated lazily and incrementally. Each ply records which feature
-rows change, found by comparing the position with its parent, so making a move
-does no NNUE work, and prefetches those rows. The arithmetic runs only if the node
-is actually evaluated. Piece-square sums are refreshed through a per-king-square
-cache; threat sums are refreshed only when a king crosses the centre files.
-
-The raw score is then scaled as Stockfish does: blended with the correction
-histories, adjusted for material, and damped as the 50-move counter
-rises.
+The raw score is then scaled: adjusted for the material on the board and damped
+as the 50-move counter rises, and the search blends it with its correction
+histories.
 
 ### Search
 
@@ -554,8 +554,12 @@ distance. `info` lines include `tbhits`.
 | `src/bitboard.rs` | Attack tables and magic bitboards |
 | `src/position.rs` | Board state, copy-make, legality, SEE, FEN and Zobrist keys |
 | `src/movegen.rs` | Move generation, SAN, perft |
-| `src/nnue.rs` | Network loading and inference, with SIMD paths |
+| `src/nnue.rs` | Network loading, the threat-input code, and Stockfish-format networks |
+| `src/bucketed.rs` | The embedded network's format and inference, with SIMD paths |
+| `src/threats.rs` | Numbering of the threat inputs |
 | `src/small.rs` | The small trainable network: loading and inference |
+| `trainer/` | The bullet trainer for the embedded network's format |
+| `next.esprnet` | The embedded network (Git LFS) |
 | `src/datagen.rs` | Training data generation from self-play or PGN files |
 | `src/pgn.rs` | PGN reading for data generation |
 | `tools/train.py` | Trainer for the small network |
@@ -584,12 +588,12 @@ python3 -I tools/sprt.py --new ./esper-new --base ./esper --tc 8+0.08 --concurre
 
 `tools/spsa.py` tunes the parameters defined in `src/tune.rs`. They appear as UCI
 options (names starting with `T_`) only in builds made with `--features tune`.
-Each kind of network has its own profile of values: the defaults in `params!`
-are tuned for Stockfish's network, and `BUCKETED` lists the values that differ
-for king-bucketed networks such as the default `next.esprnet`. Tuning with the
-engine's default network starts from that profile, and the results go into
-`BUCKETED`; to tune the Stockfish profile instead, give `--eval-file
-"<stockfish>"`.
+Each kind of network has its own profile of values: `BUCKETED` holds the values
+for king-bucketed networks such as `next.esprnet` where they differ from the
+defaults in `params!`. The defaults were tuned when Esper used Stockfish's
+network, and `BUCKETED` is still empty, so for now `next.esprnet` searches with
+them. Tuning with the embedded network starts from its profile, and the results
+go into `BUCKETED`.
 Both scripts need python-chess and are adapted from the devilfish project.
 
 `tools/calibrate.py` rates the weakened levels of `src/strength.rs` against
@@ -601,8 +605,10 @@ python3 -I tools/calibrate.py --esper target/release/esper --check "2400 2000 16
 
 ## License
 
-GPL-3.0-or-later. The evaluation code implements the network format defined by
-[Stockfish](https://github.com/official-stockfish/Stockfish) (GPL-3.0), and
-`nn-cffaa7088d7d.nnue` comes from the Stockfish project (it is not embedded in
-the binary). `third_party/fathom` is MIT
-licensed (see the headers of its files).
+GPL-3.0-or-later. The search follows
+[Stockfish](https://github.com/official-stockfish/Stockfish) (GPL-3.0) closely,
+and the network's threat and pawn-pair inputs and its material heads are
+modelled on Stockfish's networks. `nn-cffaa7088d7d.nnue`, still in the
+repository for `EvalFile <stockfish>`, comes from the Stockfish project and is
+not part of the binary. `third_party/fathom` is MIT licensed (see the headers of
+its files).
