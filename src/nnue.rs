@@ -1063,6 +1063,41 @@ pub(crate) fn threat_changes_inc<const N: usize>(p0: &Position, p1: &Position, a
     cancel_duplicates(added_list, removed_list);
 }
 
+/// Fast incremental threat diff when the move `mv` is known (avoids scanning
+/// bitboards for quiet moves, captures, and promotions).
+#[inline]
+pub(crate) fn threat_changes_move<const N: usize>(
+    p0: &Position,
+    p1: &Position,
+    mv: Move,
+    added_list: &mut IdxList<N>,
+    removed_list: &mut IdxList<N>,
+) {
+    let flag = mv.flag();
+    if THREAT_FAST_PATHS && flag != FLAG_EP && flag != FLAG_KCASTLE && flag != FLAG_QCASTLE {
+        let (from, to) = (mv.from(), mv.to());
+        let mover = p0.board[from];
+        let cap = p0.board[to];
+        let placed = p1.board[to];
+        let (mut a, mut r) = (added_list.cur(), removed_list.cur());
+        if cap == 0 {
+            piece_threats::<_, true>(p0, mover, from, &mut r, &mut a, to);
+            piece_threats::<_, true>(p1, placed, to, &mut a, &mut r, from);
+        } else {
+            piece_threats::<_, true>(p0, mover, from, &mut r, &mut a, 64);
+            piece_threats::<_, false>(p1, cap, to, &mut r, &mut a, 64);
+            piece_threats::<_, false>(p1, placed, to, &mut a, &mut r, 64);
+        }
+        added_list.commit(a);
+        removed_list.commit(r);
+        if FAST_PATH_CANCEL {
+            cancel_duplicates(added_list, removed_list);
+        }
+        return;
+    }
+    threat_changes_inc(p0, p1, added_list, removed_list);
+}
+
 /// Drop threats that were both lost and regained: each costs two row updates.
 /// (Turning this off cost about 2% in cycles: the duplicate rows cost more.)
 #[inline(always)]
@@ -2088,7 +2123,7 @@ impl NnueState {
             return s.push(j);
         }
         if let Some(s) = &mut self.bucketed {
-            return s.push(j);
+            return s.push_move(j, mv);
         }
         if self.threats_ply == j {
             self.threats_ply = usize::MAX;

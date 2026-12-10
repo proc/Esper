@@ -49,7 +49,7 @@
 //! there, which only needs the pieces that moved since.
 
 use crate::bitboard::popcount;
-use crate::nnue::{IdxList, MAX_THREATS, THREAT_DIMS, ThreatLuts, build_luts, gen_threats, threat_changes_inc};
+use crate::nnue::{IdxList, MAX_THREATS, THREAT_DIMS, ThreatLuts, build_luts, gen_threats, threat_changes_inc, threat_changes_move};
 use crate::position::*;
 use crate::simd::{self, Level};
 use crate::threats;
@@ -539,9 +539,41 @@ fn prefetch_threat_tile_l2(p: *const i8) {
     let _ = p;
 }
 
+/// As in `nnue.rs`: x86_64 prefetches tile-ahead inside the SIMD kernels to
+/// avoid overflowing LFBs; Apple Silicon / aarch64 prefetches whole rows upfront
+/// so all cache lines stream in parallel across perspectives.
+const TILE_AHEAD_PREFETCH: bool = cfg!(target_arch = "x86_64");
+
+/// Prefetch a threat weight row into L1d (tile 0 on x86_64, whole row on aarch64).
 #[inline(always)]
-fn prefetch_threat_row(p: *const i8) {
-    prefetch_threat_tile_l1(p);
+fn prefetch_threat_row(p: *const i8, hl: usize) {
+    let tiles = if TILE_AHEAD_PREFETCH { 1 } else { hl / 128 };
+    for k in 0..tiles {
+        prefetch_threat_tile_l1(p.wrapping_add(k * 128));
+    }
+}
+
+/// Prefetch a threat weight row into L2 (used for bulk refreshes).
+#[inline(always)]
+#[cfg(target_arch = "aarch64")]
+fn prefetch_threat_row_l2(p: *const i8, hl: usize) {
+    let tiles = if TILE_AHEAD_PREFETCH { 1 } else { hl / 128 };
+    for k in 0..tiles {
+        prefetch_threat_tile_l2(p.wrapping_add(k * 128));
+    }
+}
+
+/// Prefetch a piece weight row (`hl` `i16`s) into L1d (first 256B on x86_64,
+/// whole row on aarch64).
+#[inline(always)]
+fn prefetch_ft_row(p: *const i16, hl: usize) {
+    if TILE_AHEAD_PREFETCH {
+        crate::small::prefetch_row_head(p);
+    } else {
+        for off in (0..hl).step_by(128) {
+            crate::small::prefetch_row_head(p.wrapping_add(off));
+        }
+    }
 }
 
 /// One step of an accumulator with threat inputs, in one pass:
@@ -565,6 +597,39 @@ fn apply_step(dst: &mut [i16], src: &[i16], net: &BucketNet, adds: &[usize], sub
     }
     apply(dst, src, net, adds, subs);
     apply_threats(dst, &net.thr_w, t_adds, t_subs);
+}
+
+/// One-pass hybrid step for same-wing king bucket changes:
+/// `dst = src - sub_acc + add_acc + rows(t_adds) - rows(t_subs)` of the threat weights,
+/// avoiding a full threat refresh when only the piece-square bucket changed.
+#[inline(always)]
+fn apply_step_delta(
+    dst: &mut [i16],
+    src: &[i16],
+    sub_acc: &[i16],
+    add_acc: &[i16],
+    w: &[i8],
+    t_adds: &[u16],
+    t_subs: &[u16],
+) {
+    #[cfg(target_arch = "x86_64")]
+    match simd::level() {
+        Level::Avx512 | Level::Avx512Vnni if dst.len().is_multiple_of(512) => {
+            return unsafe { x86::step_delta_avx512(dst, src, sub_acc, add_acc, w, t_adds, t_subs) };
+        }
+        Level::Avx2 | Level::Avx2Vnni | Level::Avx512 | Level::Avx512Vnni if dst.len().is_multiple_of(128) => {
+            return unsafe { x86::step_delta_avx2(dst, src, sub_acc, add_acc, w, t_adds, t_subs) };
+        }
+        _ => {}
+    }
+    #[cfg(target_arch = "aarch64")]
+    if matches!(simd::level(), Level::Neon | Level::NeonDot) && dst.len().is_multiple_of(128) {
+        return unsafe { arm::step_delta_neon(dst, src, sub_acc, add_acc, w, t_adds, t_subs) };
+    }
+    for i in 0..dst.len() {
+        dst[i] = src[i].wrapping_sub(sub_acc[i]).wrapping_add(add_acc[i]);
+    }
+    apply_threats(dst, w, t_adds, t_subs);
 }
 
 /// Fused refresh pass: updates `thr` (`(if zero { 0 } else { thr }) + adds - subs`)
@@ -953,6 +1018,69 @@ mod x86 {
     }
 
     #[target_feature(enable = "avx512f,avx512bw")]
+    pub unsafe fn step_delta_avx512(
+        dst: &mut [i16],
+        src: &[i16],
+        sub_acc: &[i16],
+        add_acc: &[i16],
+        w: &[i8],
+        t_adds: &[u16],
+        t_subs: &[u16],
+    ) {
+        unsafe {
+            const REGS: usize = 16;
+            const TILE: usize = REGS * 32;
+            let hl = dst.len();
+            let mut ta = [std::mem::MaybeUninit::<*const i8>::uninit(); MAX_ROWS];
+            let mut ts = [std::mem::MaybeUninit::<*const i8>::uninit(); MAX_ROWS];
+            let wp = w.as_ptr();
+            for (d, &r) in ta.iter_mut().zip(t_adds) {
+                d.write(wp.add(r as usize * hl));
+            }
+            for (d, &r) in ts.iter_mut().zip(t_subs) {
+                d.write(wp.add(r as usize * hl));
+            }
+            let ta = std::slice::from_raw_parts(ta.as_ptr() as *const *const i8, t_adds.len());
+            let ts = std::slice::from_raw_parts(ts.as_ptr() as *const *const i8, t_subs.len());
+            for done in (0..hl).step_by(TILE) {
+                let mut v = [_mm512_setzero_si512(); REGS];
+                let (sp, sap, aap) = (src.as_ptr().add(done), sub_acc.as_ptr().add(done), add_acc.as_ptr().add(done));
+                for (k, v) in v.iter_mut().enumerate() {
+                    let base = _mm512_sub_epi16(_mm512_loadu_si512(sp.add(32 * k) as *const _), _mm512_loadu_si512(sap.add(32 * k) as *const _));
+                    *v = _mm512_add_epi16(base, _mm512_loadu_si512(aap.add(32 * k) as *const _));
+                }
+                let has_next = done + TILE < hl;
+                for &base in ta {
+                    let row = base.add(done);
+                    if has_next {
+                        for t in 0..TILE / 128 {
+                            prefetch_threat_tile_l1(row.add(TILE + t * 128));
+                        }
+                    }
+                    for (k, v) in v.iter_mut().enumerate() {
+                        *v = _mm512_add_epi16(*v, _mm512_cvtepi8_epi16(_mm256_loadu_si256(row.add(32 * k) as *const _)));
+                    }
+                }
+                for &base in ts {
+                    let row = base.add(done);
+                    if has_next {
+                        for t in 0..TILE / 128 {
+                            prefetch_threat_tile_l1(row.add(TILE + t * 128));
+                        }
+                    }
+                    for (k, v) in v.iter_mut().enumerate() {
+                        *v = _mm512_sub_epi16(*v, _mm512_cvtepi8_epi16(_mm256_loadu_si256(row.add(32 * k) as *const _)));
+                    }
+                }
+                let dp = dst.as_mut_ptr().add(done);
+                for (k, v) in v.iter().enumerate() {
+                    _mm512_storeu_si512(dp.add(32 * k) as *mut _, *v);
+                }
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw")]
     pub unsafe fn threats_refresh_avx512<const ZERO: bool>(dst: &mut [i16], thr: &mut [i16], w: &[i8], adds: &[u16], subs: &[u16]) {
         unsafe {
             const REGS: usize = 16;
@@ -1073,6 +1201,65 @@ mod x86 {
                         *v = _mm256_sub_epi16(*v, _mm256_loadu_si256(row.add(16 * k) as *const _));
                     }
                 }
+                for &base in ta {
+                    let row = base.add(done);
+                    if has_next {
+                        prefetch_threat_tile_l1(row.add(TILE));
+                    }
+                    for (k, v) in v.iter_mut().enumerate() {
+                        *v = _mm256_add_epi16(*v, _mm256_cvtepi8_epi16(_mm_loadu_si128(row.add(16 * k) as *const _)));
+                    }
+                }
+                for &base in ts {
+                    let row = base.add(done);
+                    if has_next {
+                        prefetch_threat_tile_l1(row.add(TILE));
+                    }
+                    for (k, v) in v.iter_mut().enumerate() {
+                        *v = _mm256_sub_epi16(*v, _mm256_cvtepi8_epi16(_mm_loadu_si128(row.add(16 * k) as *const _)));
+                    }
+                }
+                let dp = dst.as_mut_ptr().add(done);
+                for (k, v) in v.iter().enumerate() {
+                    _mm256_storeu_si256(dp.add(16 * k) as *mut _, *v);
+                }
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn step_delta_avx2(
+        dst: &mut [i16],
+        src: &[i16],
+        sub_acc: &[i16],
+        add_acc: &[i16],
+        w: &[i8],
+        t_adds: &[u16],
+        t_subs: &[u16],
+    ) {
+        unsafe {
+            const REGS: usize = 8;
+            const TILE: usize = REGS * 16;
+            let hl = dst.len();
+            let mut ta = [std::mem::MaybeUninit::<*const i8>::uninit(); MAX_ROWS];
+            let mut ts = [std::mem::MaybeUninit::<*const i8>::uninit(); MAX_ROWS];
+            let wp = w.as_ptr();
+            for (d, &r) in ta.iter_mut().zip(t_adds) {
+                d.write(wp.add(r as usize * hl));
+            }
+            for (d, &r) in ts.iter_mut().zip(t_subs) {
+                d.write(wp.add(r as usize * hl));
+            }
+            let ta = std::slice::from_raw_parts(ta.as_ptr() as *const *const i8, t_adds.len());
+            let ts = std::slice::from_raw_parts(ts.as_ptr() as *const *const i8, t_subs.len());
+            for done in (0..hl).step_by(TILE) {
+                let mut v = [_mm256_setzero_si256(); REGS];
+                let (sp, sap, aap) = (src.as_ptr().add(done), sub_acc.as_ptr().add(done), add_acc.as_ptr().add(done));
+                for (k, v) in v.iter_mut().enumerate() {
+                    let base = _mm256_sub_epi16(_mm256_loadu_si256(sp.add(16 * k) as *const _), _mm256_loadu_si256(sap.add(16 * k) as *const _));
+                    *v = _mm256_add_epi16(base, _mm256_loadu_si256(aap.add(16 * k) as *const _));
+                }
+                let has_next = done + TILE < hl;
                 for &base in ta {
                     let row = base.add(done);
                     if has_next {
@@ -1448,7 +1635,7 @@ mod x86 {
 
 #[cfg(target_arch = "aarch64")]
 mod arm {
-    use super::{L2, L3, MAX_ROWS, NNZ_TABLE, prefetch_threat_tile_l1, prefetch_threat_tile_l2};
+    use super::{L2, L3, MAX_ROWS, NNZ_TABLE, prefetch_threat_row, prefetch_threat_row_l2};
     use std::arch::aarch64::*;
 
     /// Fused one-pass NEON step: `dst = src + ft_adds - ft_subs + thr_adds - thr_subs`.
@@ -1499,30 +1686,20 @@ mod arm {
             for (k, r) in regs.iter_mut().enumerate() {
                 *r = vld1q_s16(sp.add(k * 8));
             }
-            let has_next = off + TILE < hl;
             for &base in pa {
                 let row = base.add(off);
-                if has_next {
-                    crate::small::prefetch_row_head(row.add(TILE));
-                }
                 for (k, r) in regs.iter_mut().enumerate() {
                     *r = vaddq_s16(*r, vld1q_s16(row.add(k * 8)));
                 }
             }
             for &base in ps {
                 let row = base.add(off);
-                if has_next {
-                    crate::small::prefetch_row_head(row.add(TILE));
-                }
                 for (k, r) in regs.iter_mut().enumerate() {
                     *r = vsubq_s16(*r, vld1q_s16(row.add(k * 8)));
                 }
             }
             for &base in ta {
                 let row = base.add(off);
-                if has_next {
-                    prefetch_threat_tile_l1(row.add(TILE));
-                }
                 for k in 0..TILE / 16 {
                     let v = vld1q_s8(row.add(k * 16));
                     regs[2 * k] = vaddw_s8(regs[2 * k], vget_low_s8(v));
@@ -1531,9 +1708,62 @@ mod arm {
             }
             for &base in ts {
                 let row = base.add(off);
-                if has_next {
-                    prefetch_threat_tile_l1(row.add(TILE));
+                for k in 0..TILE / 16 {
+                    let v = vld1q_s8(row.add(k * 16));
+                    regs[2 * k] = vsubw_s8(regs[2 * k], vget_low_s8(v));
+                    regs[2 * k + 1] = vsubw_high_s8(regs[2 * k + 1], v);
                 }
+            }
+            let dp = dst.as_mut_ptr().add(off);
+            for (k, r) in regs.iter().enumerate() {
+                vst1q_s16(dp.add(k * 8), *r);
+            }
+            off += TILE;
+        }
+    }
+
+    /// Fused one-pass NEON delta step: `dst = src - sub_acc + add_acc + thr_adds - thr_subs`.
+    #[target_feature(enable = "neon")]
+    pub unsafe fn step_delta_neon(
+        dst: &mut [i16],
+        src: &[i16],
+        sub_acc: &[i16],
+        add_acc: &[i16],
+        w: &[i8],
+        t_adds: &[u16],
+        t_subs: &[u16],
+    ) {
+        const TILE: usize = 128;
+        let hl = dst.len();
+        let mut ta = [std::mem::MaybeUninit::<*const i8>::uninit(); MAX_ROWS];
+        let mut ts = [std::mem::MaybeUninit::<*const i8>::uninit(); MAX_ROWS];
+        let wp = w.as_ptr();
+        for (d, &r) in ta.iter_mut().zip(t_adds) {
+            d.write(wp.add(r as usize * hl));
+        }
+        for (d, &r) in ts.iter_mut().zip(t_subs) {
+            d.write(wp.add(r as usize * hl));
+        }
+        let ta = std::slice::from_raw_parts(ta.as_ptr() as *const *const i8, t_adds.len());
+        let ts = std::slice::from_raw_parts(ts.as_ptr() as *const *const i8, t_subs.len());
+        let mut off = 0;
+        while off < hl {
+            let mut regs = [vdupq_n_s16(0); TILE / 8];
+            let (sp, sap, aap) = (src.as_ptr().add(off), sub_acc.as_ptr().add(off), add_acc.as_ptr().add(off));
+            for (k, r) in regs.iter_mut().enumerate() {
+                let base = vsubq_s16(vld1q_s16(sp.add(k * 8)), vld1q_s16(sap.add(k * 8)));
+                *r = vaddq_s16(base, vld1q_s16(aap.add(k * 8)));
+            }
+            for &base in ta {
+                let row = base.add(off);
+                for k in 0..TILE / 16 {
+                    let v = vld1q_s8(row.add(k * 16));
+                    regs[2 * k] = vaddw_s8(regs[2 * k], vget_low_s8(v));
+                    regs[2 * k + 1] = vaddw_high_s8(regs[2 * k + 1], v);
+                }
+            }
+            for &base in ts {
+                let row = base.add(off);
                 for k in 0..TILE / 16 {
                     let v = vld1q_s8(row.add(k * 16));
                     regs[2 * k] = vsubw_s8(regs[2 * k], vget_low_s8(v));
@@ -1558,12 +1788,12 @@ mod arm {
         let wp = w.as_ptr();
         for (d, &r) in ta.iter_mut().zip(adds) {
             let p = wp.add(r as usize * hl);
-            prefetch_threat_tile_l1(p);
+            prefetch_threat_row(p, hl);
             d.write(p);
         }
         for (d, &r) in ts.iter_mut().zip(subs) {
             let p = wp.add(r as usize * hl);
-            prefetch_threat_tile_l1(p);
+            prefetch_threat_row(p, hl);
             d.write(p);
         }
         let ta = std::slice::from_raw_parts(ta.as_ptr() as *const *const i8, adds.len());
@@ -1575,12 +1805,8 @@ mod arm {
             for (k, r) in regs.iter_mut().enumerate() {
                 *r = vld1q_s16(p.add(k * 8));
             }
-            let has_next = off + TILE < hl;
             for &base in ta {
                 let row = base.add(off);
-                if has_next {
-                    prefetch_threat_tile_l1(row.add(TILE));
-                }
                 for k in 0..TILE / 16 {
                     let v = vld1q_s8(row.add(k * 16));
                     regs[2 * k] = vaddw_s8(regs[2 * k], vget_low_s8(v));
@@ -1589,9 +1815,6 @@ mod arm {
             }
             for &base in ts {
                 let row = base.add(off);
-                if has_next {
-                    prefetch_threat_tile_l1(row.add(TILE));
-                }
                 for k in 0..TILE / 16 {
                     let v = vld1q_s8(row.add(k * 16));
                     regs[2 * k] = vsubw_s8(regs[2 * k], vget_low_s8(v));
@@ -1616,12 +1839,12 @@ mod arm {
         let wp = w.as_ptr();
         for (d, &r) in ta.iter_mut().zip(adds) {
             let p = wp.add(r as usize * hl);
-            prefetch_threat_tile_l2(p);
+            prefetch_threat_row_l2(p, hl);
             d.write(p);
         }
         for (d, &r) in ts.iter_mut().zip(subs) {
             let p = wp.add(r as usize * hl);
-            prefetch_threat_tile_l2(p);
+            prefetch_threat_row_l2(p, hl);
             d.write(p);
         }
         let ta = std::slice::from_raw_parts(ta.as_ptr() as *const *const i8, adds.len());
@@ -1635,12 +1858,8 @@ mod arm {
                     *r = vld1q_s16(tp.add(k * 8));
                 }
             }
-            let has_next = off + TILE < hl;
             for &base in ta {
                 let row = base.add(off);
-                if has_next {
-                    prefetch_threat_tile_l2(row.add(TILE));
-                }
                 for k in 0..TILE / 16 {
                     let v = vld1q_s8(row.add(k * 16));
                     regs[2 * k] = vaddw_s8(regs[2 * k], vget_low_s8(v));
@@ -1649,9 +1868,6 @@ mod arm {
             }
             for &base in ts {
                 let row = base.add(off);
-                if has_next {
-                    prefetch_threat_tile_l2(row.add(TILE));
-                }
                 for k in 0..TILE / 16 {
                     let v = vld1q_s8(row.add(k * 16));
                     regs[2 * k] = vsubw_s8(regs[2 * k], vget_low_s8(v));
@@ -2011,17 +2227,21 @@ mod arm {
     }
 }
 
-/// The last accumulator computed for one perspective and king key, and the
-/// pieces it was computed for.
+/// The last piece accumulator computed for one perspective and king key, and
+/// the pieces it was computed for.
 struct CacheEntry {
     acc: Vec<i16>,
     by_color: [u64; 2],
     by_type: [u64; 7],
-    /// The threat inputs' sum for the same position, kept apart from the
-    /// pieces', and the threats it is the sum of (as `gen_threats` lists them).
+}
+
+/// The last threat+pawn-pair sum computed for one perspective and mirroring
+/// (`key & 1`), shared across all king buckets on the same half of the board.
+struct ThrCache {
     thr: Vec<i16>,
     thr_list: [u32; MAX_THREATS],
     thr_n: usize,
+    pawns: [u64; 2],
 }
 
 /// Per-thread accumulators for a `BucketNet`, one pair per search ply.
@@ -2031,8 +2251,11 @@ pub struct BucketState {
     acc: Vec<i16>,
     key: Vec<[usize; 2]>,
     ok: Vec<[bool; 2]>,
-    /// `[perspective][king key]`.
+    mv: Vec<Option<Move>>,
+    /// `[perspective][king key]` piece-square cache.
     cache: Vec<CacheEntry>,
+    /// `[perspective * 2 + mirrored]` threat+pawn-pair cache.
+    thr_cache: Box<[ThrCache; 4]>,
     keys: usize,
     /// Layer 1 inputs and the indices / bitset of the nonzero ones.
     x: Vec<u8>,
@@ -2061,17 +2284,23 @@ impl BucketState {
                 acc: net.ft_b.clone(),
                 by_color: [0; 2],
                 by_type: [0; 7],
-                thr: vec![0; if net.thr_w.is_empty() { 0 } else { net.hl }],
-                thr_list: [0; MAX_THREATS],
-                thr_n: 0,
             })
             .collect();
+        let thr_len = if net.thr_w.is_empty() { 0 } else { net.hl };
+        let thr_cache = Box::new(std::array::from_fn(|_| ThrCache {
+            thr: vec![0; thr_len],
+            thr_list: [0; MAX_THREATS],
+            thr_n: 0,
+            pawns: [0; 2],
+        }));
         BucketState {
             hl: net.hl,
             acc: vec![0; max_ply * 2 * net.hl],
             key: vec![[0; 2]; max_ply],
             ok: vec![[false; 2]; max_ply],
+            mv: vec![None; max_ply],
             cache,
+            thr_cache,
             keys,
             x: vec![0; net.hl],
             // Room for a full group of 8 written past the last nonzero input.
@@ -2093,17 +2322,27 @@ impl BucketState {
     }
 
     /// Register the position at ply `j`: its accumulators are not computed yet.
+    #[cfg(test)]
     #[inline(always)]
     pub fn push(&mut self, j: usize) {
         self.ok[j] = [false; 2];
+        self.mv[j] = None;
     }
 
-    /// Perspective `persp` of ply `ply` from the cache entry for its king key,
-    /// updating the cache entry and `self.acc[ply][persp]` in one pass.
-    fn refresh(&mut self, net: &BucketNet, pos: &Position, ply: usize, persp: usize) {
-        let key = net.king_key(pos, persp);
+    /// Register the position at ply `j` reached by `mv` (enables fast-path diffing).
+    #[inline(always)]
+    pub fn push_move(&mut self, j: usize, mv: Move) {
+        self.ok[j] = [false; 2];
+        self.mv[j] = Some(mv);
+    }
+
+    /// Update the piece-square cache entry for `(persp, key)` to match `pos`,
+    /// writing the updated piece sum into `self.acc[ply][persp]` as well.
+    /// Returns the cache index.
+    fn sync_piece_cache(&mut self, net: &BucketNet, pos: &Position, ply: usize, persp: usize, key: usize) -> usize {
         let hl = self.hl;
-        let e = &mut self.cache[persp * self.keys + key];
+        let ci = persp * self.keys + key;
+        let e = &mut self.cache[ci];
         let (mut adds, mut subs) = ([0usize; 32], [0usize; 32]);
         let (mut na, mut ns) = (0, 0);
         for c in 0..2 {
@@ -2125,15 +2364,24 @@ impl BucketState {
                 }
             }
         }
-        let was_pawns = [e.by_color[0] & e.by_type[PAWN], e.by_color[1] & e.by_type[PAWN]];
         e.by_color = pos.by_color;
         e.by_type = pos.by_type;
         let at = (ply * 2 + persp) * hl;
         let dst = &mut self.acc[at..at + hl];
         crate::small::apply_refresh(dst, &mut e.acc, &net.ft_w, &adds[..na], &subs[..ns]);
-        // The threats' sum is cached apart from the pieces', and brought up to
-        // date by the threats that differ: few, when the cached position is
-        // near this one, as it is when the king steps from bucket to bucket.
+        ci
+    }
+
+    /// Perspective `persp` of ply `ply` from the cache entry for its king key,
+    /// updating the piece cache, the shared mirroring threat cache, and
+    /// `self.acc[ply][persp]`.
+    fn refresh(&mut self, net: &BucketNet, pos: &Position, ply: usize, persp: usize) {
+        let key = net.king_key(pos, persp);
+        let hl = self.hl;
+        self.sync_piece_cache(net, pos, ply, persp, key);
+        let at = (ply * 2 + persp) * hl;
+        // The threats' sum is cached per (perspective, mirror) and shared across
+        // all king buckets on that wing, so most refreshes only diff a few rows.
         if !net.thr_w.is_empty() {
             if self.thr_gen_key != pos.key {
                 self.thr_gen_n = gen_threats(pos, &mut self.thr_gen_list);
@@ -2141,10 +2389,10 @@ impl BucketState {
             }
             let list = &self.thr_gen_list[..self.thr_gen_n];
             let n = list.len();
-            let e = &mut self.cache[persp * self.keys + key];
+            let tc = &mut self.thr_cache[persp * 2 + (key & 1)];
             let (mut added, mut removed) = ([0u32; MAX_THREATS], [0u32; MAX_THREATS]);
             let (mut na, mut ns) = (0, 0);
-            let old = &e.thr_list[..e.thr_n];
+            let old = &tc.thr_list[..tc.thr_n];
             let (mut i, mut k) = (0, 0);
             // Both lists are in ascending order.
             while i < old.len() || k < n {
@@ -2166,17 +2414,44 @@ impl BucketState {
             let rows = &mut self.thr_rows[persp];
             rows.na = threat_rows(&net.luts, add_slice, persp, key, &mut rows.a);
             rows.ns = threat_rows(&net.luts, rem_slice, persp, key, &mut rows.s);
+            let now_pawns = pawns(pos);
             if net.pairs {
                 // The cached sum holds the cached position's pawn pairs too.
-                rows.pair_step(persp, key, if from_zero { [0; 2] } else { was_pawns }, pawns(pos));
+                rows.pair_step(persp, key, if from_zero { [0; 2] } else { tc.pawns }, now_pawns);
             }
             let dst = &mut self.acc[at..at + hl];
-            apply_threats_refresh(dst, &mut e.thr, &net.thr_w, rows.adds(), rows.subs(), from_zero);
-            e.thr_list[..n].copy_from_slice(list);
-            e.thr_n = n;
+            apply_threats_refresh(dst, &mut tc.thr, &net.thr_w, rows.adds(), rows.subs(), from_zero);
+            tc.thr_list[..n].copy_from_slice(list);
+            tc.thr_n = n;
+            tc.pawns = now_pawns;
         }
         self.key[ply][persp] = key;
         self.ok[ply][persp] = true;
+    }
+
+    /// Hybrid step when `persp`'s king changed bucket on the same wing
+    /// (`(old_key ^ new_key) & 1 == 0`): swaps the piece-square sum via the
+    /// piece cache while updating threats+pawn-pairs incrementally in one pass.
+    fn hybrid_step(&mut self, net: &BucketNet, p0: &Position, p1: &Position, j: usize, persp: usize, old_key: usize, new_key: usize) {
+        let old_ci = self.sync_piece_cache(net, p0, j, persp, old_key);
+        let new_ci = self.sync_piece_cache(net, p1, j, persp, new_key);
+        self.threat_step_rows(net, p0, p1, self.mv[j], persp, new_key);
+        let hl = self.hl;
+        let rows = &self.thr_rows[persp];
+        let (lo, hi) = self.acc.split_at_mut(j * 2 * hl);
+        let prev = &lo[((j - 1) * 2 + persp) * hl..((j - 1) * 2 + persp + 1) * hl];
+        let dst = &mut hi[persp * hl..(persp + 1) * hl];
+        apply_step_delta(
+            dst,
+            prev,
+            &self.cache[old_ci].acc,
+            &self.cache[new_ci].acc,
+            &net.thr_w,
+            rows.adds(),
+            rows.subs(),
+        );
+        self.key[j][persp] = new_key;
+        self.ok[j][persp] = true;
     }
 
     /// Incremental step for one perspective from ply `j - 1` to `j` (king key unchanged).
@@ -2185,42 +2460,71 @@ impl BucketState {
         let hl = self.hl;
         let key = self.key[j - 1][persp];
         self.key[j][persp] = key;
-        let mut changed = (p0.by_color[0] ^ p1.by_color[0]) | (p0.by_color[1] ^ p1.by_color[1]);
-        for pt in PAWN..=KING {
-            changed |= p0.by_type[pt] ^ p1.by_type[pt];
-        }
-        let (lo, hi) = self.acc.split_at_mut(j * 2 * hl);
-        let prev = &lo[((j - 1) * 2 + persp) * hl..((j - 1) * 2 + persp + 1) * hl];
-        let dst = &mut hi[persp * hl..(persp + 1) * hl];
-        if changed == 0 {
+        let mv = self.mv[j];
+        if mv == Some(Move::NONE) {
+            let (lo, hi) = self.acc.split_at_mut(j * 2 * hl);
+            let prev = &lo[((j - 1) * 2 + persp) * hl..((j - 1) * 2 + persp + 1) * hl];
+            let dst = &mut hi[persp * hl..(persp + 1) * hl];
             dst.copy_from_slice(prev);
             self.ok[j][persp] = true;
             return;
         }
         let (mut adds, mut subs) = ([0usize; 4], [0usize; 4]);
         let (mut na, mut ns) = (0, 0);
-        let mut c = changed;
-        while c != 0 {
-            let sq = c.trailing_zeros() as usize;
-            c &= c - 1;
-            let (old, new) = (p0.board[sq], p1.board[sq]);
-            if old != 0 && ns < 4 {
-                subs[ns] = feature(persp, key, old, sq);
-                ns += 1;
+        let fast_mv = mv.filter(|m| {
+            let f = m.flag();
+            f != FLAG_EP && f != FLAG_KCASTLE && f != FLAG_QCASTLE
+        });
+        if let Some(m) = fast_mv {
+            let (from, to) = (m.from(), m.to());
+            let (mover, cap, placed) = (p0.board[from], p0.board[to], p1.board[to]);
+            subs[0] = feature(persp, key, mover, from);
+            ns = 1;
+            if cap != 0 {
+                subs[1] = feature(persp, key, cap, to);
+                ns = 2;
             }
-            if new != 0 && na < 4 {
-                adds[na] = feature(persp, key, new, sq);
-                na += 1;
+            adds[0] = feature(persp, key, placed, to);
+            na = 1;
+        } else {
+            let mut changed = (p0.by_color[0] ^ p1.by_color[0]) | (p0.by_color[1] ^ p1.by_color[1]);
+            for pt in PAWN..=KING {
+                changed |= p0.by_type[pt] ^ p1.by_type[pt];
+            }
+            if changed == 0 {
+                let (lo, hi) = self.acc.split_at_mut(j * 2 * hl);
+                let prev = &lo[((j - 1) * 2 + persp) * hl..((j - 1) * 2 + persp + 1) * hl];
+                let dst = &mut hi[persp * hl..(persp + 1) * hl];
+                dst.copy_from_slice(prev);
+                self.ok[j][persp] = true;
+                return;
+            }
+            let mut c = changed;
+            while c != 0 {
+                let sq = c.trailing_zeros() as usize;
+                c &= c - 1;
+                let (old, new) = (p0.board[sq], p1.board[sq]);
+                if old != 0 && ns < 4 {
+                    subs[ns] = feature(persp, key, old, sq);
+                    ns += 1;
+                }
+                if new != 0 && na < 4 {
+                    adds[na] = feature(persp, key, new, sq);
+                    na += 1;
+                }
             }
         }
         let tp = net.ft_w.as_ptr();
         for &f in adds[..na].iter().chain(&subs[..ns]) {
-            crate::small::prefetch_row_head(unsafe { tp.add(f * hl) });
+            prefetch_ft_row(unsafe { tp.add(f * hl) }, hl);
         }
         if net.thr_w.is_empty() {
+            let (lo, hi) = self.acc.split_at_mut(j * 2 * hl);
+            let prev = &lo[((j - 1) * 2 + persp) * hl..((j - 1) * 2 + persp + 1) * hl];
+            let dst = &mut hi[persp * hl..(persp + 1) * hl];
             apply(dst, prev, net, &adds[..na], &subs[..ns]);
         } else {
-            self.threat_step_rows(net, p0, p1, persp, key);
+            self.threat_step_rows(net, p0, p1, mv, persp, key);
             let rows = &self.thr_rows[persp];
             let (lo, hi) = self.acc.split_at_mut(j * 2 * hl);
             let prev = &lo[((j - 1) * 2 + persp) * hl..((j - 1) * 2 + persp + 1) * hl];
@@ -2234,12 +2538,16 @@ impl BucketState {
     /// `persp` (into `self.thr_rows[persp]`) and asks for them from memory, so
     /// that they are on their way while the rest of the step is prepared.
     #[inline(always)]
-    fn threat_step_rows(&mut self, net: &BucketNet, p0: &Position, p1: &Position, persp: usize, key: usize) {
+    fn threat_step_rows(&mut self, net: &BucketNet, p0: &Position, p1: &Position, mv: Option<Move>, persp: usize, key: usize) {
         // Both perspectives use the same lists: found once per move.
         if self.thr_keys != [p0.key, p1.key] {
             self.thr_added.clear();
             self.thr_removed.clear();
-            threat_changes_inc(p0, p1, &mut self.thr_added, &mut self.thr_removed);
+            if let Some(m) = mv {
+                threat_changes_move(p0, p1, m, &mut self.thr_added, &mut self.thr_removed);
+            } else {
+                threat_changes_inc(p0, p1, &mut self.thr_added, &mut self.thr_removed);
+            }
             self.thr_keys = [p0.key, p1.key];
         }
         let rows = &mut self.thr_rows[persp];
@@ -2250,7 +2558,7 @@ impl BucketState {
         }
         let w = net.thr_w.as_ptr();
         for &r in rows.adds().iter().chain(rows.subs()) {
-            prefetch_threat_row(w.wrapping_add(r as usize * self.hl));
+            prefetch_threat_row(w.wrapping_add(r as usize * self.hl), self.hl);
         }
     }
 
@@ -2267,41 +2575,79 @@ impl BucketState {
             self.refresh(net, &stack[ply], ply, persp);
             return;
         }
-        // If the king changed bucket on the way, refresh where the positions
-        // with the final key begin and step from there. The plies between are
-        // then computed too, and the next evaluation in this subtree steps
-        // from one of them instead of refreshing again.
-        let base_key = self.key[k][persp];
-        if (k + 1..=ply).any(|j| net.king_key(&stack[j], persp) != base_key) {
+        let mut cur_key = self.key[k][persp];
+        let has_threats = !net.thr_w.is_empty();
+        // If the king crossed the centre files (mirroring flipped), threats must
+        // be refreshed; without threats, any bucket change is a cheap refresh.
+        let need_refresh = (k + 1..=ply).any(|j| {
+            let nk = net.king_key(&stack[j], persp);
+            if has_threats { (nk ^ cur_key) & 1 != 0 } else { nk != cur_key }
+        });
+        if need_refresh {
             let target = net.king_key(&stack[ply], persp);
             k = ply;
             while net.king_key(&stack[k - 1], persp) == target {
                 k -= 1;
             }
             self.refresh(net, &stack[k], k, persp);
+            cur_key = target;
         }
         for j in k + 1..=ply {
-            self.step_persp(net, &stack[j - 1], &stack[j], j, persp);
+            let nk = net.king_key(&stack[j], persp);
+            if nk == cur_key {
+                self.step_persp(net, &stack[j - 1], &stack[j], j, persp);
+            } else {
+                self.hybrid_step(net, &stack[j - 1], &stack[j], j, persp, cur_key, nk);
+                cur_key = nk;
+            }
         }
     }
 
     /// Incremental step for both perspectives together from ply `j - 1` to `j`
     /// (neither king key changed), overlapping persp 1's prefetches with persp 0's
-    /// update and computing `changed` / `threat_changes_inc` only once.
+    /// update and computing `changed` / `threat_changes_move` only once.
     #[inline(always)]
     fn step_both(&mut self, net: &BucketNet, p0: &Position, p1: &Position, j: usize, k0: usize, k1: usize) {
         let hl = self.hl;
         self.key[j] = [k0, k1];
-        let mut changed = (p0.by_color[0] ^ p1.by_color[0]) | (p0.by_color[1] ^ p1.by_color[1]);
-        for pt in PAWN..=KING {
-            changed |= p0.by_type[pt] ^ p1.by_type[pt];
-        }
-        let (lo, hi) = self.acc.split_at_mut(j * 2 * hl);
-        if changed == 0 {
+        let mv = self.mv[j];
+        if mv == Some(Move::NONE) {
+            let (lo, hi) = self.acc.split_at_mut(j * 2 * hl);
             hi[..2 * hl].copy_from_slice(&lo[(j - 1) * 2 * hl..j * 2 * hl]);
+            self.ok[j] = [true, true];
+            return;
+        }
+        let (mut adds, mut subs) = ([[0usize; 4]; 2], [[0usize; 4]; 2]);
+        let (mut na, mut ns) = ([0usize; 2], [0usize; 2]);
+        let fast_mv = mv.filter(|m| {
+            let f = m.flag();
+            f != FLAG_EP && f != FLAG_KCASTLE && f != FLAG_QCASTLE
+        });
+        if let Some(m) = fast_mv {
+            let (from, to) = (m.from(), m.to());
+            let (mover, cap, placed) = (p0.board[from], p0.board[to], p1.board[to]);
+            subs[0][0] = feature(0, k0, mover, from);
+            subs[1][0] = feature(1, k1, mover, from);
+            ns = [1, 1];
+            if cap != 0 {
+                subs[0][1] = feature(0, k0, cap, to);
+                subs[1][1] = feature(1, k1, cap, to);
+                ns = [2, 2];
+            }
+            adds[0][0] = feature(0, k0, placed, to);
+            adds[1][0] = feature(1, k1, placed, to);
+            na = [1, 1];
         } else {
-            let (mut adds, mut subs) = ([[0usize; 4]; 2], [[0usize; 4]; 2]);
-            let (mut na, mut ns) = ([0usize; 2], [0usize; 2]);
+            let mut changed = (p0.by_color[0] ^ p1.by_color[0]) | (p0.by_color[1] ^ p1.by_color[1]);
+            for pt in PAWN..=KING {
+                changed |= p0.by_type[pt] ^ p1.by_type[pt];
+            }
+            if changed == 0 {
+                let (lo, hi) = self.acc.split_at_mut(j * 2 * hl);
+                hi[..2 * hl].copy_from_slice(&lo[(j - 1) * 2 * hl..j * 2 * hl]);
+                self.ok[j] = [true, true];
+                return;
+            }
             let mut c = changed;
             while c != 0 {
                 let sq = c.trailing_zeros() as usize;
@@ -2328,27 +2674,27 @@ impl BucketState {
                     }
                 }
             }
-            let tp = net.ft_w.as_ptr();
-            for persp in 0..2 {
-                for &f in adds[persp][..na[persp]].iter().chain(&subs[persp][..ns[persp]]) {
-                    crate::small::prefetch_row_head(unsafe { tp.add(f * hl) });
-                }
+        }
+        let tp = net.ft_w.as_ptr();
+        for persp in 0..2 {
+            for &f in adds[persp][..na[persp]].iter().chain(&subs[persp][..ns[persp]]) {
+                prefetch_ft_row(unsafe { tp.add(f * hl) }, hl);
             }
-            let threats = !net.thr_w.is_empty();
+        }
+        let threats = !net.thr_w.is_empty();
+        if threats {
+            self.threat_step_rows(net, p0, p1, mv, 0, k0);
+            self.threat_step_rows(net, p0, p1, mv, 1, k1);
+        }
+        let rows = &self.thr_rows;
+        let (lo, hi) = self.acc.split_at_mut(j * 2 * hl);
+        for persp in 0..2 {
+            let prev = &lo[((j - 1) * 2 + persp) * hl..((j - 1) * 2 + persp + 1) * hl];
+            let dst = &mut hi[persp * hl..(persp + 1) * hl];
             if threats {
-                self.threat_step_rows(net, p0, p1, 0, k0);
-                self.threat_step_rows(net, p0, p1, 1, k1);
-            }
-            let rows = &self.thr_rows;
-            let (lo, hi) = self.acc.split_at_mut(j * 2 * hl);
-            for persp in 0..2 {
-                let prev = &lo[((j - 1) * 2 + persp) * hl..((j - 1) * 2 + persp + 1) * hl];
-                let dst = &mut hi[persp * hl..(persp + 1) * hl];
-                if threats {
-                    apply_step(dst, prev, net, &adds[persp][..na[persp]], &subs[persp][..ns[persp]], rows[persp].adds(), rows[persp].subs());
-                } else {
-                    apply(dst, prev, net, &adds[persp][..na[persp]], &subs[persp][..ns[persp]]);
-                }
+                apply_step(dst, prev, net, &adds[persp][..na[persp]], &subs[persp][..ns[persp]], rows[persp].adds(), rows[persp].subs());
+            } else {
+                apply(dst, prev, net, &adds[persp][..na[persp]], &subs[persp][..ns[persp]]);
             }
         }
         self.ok[j] = [true, true];
