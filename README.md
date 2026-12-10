@@ -20,7 +20,8 @@ cargo build --release
 
 The binary is `target/release/esper`. The network is embedded in it, so that one
 file is all a GUI (Ponder) needs. Add it as a
-UCI engine; standard chess only, Chess960 is not supported.
+UCI engine. It plays standard chess and Chess960 (turn on `UCI_Chess960` for
+Chess960; FENs can give castling rights as `KQkq` or as rook files, Shredder-FEN).
 
 ## Building
 
@@ -348,6 +349,7 @@ esper -t 4 bench
 | `Auto Move Overhead` | true | Measure what each move really costs on the clock (from the times the GUI or server reports) and use that when it is more than `Move Overhead` |
 | `Ponder` | false | Pondering is supported through `go ponder` and `ponderhit` |
 | `UCI_ShowWDL` | false | Adds `wdl` win/draw/loss figures to `info` lines |
+| `UCI_Chess960` | false | Write and read castling as the king taking its own rook, as Chess960 GUIs expect. Castling itself works the same either way |
 | `EvalFile` | `<embedded>` | `<embedded>` for the default network, `<next>` for the embedded secondary network (`next.esprnet`, Esper's own king-bucketed net), or a path to a network file. Loading a network also sets the search parameters to that kind of network's profile (see `src/tune.rs`) |
 | `SyzygyPath` | `<empty>` | Syzygy table directories, separated by `:` (`;` on Windows) |
 | `SyzygyProbeDepth` | 1 | Minimum remaining depth for probing inside the search |

@@ -1432,7 +1432,7 @@ mod x86 {
 
 #[cfg(target_arch = "aarch64")]
 mod arm {
-    use super::{L2, L3, L3_WIDE, MAX_ROWS, NNZ_TABLE, prefetch_threat_tile_l1, prefetch_threat_tile_l2};
+    use super::{L2, L3, MAX_ROWS, NNZ_TABLE, prefetch_threat_tile_l1, prefetch_threat_tile_l2};
     use std::arch::aarch64::*;
 
     /// Fused one-pass NEON step: `dst = src + ft_adds - ft_subs + thr_adds - thr_subs`.
@@ -1942,26 +1942,46 @@ mod arm {
             add_row!(4 * g + 2, hv, 2);
             add_row!(4 * g + 3, hv, 3);
         }
-        // Layer 3's inputs, four to a register.
-        let mut z = [zero; L3_WIDE / 4];
-        let (at, n) = if WIDE { (2 * L2 / 4, L3_WIDE / 8) } else { (0, L3 / 8) };
-        if WIDE {
-            z[..at].copy_from_slice(&h1);
-        }
-        for (q, o) in h2.iter().enumerate() {
-            let c = clip(vaddq_f32(*o, vld1q_f32(b2.as_ptr().add(4 * q))));
-            z[at + q] = vmulq_f32(c, c);
-            if WIDE {
-                z[at + L3 / 4 + q] = c;
+        // Layer 3: accumulate in the same order as `tail_scalar` without
+        // materialising a 24-register `z` array (which spills on NEON).
+        let w3p = w3.as_ptr();
+        let (lo, hi) = if WIDE {
+            let mut lo = vmulq_f32(h1[0], vld1q_f32(w3p));
+            let mut hi = vmulq_f32(h1[1], vld1q_f32(w3p.add(4)));
+            for r in 1..2 * L2 / 8 {
+                lo = vaddq_f32(lo, vmulq_f32(h1[2 * r], vld1q_f32(w3p.add(8 * r))));
+                hi = vaddq_f32(hi, vmulq_f32(h1[2 * r + 1], vld1q_f32(w3p.add(8 * r + 4))));
             }
-        }
-        // Layer 3: the scalar code's eight lanes are two registers here.
-        let term = |q: usize| vmulq_f32(z[q], vld1q_f32(w3.as_ptr().add(4 * q)));
-        let (mut lo, mut hi) = (term(0), term(1));
-        for r in 1..n {
-            lo = vaddq_f32(lo, term(2 * r));
-            hi = vaddq_f32(hi, term(2 * r + 1));
-        }
+            for (q, o) in h2.iter_mut().enumerate() {
+                *o = clip(vaddq_f32(*o, vld1q_f32(b2.as_ptr().add(4 * q))));
+            }
+            let w3_sq = w3p.add(2 * L2);
+            for r in 0..L3 / 8 {
+                let c0 = h2[2 * r];
+                let c1 = h2[2 * r + 1];
+                lo = vaddq_f32(lo, vmulq_f32(vmulq_f32(c0, c0), vld1q_f32(w3_sq.add(8 * r))));
+                hi = vaddq_f32(hi, vmulq_f32(vmulq_f32(c1, c1), vld1q_f32(w3_sq.add(8 * r + 4))));
+            }
+            let w3_cl = w3p.add(2 * L2 + L3);
+            for r in 0..L3 / 8 {
+                lo = vaddq_f32(lo, vmulq_f32(h2[2 * r], vld1q_f32(w3_cl.add(8 * r))));
+                hi = vaddq_f32(hi, vmulq_f32(h2[2 * r + 1], vld1q_f32(w3_cl.add(8 * r + 4))));
+            }
+            (lo, hi)
+        } else {
+            for (q, o) in h2.iter_mut().enumerate() {
+                *o = clip(vaddq_f32(*o, vld1q_f32(b2.as_ptr().add(4 * q))));
+            }
+            let mut lo = vmulq_f32(vmulq_f32(h2[0], h2[0]), vld1q_f32(w3p));
+            let mut hi = vmulq_f32(vmulq_f32(h2[1], h2[1]), vld1q_f32(w3p.add(4)));
+            for r in 1..L3 / 8 {
+                let c0 = h2[2 * r];
+                let c1 = h2[2 * r + 1];
+                lo = vaddq_f32(lo, vmulq_f32(vmulq_f32(c0, c0), vld1q_f32(w3p.add(8 * r))));
+                hi = vaddq_f32(hi, vmulq_f32(vmulq_f32(c1, c1), vld1q_f32(w3p.add(8 * r + 4))));
+            }
+            (lo, hi)
+        };
         let q = vaddq_f32(lo, hi);
         let r = vadd_f32(vget_low_f32(q), vget_high_f32(q));
         let out = (vget_lane_f32::<0>(r) + vget_lane_f32::<1>(r)) + b3;
@@ -3348,7 +3368,7 @@ mod tests {
             for p in 0..=ply { st.push(p); }
             st.evaluate(&net, g, ply);
             let pos = &g[ply];
-            let ob = (popcount(pos.by_color[0] | pos.by_color[1]) as usize - 2) / 4;
+            let ob = net.head(pos);
             let us = st.acc[(ply * 2 + pos.stm) * hl..(ply * 2 + pos.stm + 1) * hl].to_vec();
             let them = st.acc[(ply * 2 + (pos.stm ^ 1)) * hl..(ply * 2 + (pos.stm ^ 1) + 1) * hl].to_vec();
             let k = 2000;
