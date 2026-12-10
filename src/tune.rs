@@ -139,7 +139,41 @@ params! {
 /// Values for king-bucketed networks where they differ from the defaults above
 /// (the default network's profile; `tools/spsa.py` tunes it by default). A parameter not listed
 /// keeps its default.
-pub static BUCKETED: &[(&Param, i32)] = &[];
+// Intermediate values: SPSA iteration 126 of 500 (48 games each, 8+0.08).
+pub static BUCKETED: &[(&Param, i32)] = &[
+    (&T_FutBase, 156),
+    (&T_FutMult, 109),
+    (&T_FutAboveAlpha, 84),
+    (&T_RfpImproving, 2790),
+    (&T_RazorMargin, 339),
+    (&T_QsFutBase, 347),
+    (&T_CapFutBase, 237),
+    (&T_CapFutMult, 227),
+    (&T_CapSeeMult, 186),
+    (&T_SmallProbCut, 424),
+    (&T_SingularMargin, 942),
+    (&T_DoubleExtMargin, -1),
+    (&T_TripleExtMargin, 90),
+    (&T_LmrBase, 752),
+    (&T_LmrImproving, 186),
+    (&T_LmrTtPv, 3297),
+    (&T_LmrCutNode, 4002),
+    (&T_LmrStatMult, 415),
+    (&T_LmpScale, 1003),
+    (&T_NmpBase, 359),
+    (&T_ProbCutMargin, 231),
+    (&T_HistPruneMult, 4271),
+    (&T_CorrPawn, 13260),
+    (&T_CorrMinor, 10117),
+    (&T_CorrMajor, 8898),
+    (&T_CorrKp, 6934),
+    (&T_CorrNonPawn, 12532),
+    (&T_CorrCont2, 8736),
+    (&T_TimeFalling, 241),
+    (&T_TimeInstability, 2301),
+    (&T_TimeOptScale, 1044),
+    (&T_TimeMaxScale, 1004),
+];
 
 /// Set a parameter by its UCI name; returns false if there is none of that name.
 pub fn set_by_name(name: &str, value: &str) -> bool {
