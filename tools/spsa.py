@@ -237,7 +237,12 @@ def main():
         st["k"] = k
         st["history"].append({"k": k, "result": result, "theta": {n: round(theta[n], 2) for n in names}})
         tmp = args.state + ".tmp"
-        json.dump(st, open(tmp, "w"), indent=1)
+        # Flushed to disk before replacing, so a power cut or system crash
+        # leaves either the old state or the new one, never an empty file.
+        with open(tmp, "w") as f:
+            json.dump(st, f, indent=1)
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp, args.state)
 
         el = time.time() - t0
