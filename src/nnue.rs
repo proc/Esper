@@ -34,15 +34,15 @@ const VERSION: u32 = 0x6A44_8AFA;
 const STACK_TABLE_HASH: u32 = 0x5A7A_B1E5;
 pub(crate) const MAX_THREATS: usize = 256;
 
-pub const DEFAULT_NET_NAME: &str = "nn-cffaa7088d7d.nnue";
-/// The secondary network: Esper's own king-bucketed net, chosen with
-/// `setoption name EvalFile value <next>`.
-pub const NEXT_NET_NAME: &str = "next.esprnet";
+/// The default network: Esper's own king-bucketed net, embedded with the
+/// `embed` feature.
+pub const DEFAULT_NET_NAME: &str = "next.esprnet";
+/// Stockfish's network. It is not embedded: `setoption name EvalFile value
+/// <stockfish>` reads it from the working directory or beside the executable.
+pub const STOCKFISH_NET_NAME: &str = "nn-cffaa7088d7d.nnue";
 
 #[cfg(feature = "embed")]
-static EMBEDDED: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/nn-cffaa7088d7d.nnue"));
-#[cfg(feature = "embed-next")]
-static EMBEDDED_NEXT: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/next.esprnet"));
+static EMBEDDED: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/next.esprnet"));
 
 #[repr(C, align(64))]
 #[derive(Clone, Copy)]
@@ -369,25 +369,14 @@ impl Network {
         })
     }
 
-    /// The network embedded in the executable (if built with the `embed` feature).
+    /// The network embedded in the executable, `next.esprnet` (if built with
+    /// the `embed` feature).
     pub fn embedded() -> Option<Result<Network, String>> {
         #[cfg(feature = "embed")]
         {
             Some(Network::from_bytes_large(EMBEDDED))
         }
         #[cfg(not(feature = "embed"))]
-        {
-            None
-        }
-    }
-
-    /// The secondary network embedded in the executable (with the `embed-next` feature).
-    pub fn embedded_next() -> Option<Result<Network, String>> {
-        #[cfg(feature = "embed-next")]
-        {
-            Some(Network::from_bytes_large(EMBEDDED_NEXT))
-        }
-        #[cfg(not(feature = "embed-next"))]
         {
             None
         }

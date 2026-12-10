@@ -12,8 +12,8 @@ interrupted and resumed.
     python3 -I tools/spsa.py --engine target/release/esper --iters 300 \
         --pairs 8 --concurrency 8 --movetime 0.1
 
---eval-file picks the network both sides play with, e.g. "<next>" for the
-embedded secondary network. Each network has its own profile of parameter
+--eval-file picks the network both sides play with, e.g. "<stockfish>" for
+Stockfish's network (read from nn-cffaa7088d7d.nnue). Each network has its own profile of parameter
 values (src/tune.rs), and tuning starts from that profile's values.
 
 Requires python-chess.
@@ -177,7 +177,7 @@ def main():
                     help="final step per unit result, as a fraction of c_end")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--eval-file", default="",
-                    help='network for both sides, e.g. "<next>" (default: the engine\'s default)')
+                    help='network for both sides, e.g. "<stockfish>" (default: the engine\'s default)')
     args = ap.parse_args()
     tc = parse_tc(args.tc)
     nodes = args.nodes or None

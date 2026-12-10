@@ -43,6 +43,7 @@ jobs:
     outputs:
       version: ${{ steps.meta.outputs.version }}
       net: ${{ steps.meta.outputs.net }}
+      net_oid: ${{ steps.meta.outputs.net_oid }}
     steps:
       - uses: actions/checkout@v7
 
@@ -64,16 +65,24 @@ jobs:
           else
             version="v$cargo_version-$(git rev-parse --short=8 HEAD)"
           fi
-          net=$(sed -n 's/.*include_bytes!.*\(nn-[0-9a-f]\{12\}\.nnue\).*/\1/p' src/nnue.rs | head -n 1)
+          net=$(sed -n 's/.*include_bytes!.*"\/\([^"]*\)".*/\1/p' src/nnue.rs | head -n 1)
           if [ -z "$net" ] || [ ! -f "$net" ]; then
             echo "::error::cannot find the embedded network file named in src/nnue.rs"
             exit 1
           fi
+          # The checkout holds the LFS pointer file, whose oid is the SHA-256
+          # of the real network.
+          net_oid=$(sed -n 's/^oid sha256:\([0-9a-f]\{64\}\)$/\1/p' "$net")
+          if [ -z "$net_oid" ]; then
+            echo "::error::$net is not a Git LFS pointer file"
+            exit 1
+          fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "net=$net" >> "$GITHUB_OUTPUT"
+          echo "net_oid=$net_oid" >> "$GITHUB_OUTPUT"
           echo "Version $version, network $net" >> "$GITHUB_STEP_SUMMARY"
 
-      # The network is immutable (its name is its hash), so cache it. A tag run
+      # Cache the network by its content hash (the LFS oid). A tag run
       # can read caches saved on the default branch, so running this workflow
       # once by hand on main makes later releases skip the LFS download.
       - name: Restore the network file from cache
@@ -81,7 +90,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/net
-          key: nnue-${{ steps.meta.outputs.net }}
+          key: net-${{ steps.meta.outputs.net_oid }}
 
       - name: Fetch the network file from Git LFS
         if: steps.net-cache.outputs.cache-hit != 'true'
@@ -95,18 +104,18 @@ jobs:
           mkdir -p "$RUNNER_TEMP/net"
           cp "$NET" "$RUNNER_TEMP/net/$NET"
 
-      # Stockfish names a network after the first 12 hex digits of its SHA-256,
-      # so the name doubles as an integrity check (and catches an LFS pointer
-      # file that was never replaced by the real network).
+      # The file's SHA-256 must match the LFS pointer's oid (this also catches
+      # a pointer file that was never replaced by the real network).
       - name: Verify the network file
         shell: bash
         env:
           NET: ${{ steps.meta.outputs.net }}
+          NET_OID: ${{ steps.meta.outputs.net_oid }}
         run: |
           set -euo pipefail
-          sum=$(sha256sum "$RUNNER_TEMP/net/$NET" | cut -c1-12)
-          if [ "nn-$sum.nnue" != "$NET" ]; then
-            echo "::error::$NET has SHA-256 prefix $sum: wrong or incomplete file"
+          sum=$(sha256sum "$RUNNER_TEMP/net/$NET" | cut -d' ' -f1)
+          if [ "$sum" != "$NET_OID" ]; then
+            echo "::error::$NET has SHA-256 $sum, expected $NET_OID: wrong or incomplete file"
             exit 1
           fi
           ls -l "$RUNNER_TEMP/net/$NET"
@@ -173,7 +182,7 @@ jobs:
         shell: bash
         run: git config --global core.autocrlf false
 
-      # Leaves the .nnue files as small LFS pointer files (GIT_LFS_SKIP_SMUDGE).
+      # Leaves the network files as small LFS pointer files (GIT_LFS_SKIP_SMUDGE).
       - uses: actions/checkout@v7
 
       # Replaces the pointer file of the embedded network with the real file.

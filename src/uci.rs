@@ -3,7 +3,7 @@
 use crate::book::{self, Book};
 use crate::exp::Experience;
 use crate::movegen::{legal_moves, parse_move, parse_san, perft, to_san};
-use crate::nnue::{Network, NnueState, DEFAULT_NET_NAME, NEXT_NET_NAME};
+use crate::nnue::{Network, NnueState, DEFAULT_NET_NAME, STOCKFISH_NET_NAME};
 use crate::position::*;
 use crate::search::{self, Limits, Shared, ThreadPool};
 use crate::strength::{self, Strength};
@@ -234,9 +234,9 @@ pub fn load_default_network() -> Result<Network, String> {
     load_named_network(Network::embedded(), DEFAULT_NET_NAME)
 }
 
-/// The secondary network (`EvalFile <next>`).
-pub fn load_next_network() -> Result<Network, String> {
-    load_named_network(Network::embedded_next(), NEXT_NET_NAME)
+/// Stockfish's network (`EvalFile <stockfish>`), which is never embedded.
+pub fn load_stockfish_network() -> Result<Network, String> {
+    load_named_network(None, STOCKFISH_NET_NAME)
 }
 
 /// `embedded` if this build has it, else the file `name` from the working
@@ -916,10 +916,12 @@ impl Engine {
             }
             "evalfile" => {
                 let v = value.trim();
-                let net = if v.is_empty() || v == "<embedded>" || v == "<default>" {
+                // `<next>` is the old name of the default network, kept so
+                // existing configurations still work.
+                let net = if v.is_empty() || v == "<embedded>" || v == "<default>" || v == "<next>" {
                     load_default_network()
-                } else if v == "<next>" {
-                    load_next_network()
+                } else if v == "<stockfish>" {
+                    load_stockfish_network()
                 } else {
                     Network::from_file(v)
                 };

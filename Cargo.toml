@@ -10,11 +10,12 @@ cc = "1.2.20"
 embed-resource = "3"
 
 [features]
-default = ["embed", "embed-next", "book"]
-# Embed the network file in the binary so the engine is a single standalone file.
+default = ["embed", "book"]
+# Embed the default network (next.esprnet) in the binary so the engine is a
+# single standalone file. Stockfish's network is never embedded: `EvalFile
+# <stockfish>` reads nn-cffaa7088d7d.nnue from the working directory or next to
+# the binary.
 embed = []
-# Also embed the secondary network (next.esprnet), selected with `EvalFile <next>`.
-embed-next = []
 # Embed the opening book (books/esper.bin). It is only used with OwnBook on.
 book = []
 # Disable hand-written SIMD and use the portable code paths (for testing).

@@ -5,8 +5,9 @@
 //! feature, so GUIs normally don't see them.
 //!
 //! Each kind of network has its own profile of values: `params!` holds the
-//! defaults, tuned for the embedded network, and `BUCKETED` the values that
-//! differ for Esper's own king-bucketed networks (the embedded `next.esprnet`).
+//! defaults, tuned for Stockfish's network, and `BUCKETED` the values that
+//! differ for Esper's own king-bucketed networks (such as the embedded default,
+//! `next.esprnet`).
 //! Loading a network applies its profile, so a `setoption` of a parameter must
 //! come after `EvalFile` to stick.
 
@@ -14,7 +15,7 @@ use std::sync::atomic::{AtomicI32, AtomicU8, Ordering::Relaxed};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Profile {
-    /// The embedded network (Stockfish's format).
+    /// Networks in Stockfish's format (`EvalFile <stockfish>`).
     Default = 0,
     /// King-bucketed networks (`bucketed.rs`), such as `next.esprnet`.
     Bucketed = 1,
@@ -136,7 +137,7 @@ params! {
 }
 
 /// Values for king-bucketed networks where they differ from the defaults above
-/// (tuned with `tools/spsa.py --eval-file "<next>"`). A parameter not listed
+/// (the default network's profile; `tools/spsa.py` tunes it by default). A parameter not listed
 /// keeps its default.
 pub static BUCKETED: &[(&Param, i32)] = &[];
 

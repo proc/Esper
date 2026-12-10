@@ -94,16 +94,18 @@ try {
     if ($LASTEXITCODE -ne 0) { Fail 'training run failed (-t 4 bench 13)' }
     & $gen perftbench | Out-Null
     if ($LASTEXITCODE -ne 0) { Fail 'training run failed (perftbench)' }
-    # Networks loaded with EvalFile run other code (src/small.rs,
-    # src/bucketed.rs). Trained on the embedded network alone, that code is
-    # optimised as never run: the king-bucketed network then searched 2.4 times
-    # slower than in a plain build. So also train on every network file in the
-    # repository, or on the files named in PGO_NETS (separated by spaces; empty
-    # for none).
+    # Networks loaded with EvalFile run other code (src/nnue.rs's Stockfish
+    # network, src/small.rs, src/bucketed.rs). Trained on the embedded network
+    # alone, that code is optimised as never run: the king-bucketed network once
+    # searched 2.4 times slower than in a plain build that way. So also train on
+    # every other network file in the repository (Stockfish's .nnue included),
+    # or on the files named in PGO_NETS (separated by spaces; empty for none).
+    # next.esprnet is the embedded network, already trained on above.
     if ($null -ne $env:PGO_NETS) {
         $nets = @($env:PGO_NETS -split '\s+' | Where-Object { $_ })
     } else {
-        $nets = @(Get-ChildItem -Name -Filter '*.esprnet')
+        $nets = @(@(Get-ChildItem -Name -Filter '*.nnue') + @(Get-ChildItem -Name -Filter '*.esprnet') |
+            Where-Object { $_ -ne 'next.esprnet' })
     }
     function BenchNet($net, $depth) {
         "setoption name EvalFile value $net", "bench $depth", 'quit' | & $gen | Out-Null

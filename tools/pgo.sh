@@ -63,16 +63,21 @@ gen=target/pgo-gen/$host/release/esper
 "$gen" bench 14 > /dev/null
 "$gen" -t 4 bench 13 > /dev/null
 "$gen" perftbench > /dev/null
-# Networks loaded with EvalFile run other code (src/small.rs, src/bucketed.rs).
-# Trained on the embedded network alone, that code is optimised as never run:
-# the king-bucketed network then searched 2.4 times slower than in a plain
-# build. So also train on every network file in the repository, or on the
-# files named in PGO_NETS (separated by spaces; empty for none).
+# Networks loaded with EvalFile run other code (src/nnue.rs's Stockfish
+# network, src/small.rs, src/bucketed.rs). Trained on the embedded network
+# alone, that code is optimised as never run: the king-bucketed network once
+# searched 2.4 times slower than in a plain build that way. So also train on
+# every other network file in the repository (Stockfish's .nnue included), or
+# on the files named in PGO_NETS (separated by spaces; empty for none).
 shopt -s nullglob
 if [ -n "${PGO_NETS+set}" ]; then
     read -r -a nets <<< "$PGO_NETS"
 else
-    nets=(*.esprnet)
+    nets=()
+    for f in *.nnue *.esprnet; do
+        # next.esprnet is the embedded network, already trained on above.
+        [ "$f" = next.esprnet ] || nets+=("$f")
+    done
 fi
 bench_net() { printf 'setoption name EvalFile value %s\nbench %s\nquit\n' "$1" "$2" | "$gen" > /dev/null; }
 for net in ${nets[@]+"${nets[@]}"}; do

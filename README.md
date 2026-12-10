@@ -4,9 +4,10 @@
 
 <h1 align="center">Esper</h1>
 
-Esper is a UCI chess engine written in Rust. It evaluates positions with
-Stockfish's `nn-cffaa7088d7d.nnue` network and has a Stockfish-style search with
-Lazy SMP, Syzygy tablebase support, and NEON, AVX2 and AVX-512 code paths.
+Esper is a UCI chess engine written in Rust. It evaluates positions with its own
+king-bucketed NNUE network, `next.esprnet` (Stockfish's `nn-cffaa7088d7d.nnue`
+can be loaded instead), and has a Stockfish-style search with Lazy SMP, Syzygy
+tablebase support, and NEON, AVX2 and AVX-512 code paths.
 
 ## Quick start
 
@@ -27,12 +28,12 @@ Chess960; FENs can give castling rights as `KQkq` or as rook files, Shredder-FEN
 
 | Command | Result |
 |---|---|
-| `cargo build --release` | Optimised build, networks embedded (the default one and the secondary `next.esprnet`); picks its SIMD path at run time |
-| `cargo build --release --no-default-features` | Network and opening book left out; the network is loaded from `nn-cffaa7088d7d.nnue` in the working directory or next to the binary |
-| `cargo build --release --no-default-features --features embed` | Default network embedded, secondary network and opening book left out (`EvalFile <next>` then reads `next.esprnet` from the working directory or next to the binary) |
+| `cargo build --release` | Optimised build, default network (`next.esprnet`) and opening book embedded; picks its SIMD path at run time. Stockfish's network is not embedded: `EvalFile <stockfish>` reads `nn-cffaa7088d7d.nnue` from the working directory or next to the binary |
+| `cargo build --release --no-default-features` | Network and opening book left out; the network is loaded from `next.esprnet` in the working directory or next to the binary |
+| `cargo build --release --no-default-features --features embed` | Default network embedded, opening book left out |
 | `cargo build --release --features portable` | Hand-written SIMD left unused (for checking the SIMD paths) |
 | `cargo build --release --features tune` | Search parameters exposed as `T_*` UCI options for SPSA |
-| `tools/pgo.sh` (`tools\pgo.ps1` on Windows) | Profile-guided build (`target/release/esper-pgo`; with `--install` also copied to `target/release/esper`): instruments, runs the bench (with the embedded network and with every `*.esprnet` file in the repository, or those in `PGO_NETS`), rebuilds with the profile. Needs an `llvm-profdata` matching rustc's LLVM (rustup's `llvm-tools` or Homebrew's `llvm`) |
+| `tools/pgo.sh` (`tools\pgo.ps1` on Windows) | Profile-guided build (`target/release/esper-pgo`; with `--install` also copied to `target/release/esper`): instruments, runs the bench (with the embedded network and with every other `*.nnue` and `*.esprnet` file in the repository, or those in `PGO_NETS`), rebuilds with the profile. Needs an `llvm-profdata` matching rustc's LLVM (rustup's `llvm-tools` or Homebrew's `llvm`) |
 
 Building needs Rust (2021 edition) and a C compiler, since `build.rs` compiles the
 vendored Fathom tablebase prober. The release profile uses fat LTO, one codegen
@@ -227,9 +228,9 @@ board is split more finely. The engine reads the layout from the file.
 
 `arch=threats` (with `train`, `pack` and `eval`) adds threat inputs to the
 network: one input for each "this piece on this square attacks that piece on
-that square", 59,808 of them per perspective, the same ones the embedded
-Stockfish network uses (`src/threats.rs` numbers them; the engine finds them
-with the embedded network's code). The network sees attacks and defences
+that square", 59,808 of them per perspective, the same ones Stockfish's
+network uses (`src/threats.rs` numbers them; the engine finds them with that
+network's code in `src/nnue.rs`). The network sees attacks and defences
 directly instead of working them out from the pieces. It costs speed in both
 places: training runs at about a third of the pace, and the engine searches
 about 35% fewer nodes per second, because one move changes many threats. The
@@ -275,7 +276,7 @@ writes Stockfish's "plain" training text (every position, with the move played).
 Stockfish's tools convert that to `.binpack`, which the
 [nnue-pytorch](https://github.com/official-stockfish/nnue-pytorch) trainer reads;
 its serialised `.nnue` output loads with `EvalFile` as long as it has the
-architecture of the embedded network. This route has not been run by the author:
+architecture of Stockfish's network. This route has not been run by the author:
 the plain output is written to the documented layout but has not been through
 the converter or the trainer.
 
@@ -350,7 +351,7 @@ esper -t 4 bench
 | `Ponder` | false | Pondering is supported through `go ponder` and `ponderhit` |
 | `UCI_ShowWDL` | false | Adds `wdl` win/draw/loss figures to `info` lines |
 | `UCI_Chess960` | false | Write and read castling as the king taking its own rook, as Chess960 GUIs expect. Castling itself works the same either way |
-| `EvalFile` | `<embedded>` | `<embedded>` for the default network, `<next>` for the embedded secondary network (`next.esprnet`, Esper's own king-bucketed net), or a path to a network file. Loading a network also sets the search parameters to that kind of network's profile (see `src/tune.rs`) |
+| `EvalFile` | `<embedded>` | `<embedded>` for the default network (`next.esprnet`, Esper's own king-bucketed net; `<next>` is accepted as an old name for it), `<stockfish>` for Stockfish's network (read from `nn-cffaa7088d7d.nnue` in the working directory or next to the binary), or a path to a network file. Loading a network also sets the search parameters to that kind of network's profile (see `src/tune.rs`) |
 | `SyzygyPath` | `<empty>` | Syzygy table directories, separated by `:` (`;` on Windows) |
 | `SyzygyProbeDepth` | 1 | Minimum remaining depth for probing inside the search |
 | `Syzygy50MoveRule` | true | Treat wins and losses that the 50-move rule would draw as draws |
@@ -401,7 +402,11 @@ histories. Perft matches the published counts for the standard test positions.
 
 ### Evaluation
 
-The network (file version `0x6A448AFA`) has a 1024-wide feature transformer with
+The default network, `next.esprnet`, is Esper's own king-bucketed network,
+trained with bullet as described under "Training your own network" above, and
+evaluated by `src/bucketed.rs`.
+
+Stockfish's network (`EvalFile <stockfish>`, file version `0x6A448AFA`) has a 1024-wide feature transformer with
 int8 weights fed by three feature sets:
 
 - king-bucketed piece-squares in three material blocks (K32H3),
@@ -580,10 +585,11 @@ python3 -I tools/sprt.py --new ./esper-new --base ./esper --tc 8+0.08 --concurre
 `tools/spsa.py` tunes the parameters defined in `src/tune.rs`. They appear as UCI
 options (names starting with `T_`) only in builds made with `--features tune`.
 Each kind of network has its own profile of values: the defaults in `params!`
-are tuned for the default network, and `BUCKETED` lists the values that differ
-for king-bucketed networks such as `next.esprnet`. To tune those, give the
-network with `--eval-file "<next>"`; tuning then starts from that profile, and
-the results go into `BUCKETED`, leaving the defaults alone.
+are tuned for Stockfish's network, and `BUCKETED` lists the values that differ
+for king-bucketed networks such as the default `next.esprnet`. Tuning with the
+engine's default network starts from that profile, and the results go into
+`BUCKETED`; to tune the Stockfish profile instead, give `--eval-file
+"<stockfish>"`.
 Both scripts need python-chess and are adapted from the devilfish project.
 
 `tools/calibrate.py` rates the weakened levels of `src/strength.rs` against
@@ -596,6 +602,7 @@ python3 -I tools/calibrate.py --esper target/release/esper --check "2400 2000 16
 ## License
 
 GPL-3.0-or-later. The evaluation code implements the network format defined by
-[Stockfish](https://github.com/official-stockfish/Stockfish) (GPL-3.0), and the
-network file comes from the Stockfish project. `third_party/fathom` is MIT
+[Stockfish](https://github.com/official-stockfish/Stockfish) (GPL-3.0), and
+`nn-cffaa7088d7d.nnue` comes from the Stockfish project (it is not embedded in
+the binary). `third_party/fathom` is MIT
 licensed (see the headers of its files).
