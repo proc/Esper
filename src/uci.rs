@@ -66,9 +66,38 @@ struct LagMeter {
     expected: Option<(i64, usize)>,
     /// The last value reported in an `info string`.
     reported: u64,
+    /// What the opponent's recent moves cost their clock, oldest first.
+    opp_samples: std::collections::VecDeque<f64>,
+    /// The opponent's clock as last shown, and how many moves they had made.
+    opp_last: Option<(u64, u32)>,
 }
 
 impl LagMeter {
+    /// A `go` shows the opponent's clock after their `moves` moves. With no
+    /// increment, the clock they lost since the last `go` per move made is
+    /// their pace.
+    fn on_opp_clock(&mut self, moves: u32, time: u64, inc: u64) {
+        if let Some((last, last_moves)) = self.opp_last {
+            let n = moves.wrapping_sub(last_moves);
+            if inc == 0 && (1..=4).contains(&n) && time <= last {
+                if self.opp_samples.len() == LAG_SAMPLES {
+                    self.opp_samples.pop_front();
+                }
+                self.opp_samples.push_back((last - time) as f64 / n as f64);
+            }
+            if n == 0 && time == last {
+                return;
+            }
+        }
+        self.opp_last = Some((time, moves));
+    }
+
+    /// The opponent's pace: the mean of their recent moves, each counted as at
+    /// most `LAG_SPIKE_CAP` times the median.
+    fn opp_pace(&self) -> Option<u64> {
+        (self.opp_samples.len() >= LAG_MIN_SAMPLES).then(|| capped_mean(&self.opp_samples) as u64)
+    }
+
     /// A search for `side` starts with `time` on its clock.
     /// `fullmove` is the game's move number.
     fn on_go(&mut self, side: usize, fullmove: u32, time: u64, inc: u64, started: Option<Instant>) {
@@ -106,6 +135,8 @@ impl LagMeter {
     fn reset(&mut self) {
         self.pending = None;
         self.expected = None;
+        self.opp_samples.clear();
+        self.opp_last = None;
     }
 
     /// Learned cost per move in milliseconds: the mean of the recent moves,
@@ -116,12 +147,7 @@ impl LagMeter {
         if self.samples.len() < LAG_MIN_SAMPLES {
             return 0.0;
         }
-        let mut v: Vec<f64> = self.samples.iter().copied().collect();
-        v.sort_by(f64::total_cmp);
-        let mid = v.len() / 2;
-        let median = if v.len() % 2 == 1 { v[mid] } else { (v[mid - 1] + v[mid]) / 2.0 };
-        let cap = LAG_SPIKE_CAP * median;
-        v.iter().map(|&x| x.min(cap)).sum::<f64>() / v.len() as f64
+        capped_mean(&self.samples)
     }
 
     /// The overhead to plan with, given the `Move Overhead` option.
@@ -129,6 +155,16 @@ impl LagMeter {
         // A quarter on top: lag varies from move to move.
         option.max((self.estimate() * 1.25) as u64).min(5000)
     }
+}
+
+/// The mean of `samples`, each counted as at most `LAG_SPIKE_CAP` times their median.
+fn capped_mean(samples: &std::collections::VecDeque<f64>) -> f64 {
+    let mut v: Vec<f64> = samples.iter().copied().collect();
+    v.sort_by(f64::total_cmp);
+    let mid = v.len() / 2;
+    let median = if v.len() % 2 == 1 { v[mid] } else { (v[mid - 1] + v[mid]) / 2.0 };
+    let cap = LAG_SPIKE_CAP * median;
+    v.iter().map(|&x| x.min(cap)).sum::<f64>() / v.len() as f64
 }
 
 struct SearchTask {
@@ -701,7 +737,15 @@ impl Engine {
             match limits.time[us] {
                 Some(t) => {
                     let started = (!limits.ponder).then_some(limits.received.unwrap());
-                    lag.on_go(us, self.pos.fullmove as u32, t, limits.inc[us], started)
+                    lag.on_go(us, self.pos.fullmove as u32, t, limits.inc[us], started);
+                    if let Some(theirs) = limits.time[us ^ 1] {
+                        // The moves the opponent has made; a ponder position
+                        // holds one of theirs that is not yet played.
+                        let full = self.pos.fullmove as u32;
+                        let made = if us == WHITE { full.saturating_sub(1) } else { full };
+                        lag.on_opp_clock(made.saturating_sub(limits.ponder as u32), theirs, limits.inc[us ^ 1]);
+                    }
+                    limits.opp_pace = lag.opp_pace();
                 }
                 None => lag.reset(),
             }

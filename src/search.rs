@@ -101,6 +101,16 @@ const TM_TIGHT_MS: f64 = 60_000.0;
 const LAG_RESERVE_UNTIL_MOVE: f64 = 80.0;
 const LAG_RESERVE_MOVES: f64 = 50.0;
 const TM_RELAXED_MS: f64 = 180_000.0;
+/// Without increment and below this much clock, a move may cost no more than
+/// the opponent's moves do, plus a share of the time lead: one move in
+/// `RACE_LEAD_MOVES` of it. A faster opponent (one with less lag, say) otherwise
+/// drags the game on while each long think hands back part of the lead: 2-4 s
+/// up from move 35, at 300-680 ms a move against 150-250, a 30 s game was lost
+/// on time at move 77 with the opponent still on 1.9 s.
+const RACE_MS: f64 = 20_000.0;
+const RACE_LEAD_MOVES: f64 = 20.0;
+/// Behind such an opponent a move still gets this share of the clock (1/150).
+const RACE_MIN_SHARE: f64 = 150.0;
 /// Apply those limits at all. Off: Stockfish's own limits at every clock. The
 /// long thinks they allow come when the score is falling or the best move keeps
 /// changing, and capping them cost about 9 Elo at 5s+0.05s (676 games, together
@@ -144,6 +154,9 @@ pub struct Limits {
     pub received: Option<Instant>,
     /// The `Ponder` option is on (Stockfish then plans a quarter more time).
     pub ponder_option: bool,
+    /// What a move has recently cost the opponent's clock, in milliseconds,
+    /// lag included: their pace, learned from the clocks of earlier `go`s.
+    pub opp_pace: Option<u64>,
 }
 
 #[repr(align(128))]
@@ -1621,6 +1634,19 @@ impl Searcher {
                     opt_scale *= z_scale;
                 }
                 let mut soft = (opt_scale * time_left).max(1.0);
+                // Keep pace with a faster opponent (see `RACE_MS`): the thinking
+                // a move can afford is what their moves cost less what ours cost
+                // beyond thinking, plus a share of the lead.
+                let race_cap = match limits.opp_pace {
+                    Some(pace) if zero_inc && t < RACE_MS => {
+                        let theirs = limits.time[us ^ 1].unwrap_or(0) as f64;
+                        Some((pace as f64 - overhead + (t - theirs) / RACE_LEAD_MOVES).max(t / RACE_MIN_SHARE))
+                    }
+                    _ => None,
+                };
+                if let Some(cap) = race_cap {
+                    soft = soft.min(cap);
+                }
                 let max_scale = max_scale * (tune::T_TimeMaxScale.get() as f64 / 1000.0);
                 let mut hard = soft.max((0.8097 * t - overhead).min(max_scale * soft));
                 if zero_inc && t < 60_000.0 {
@@ -1646,7 +1672,12 @@ impl Searcher {
                 // that leaves a few hundred milliseconds, which network lag can
                 // take: keep half the clock, up to a second plus the overhead.
                 let keep = (0.5 * t).min(1000.0 + 2.0 * overhead).max(reserve as f64);
-                let hard = hard.min(t - keep).max(1.0);
+                let mut hard = hard.min(t - keep).max(1.0);
+                if let Some(cap) = race_cap {
+                    // A long think on a falling score may run past the cap, but
+                    // never to more than twice it.
+                    hard = hard.min(2.0 * cap).max(1.0);
+                }
                 if limits.ponder_option {
                     soft += soft / 4.0;
                 }
