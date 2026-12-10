@@ -26,9 +26,9 @@ UCI engine; standard chess only, Chess960 is not supported.
 
 | Command | Result |
 |---|---|
-| `cargo build --release` | Optimised build, network embedded; picks its SIMD path at run time |
+| `cargo build --release` | Optimised build, networks embedded (the default one and the secondary `next.esprnet`); picks its SIMD path at run time |
 | `cargo build --release --no-default-features` | Network and opening book left out; the network is loaded from `nn-cffaa7088d7d.nnue` in the working directory or next to the binary |
-| `cargo build --release --no-default-features --features embed` | Network embedded, opening book left out |
+| `cargo build --release --no-default-features --features embed` | Default network embedded, secondary network and opening book left out (`EvalFile <next>` then reads `next.esprnet` from the working directory or next to the binary) |
 | `cargo build --release --features portable` | Hand-written SIMD left unused (for checking the SIMD paths) |
 | `cargo build --release --features tune` | Search parameters exposed as `T_*` UCI options for SPSA |
 | `tools/pgo.sh` (`tools\pgo.ps1` on Windows) | Profile-guided build (`target/release/esper-pgo`; with `--install` also copied to `target/release/esper`): instruments, runs the bench (with the embedded network and with every `*.esprnet` file in the repository, or those in `PGO_NETS`), rebuilds with the profile. Needs an `llvm-profdata` matching rustc's LLVM (rustup's `llvm-tools` or Homebrew's `llvm`) |
@@ -348,7 +348,7 @@ esper -t 4 bench
 | `Auto Move Overhead` | true | Measure what each move really costs on the clock (from the times the GUI or server reports) and use that when it is more than `Move Overhead` |
 | `Ponder` | false | Pondering is supported through `go ponder` and `ponderhit` |
 | `UCI_ShowWDL` | false | Adds `wdl` win/draw/loss figures to `info` lines |
-| `EvalFile` | `<embedded>` | Path to another network with the same architecture |
+| `EvalFile` | `<embedded>` | `<embedded>` for the default network, `<next>` for the embedded secondary network (`next.esprnet`, Esper's own king-bucketed net), or a path to a network file. Loading a network also sets the search parameters to that kind of network's profile (see `src/tune.rs`) |
 | `SyzygyPath` | `<empty>` | Syzygy table directories, separated by `:` (`;` on Windows) |
 | `SyzygyProbeDepth` | 1 | Minimum remaining depth for probing inside the search |
 | `Syzygy50MoveRule` | true | Treat wins and losses that the 50-move rule would draw as draws |
@@ -577,6 +577,11 @@ python3 -I tools/sprt.py --new ./esper-new --base ./esper --tc 8+0.08 --concurre
 
 `tools/spsa.py` tunes the parameters defined in `src/tune.rs`. They appear as UCI
 options (names starting with `T_`) only in builds made with `--features tune`.
+Each kind of network has its own profile of values: the defaults in `params!`
+are tuned for the default network, and `BUCKETED` lists the values that differ
+for king-bucketed networks such as `next.esprnet`. To tune those, give the
+network with `--eval-file "<next>"`; tuning then starts from that profile, and
+the results go into `BUCKETED`, leaving the defaults alone.
 Both scripts need python-chess and are adapted from the devilfish project.
 
 `tools/calibrate.py` rates the weakened levels of `src/strength.rs` against

@@ -3,8 +3,49 @@
 //! Each one is also a UCI spin option of the same name. They are always
 //! accepted by `setoption`, but only listed by `uci` in builds with the `tune`
 //! feature, so GUIs normally don't see them.
+//!
+//! Each kind of network has its own profile of values: `params!` holds the
+//! defaults, tuned for the embedded network, and `BUCKETED` the values that
+//! differ for Esper's own king-bucketed networks (the embedded `next.esprnet`).
+//! Loading a network applies its profile, so a `setoption` of a parameter must
+//! come after `EvalFile` to stick.
 
-use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicI32, AtomicU8, Ordering::Relaxed};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Profile {
+    /// The embedded network (Stockfish's format).
+    Default = 0,
+    /// King-bucketed networks (`bucketed.rs`), such as `next.esprnet`.
+    Bucketed = 1,
+}
+
+impl Profile {
+    pub fn name(self) -> &'static str {
+        match self {
+            Profile::Default => "default",
+            Profile::Bucketed => "bucketed",
+        }
+    }
+}
+
+static ACTIVE: AtomicU8 = AtomicU8::new(Profile::Default as u8);
+
+pub fn active() -> Profile {
+    if ACTIVE.load(Relaxed) == Profile::Bucketed as u8 {
+        Profile::Bucketed
+    } else {
+        Profile::Default
+    }
+}
+
+/// Set every parameter to `profile`'s value, dropping any `setoption` changes.
+pub fn apply_profile(profile: Profile) {
+    ACTIVE.store(profile as u8, Relaxed);
+    for p in ALL {
+        p.value.store(p.default_for(profile), Relaxed);
+    }
+}
 
 pub struct Param {
     pub name: &'static str,
@@ -20,15 +61,20 @@ impl Param {
     const fn new(name: &'static str, value: &'static AtomicI32, default: i32, min: i32, max: i32) -> Param {
         Param { name, value, default, min, max }
     }
+    /// The current value. Read at run time in every build, since the value
+    /// depends on the network (this measured no slower than a constant).
     #[inline(always)]
     pub fn get(&self) -> i32 {
-        #[cfg(feature = "tune")]
-        {
-            self.value.load(Relaxed)
-        }
-        #[cfg(not(feature = "tune"))]
-        {
-            self.default
+        self.value.load(Relaxed)
+    }
+    /// This parameter's default under `profile`.
+    pub fn default_for(&self, profile: Profile) -> i32 {
+        match profile {
+            Profile::Default => self.default,
+            Profile::Bucketed => BUCKETED
+                .iter()
+                .find(|(p, _)| core::ptr::eq(*p, self))
+                .map_or(self.default, |&(_, v)| v.clamp(self.min, self.max)),
         }
     }
     pub fn set(&self, v: i32) {
@@ -89,6 +135,11 @@ params! {
     T_TimeMaxScale = 1000, 700, 1300;
 }
 
+/// Values for king-bucketed networks where they differ from the defaults above
+/// (tuned with `tools/spsa.py --eval-file "<next>"`). A parameter not listed
+/// keeps its default.
+pub static BUCKETED: &[(&Param, i32)] = &[];
+
 /// Set a parameter by its UCI name; returns false if there is none of that name.
 pub fn set_by_name(name: &str, value: &str) -> bool {
     match ALL.iter().find(|p| p.name.eq_ignore_ascii_case(name)) {
@@ -105,7 +156,8 @@ pub fn set_by_name(name: &str, value: &str) -> bool {
 pub fn print_uci_options() {
     if cfg!(feature = "tune") {
         for p in ALL {
-            println!("option name {} type spin default {} min {} max {}", p.name, p.default, p.min, p.max);
+            let d = p.default_for(active());
+            println!("option name {} type spin default {} min {} max {}", p.name, d, p.min, p.max);
         }
     }
 }

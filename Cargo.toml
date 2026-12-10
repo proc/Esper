@@ -10,9 +10,11 @@ cc = "1.2.20"
 embed-resource = "3"
 
 [features]
-default = ["embed", "book"]
+default = ["embed", "embed-next", "book"]
 # Embed the network file in the binary so the engine is a single standalone file.
 embed = []
+# Also embed the secondary network (next.esprnet), selected with `EvalFile <next>`.
+embed-next = []
 # Embed the opening book (books/esper.bin). It is only used with OwnBook on.
 book = []
 # Disable hand-written SIMD and use the portable code paths (for testing).

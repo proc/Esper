@@ -35,9 +35,14 @@ const STACK_TABLE_HASH: u32 = 0x5A7A_B1E5;
 pub(crate) const MAX_THREATS: usize = 256;
 
 pub const DEFAULT_NET_NAME: &str = "nn-cffaa7088d7d.nnue";
+/// The secondary network: Esper's own king-bucketed net, chosen with
+/// `setoption name EvalFile value <next>`.
+pub const NEXT_NET_NAME: &str = "next.esprnet";
 
 #[cfg(feature = "embed")]
 static EMBEDDED: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/nn-cffaa7088d7d.nnue"));
+#[cfg(feature = "embed-next")]
+static EMBEDDED_NEXT: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/next.esprnet"));
 
 #[repr(C, align(64))]
 #[derive(Clone, Copy)]
@@ -373,6 +378,27 @@ impl Network {
         #[cfg(not(feature = "embed"))]
         {
             None
+        }
+    }
+
+    /// The secondary network embedded in the executable (with the `embed-next` feature).
+    pub fn embedded_next() -> Option<Result<Network, String>> {
+        #[cfg(feature = "embed-next")]
+        {
+            Some(Network::from_bytes_large(EMBEDDED_NEXT))
+        }
+        #[cfg(not(feature = "embed-next"))]
+        {
+            None
+        }
+    }
+
+    /// The search parameter profile that suits this network.
+    pub fn profile(&self) -> crate::tune::Profile {
+        if self.bucketed.is_some() {
+            crate::tune::Profile::Bucketed
+        } else {
+            crate::tune::Profile::Default
         }
     }
 

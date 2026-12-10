@@ -1,8 +1,2 @@
 *.nnue filter=lfs diff=lfs merge=lfs -text
-big-eng9.esprnet filter=lfs diff=lfs merge=lfs -text
-big-sf.esprnet filter=lfs diff=lfs merge=lfs -text
-big-sfmix.esprnet filter=lfs diff=lfs merge=lfs -text
-my.esprnet filter=lfs diff=lfs merge=lfs -text
-thr-qat.esprnet filter=lfs diff=lfs merge=lfs -text
-thr.esprnet filter=lfs diff=lfs merge=lfs -text
-thrd.esprnet filter=lfs diff=lfs merge=lfs -text
+*.esprnet filter=lfs diff=lfs merge=lfs -text

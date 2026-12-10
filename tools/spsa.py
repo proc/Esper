@@ -12,6 +12,10 @@ interrupted and resumed.
     python3 -I tools/spsa.py --engine target/release/esper --iters 300 \
         --pairs 8 --concurrency 8 --movetime 0.1
 
+--eval-file picks the network both sides play with, e.g. "<next>" for the
+embedded secondary network. Each network has its own profile of parameter
+values (src/tune.rs), and tuning starts from that profile's values.
+
 Requires python-chess.
 """
 import argparse
@@ -29,19 +33,24 @@ import chess.engine
 
 ALPHA, GAMMA = 0.602, 0.101
 
+# Network for both sides (--eval-file); set before the tunables, since loading
+# a network resets them to its profile.
+EVAL_FILE = ""
+
 
 
 def ply_of(board):
     """Half-moves since the start of the game (Board.ply() needs python-chess 1.0+)."""
     return 2 * (board.fullmove_number - 1) + (board.turn == chess.BLACK)
 
-def uci_tunables(engine_path):
+def uci_tunables(engine_path, eval_file=""):
     """Read the engine's tunable options (name -> (default, min, max)).
 
     Esper lists them only when built with `--features tune`; their names
     start with "T_".
     """
-    out = subprocess.run([engine_path], input="uci\nquit\n", capture_output=True,
+    pre = f"setoption name EvalFile value {eval_file}\n" if eval_file else ""
+    out = subprocess.run([engine_path], input=pre + "uci\nquit\n", capture_output=True,
                          text=True, timeout=30).stdout
     opts = {}
     for line in out.splitlines():
@@ -76,7 +85,8 @@ def play_game(engine_path, fen, white_opts, black_opts, movetime, tc=None, nodes
         for opts in (white_opts, black_opts):
             e = chess.engine.SimpleEngine.popen_uci([engine_path, "-t", "1"])
             es.append(e)  # register before configure so a failure still quits it
-            cfg = {"Hash": 16}
+            cfg = {"EvalFile": EVAL_FILE} if EVAL_FILE else {}
+            cfg["Hash"] = 16
             cfg.update(opts)
             e.configure(cfg)
         b = chess.Board(fen)
@@ -166,12 +176,16 @@ def main():
     ap.add_argument("--r-end", type=float, default=0.30,
                     help="final step per unit result, as a fraction of c_end")
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--eval-file", default="",
+                    help='network for both sides, e.g. "<next>" (default: the engine\'s default)')
     args = ap.parse_args()
     tc = parse_tc(args.tc)
     nodes = args.nodes or None
     opening_book = [l.strip() for l in open(args.openings) if l.strip()] if args.openings else None
 
-    tun = uci_tunables(args.engine)
+    global EVAL_FILE
+    EVAL_FILE = args.eval_file
+    tun = uci_tunables(args.engine, EVAL_FILE)
     names = [n for n in args.params.split(",") if n] or list(tun)
     for n in names:
         if n not in tun:

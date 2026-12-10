@@ -3,7 +3,7 @@
 use crate::book::{self, Book};
 use crate::exp::Experience;
 use crate::movegen::{legal_moves, parse_move, parse_san, perft, to_san};
-use crate::nnue::{Network, NnueState, DEFAULT_NET_NAME};
+use crate::nnue::{Network, NnueState, DEFAULT_NET_NAME, NEXT_NET_NAME};
 use crate::position::*;
 use crate::search::{self, Limits, Shared, ThreadPool};
 use crate::strength::{self, Strength};
@@ -231,13 +231,24 @@ pub struct Engine {
 }
 
 pub fn load_default_network() -> Result<Network, String> {
-    if let Some(net) = Network::embedded() {
+    load_named_network(Network::embedded(), DEFAULT_NET_NAME)
+}
+
+/// The secondary network (`EvalFile <next>`).
+pub fn load_next_network() -> Result<Network, String> {
+    load_named_network(Network::embedded_next(), NEXT_NET_NAME)
+}
+
+/// `embedded` if this build has it, else the file `name` from the working
+/// directory or beside the executable.
+fn load_named_network(embedded: Option<Result<Network, String>>, name: &str) -> Result<Network, String> {
+    if let Some(net) = embedded {
         return net;
     }
-    let mut candidates = vec![std::path::PathBuf::from(DEFAULT_NET_NAME)];
+    let mut candidates = vec![std::path::PathBuf::from(name)];
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            candidates.push(dir.join(DEFAULT_NET_NAME));
+            candidates.push(dir.join(name));
         }
     }
     for c in &candidates {
@@ -245,11 +256,12 @@ pub fn load_default_network() -> Result<Network, String> {
             return Network::from_file(&c.to_string_lossy());
         }
     }
-    Err(format!("network file {DEFAULT_NET_NAME} not found; put it next to the executable or in the working directory"))
+    Err(format!("network file {name} not found; put it next to the executable or in the working directory"))
 }
 
 impl Engine {
     pub fn new(net: Network) -> Engine {
+        crate::tune::apply_profile(net.profile());
         let net = Arc::new(net);
         let tt = Arc::new(TT::new(16));
         let shared = Arc::new(Shared::new());
@@ -511,6 +523,7 @@ impl Engine {
     /// Evaluate with `net` from now on.
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub fn set_network(&mut self, net: Network) {
+        crate::tune::apply_profile(net.profile());
         self.net = Arc::new(net);
         self.rebuild_searchers();
     }
@@ -902,14 +915,19 @@ impl Engine {
                 }
             }
             "evalfile" => {
-                let net = if value.is_empty() || value == "<embedded>" || value == "<default>" {
+                let v = value.trim();
+                let net = if v.is_empty() || v == "<embedded>" || v == "<default>" {
                     load_default_network()
+                } else if v == "<next>" {
+                    load_next_network()
                 } else {
-                    Network::from_file(&value)
+                    Network::from_file(v)
                 };
                 match net {
                     Ok(n) => {
+                        crate::tune::apply_profile(n.profile());
                         println!("info string loaded network: {}", n.description);
+                        println!("info string search parameters: {} profile", n.profile().name());
                         self.net = Arc::new(n);
                         self.rebuild_searchers();
                     }
