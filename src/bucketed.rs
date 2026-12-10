@@ -899,19 +899,29 @@ mod x86 {
                 for (k, v) in v.iter_mut().enumerate() {
                     *v = _mm512_loadu_si512(sp.add(32 * k) as *const _);
                 }
+                let has_next = done + TILE < hl;
                 for &r in adds {
                     let row = ftp.add(r * hl + done);
+                    if has_next {
+                        for t in 0..TILE / 128 {
+                            crate::small::prefetch_row_head(row.add(TILE + t * 128));
+                        }
+                    }
                     for (k, v) in v.iter_mut().enumerate() {
                         *v = _mm512_add_epi16(*v, _mm512_loadu_si512(row.add(32 * k) as *const _));
                     }
                 }
                 for &r in subs {
                     let row = ftp.add(r * hl + done);
+                    if has_next {
+                        for t in 0..TILE / 128 {
+                            crate::small::prefetch_row_head(row.add(TILE + t * 128));
+                        }
+                    }
                     for (k, v) in v.iter_mut().enumerate() {
                         *v = _mm512_sub_epi16(*v, _mm512_loadu_si512(row.add(32 * k) as *const _));
                     }
                 }
-                let has_next = done + TILE < hl;
                 for &base in ta {
                     let row = base.add(done);
                     if has_next {
@@ -1044,19 +1054,25 @@ mod x86 {
                 for (k, v) in v.iter_mut().enumerate() {
                     *v = _mm256_loadu_si256(sp.add(16 * k) as *const _);
                 }
+                let has_next = done + TILE < hl;
                 for &r in adds {
                     let row = ftp.add(r * hl + done);
+                    if has_next {
+                        crate::small::prefetch_row_head(row.add(TILE));
+                    }
                     for (k, v) in v.iter_mut().enumerate() {
                         *v = _mm256_add_epi16(*v, _mm256_loadu_si256(row.add(16 * k) as *const _));
                     }
                 }
                 for &r in subs {
                     let row = ftp.add(r * hl + done);
+                    if has_next {
+                        crate::small::prefetch_row_head(row.add(TILE));
+                    }
                     for (k, v) in v.iter_mut().enumerate() {
                         *v = _mm256_sub_epi16(*v, _mm256_loadu_si256(row.add(16 * k) as *const _));
                     }
                 }
-                let has_next = done + TILE < hl;
                 for &base in ta {
                     let row = base.add(done);
                     if has_next {
@@ -1483,19 +1499,25 @@ mod arm {
             for (k, r) in regs.iter_mut().enumerate() {
                 *r = vld1q_s16(sp.add(k * 8));
             }
+            let has_next = off + TILE < hl;
             for &base in pa {
                 let row = base.add(off);
+                if has_next {
+                    crate::small::prefetch_row_head(row.add(TILE));
+                }
                 for (k, r) in regs.iter_mut().enumerate() {
                     *r = vaddq_s16(*r, vld1q_s16(row.add(k * 8)));
                 }
             }
             for &base in ps {
                 let row = base.add(off);
+                if has_next {
+                    crate::small::prefetch_row_head(row.add(TILE));
+                }
                 for (k, r) in regs.iter_mut().enumerate() {
                     *r = vsubq_s16(*r, vld1q_s16(row.add(k * 8)));
                 }
             }
-            let has_next = off + TILE < hl;
             for &base in ta {
                 let row = base.add(off);
                 if has_next {
@@ -2263,84 +2285,101 @@ impl BucketState {
         }
     }
 
+    /// Incremental step for both perspectives together from ply `j - 1` to `j`
+    /// (neither king key changed), overlapping persp 1's prefetches with persp 0's
+    /// update and computing `changed` / `threat_changes_inc` only once.
+    #[inline(always)]
+    fn step_both(&mut self, net: &BucketNet, p0: &Position, p1: &Position, j: usize, k0: usize, k1: usize) {
+        let hl = self.hl;
+        self.key[j] = [k0, k1];
+        let mut changed = (p0.by_color[0] ^ p1.by_color[0]) | (p0.by_color[1] ^ p1.by_color[1]);
+        for pt in PAWN..=KING {
+            changed |= p0.by_type[pt] ^ p1.by_type[pt];
+        }
+        let (lo, hi) = self.acc.split_at_mut(j * 2 * hl);
+        if changed == 0 {
+            hi[..2 * hl].copy_from_slice(&lo[(j - 1) * 2 * hl..j * 2 * hl]);
+        } else {
+            let (mut adds, mut subs) = ([[0usize; 4]; 2], [[0usize; 4]; 2]);
+            let (mut na, mut ns) = ([0usize; 2], [0usize; 2]);
+            let mut c = changed;
+            while c != 0 {
+                let sq = c.trailing_zeros() as usize;
+                c &= c - 1;
+                let (old, new) = (p0.board[sq], p1.board[sq]);
+                if old != 0 {
+                    if ns[0] < 4 {
+                        subs[0][ns[0]] = feature(0, k0, old, sq);
+                        ns[0] += 1;
+                    }
+                    if ns[1] < 4 {
+                        subs[1][ns[1]] = feature(1, k1, old, sq);
+                        ns[1] += 1;
+                    }
+                }
+                if new != 0 {
+                    if na[0] < 4 {
+                        adds[0][na[0]] = feature(0, k0, new, sq);
+                        na[0] += 1;
+                    }
+                    if na[1] < 4 {
+                        adds[1][na[1]] = feature(1, k1, new, sq);
+                        na[1] += 1;
+                    }
+                }
+            }
+            let tp = net.ft_w.as_ptr();
+            for persp in 0..2 {
+                for &f in adds[persp][..na[persp]].iter().chain(&subs[persp][..ns[persp]]) {
+                    crate::small::prefetch_row_head(unsafe { tp.add(f * hl) });
+                }
+            }
+            let threats = !net.thr_w.is_empty();
+            if threats {
+                self.threat_step_rows(net, p0, p1, 0, k0);
+                self.threat_step_rows(net, p0, p1, 1, k1);
+            }
+            let rows = &self.thr_rows;
+            let (lo, hi) = self.acc.split_at_mut(j * 2 * hl);
+            for persp in 0..2 {
+                let prev = &lo[((j - 1) * 2 + persp) * hl..((j - 1) * 2 + persp + 1) * hl];
+                let dst = &mut hi[persp * hl..(persp + 1) * hl];
+                if threats {
+                    apply_step(dst, prev, net, &adds[persp][..na[persp]], &subs[persp][..ns[persp]], rows[persp].adds(), rows[persp].subs());
+                } else {
+                    apply(dst, prev, net, &adds[persp][..na[persp]], &subs[persp][..ns[persp]]);
+                }
+            }
+        }
+        self.ok[j] = [true, true];
+    }
+
     /// Network output for `stack[ply]` from the side to move's point of view, in
     /// the search's internal score units.
     pub fn evaluate(&mut self, net: &BucketNet, stack: &[Position], ply: usize) -> i32 {
-        // Fast path: 1-ply incremental update for both perspectives with
-        // overlapping prefetches (persp 1's rows arrive while persp 0 runs).
-        if ply > 0 && !self.ok[ply][0] && !self.ok[ply][1] && self.ok[ply - 1][0] && self.ok[ply - 1][1] {
-            let (p0, p1) = (&stack[ply - 1], &stack[ply]);
-            let (k0, k1) = (self.key[ply - 1][0], self.key[ply - 1][1]);
-            if net.king_key(p1, 0) == k0 && net.king_key(p1, 1) == k1 {
-                let hl = self.hl;
-                self.key[ply] = [k0, k1];
-                let mut changed = (p0.by_color[0] ^ p1.by_color[0]) | (p0.by_color[1] ^ p1.by_color[1]);
-                for pt in PAWN..=KING {
-                    changed |= p0.by_type[pt] ^ p1.by_type[pt];
-                }
-                let (lo, hi) = self.acc.split_at_mut(ply * 2 * hl);
-                if changed == 0 {
-                    hi[..2 * hl].copy_from_slice(&lo[(ply - 1) * 2 * hl..ply * 2 * hl]);
+        if !(self.ok[ply][0] && self.ok[ply][1]) {
+            // Fast path: when both perspectives share the same valid ancestor ply
+            // and neither king changed bucket on the way, step both together ply
+            // by ply so `threat_changes_inc` runs once per ply and persp 1's
+            // prefetches overlap with persp 0's update.
+            let mut k = ply;
+            while k > 0 && !self.ok[k][0] && !self.ok[k][1] {
+                k -= 1;
+            }
+            if k < ply && self.ok[k][0] && self.ok[k][1] {
+                let (k0, k1) = (self.key[k][0], self.key[k][1]);
+                if (k + 1..=ply).all(|j| net.king_key(&stack[j], 0) == k0 && net.king_key(&stack[j], 1) == k1) {
+                    for j in k + 1..=ply {
+                        self.step_both(net, &stack[j - 1], &stack[j], j, k0, k1);
+                    }
                 } else {
-                    let (mut adds, mut subs) = ([[0usize; 4]; 2], [[0usize; 4]; 2]);
-                    let (mut na, mut ns) = ([0usize; 2], [0usize; 2]);
-                    let mut c = changed;
-                    while c != 0 {
-                        let sq = c.trailing_zeros() as usize;
-                        c &= c - 1;
-                        let (old, new) = (p0.board[sq], p1.board[sq]);
-                        if old != 0 {
-                            if ns[0] < 4 {
-                                subs[0][ns[0]] = feature(0, k0, old, sq);
-                                ns[0] += 1;
-                            }
-                            if ns[1] < 4 {
-                                subs[1][ns[1]] = feature(1, k1, old, sq);
-                                ns[1] += 1;
-                            }
-                        }
-                        if new != 0 {
-                            if na[0] < 4 {
-                                adds[0][na[0]] = feature(0, k0, new, sq);
-                                na[0] += 1;
-                            }
-                            if na[1] < 4 {
-                                adds[1][na[1]] = feature(1, k1, new, sq);
-                                na[1] += 1;
-                            }
-                        }
-                    }
-                    let tp = net.ft_w.as_ptr();
-                    for persp in 0..2 {
-                        for &f in adds[persp][..na[persp]].iter().chain(&subs[persp][..ns[persp]]) {
-                            crate::small::prefetch_row_head(unsafe { tp.add(f * hl) });
-                        }
-                    }
-                    let threats = !net.thr_w.is_empty();
-                    if threats {
-                        self.threat_step_rows(net, p0, p1, 0, k0);
-                        self.threat_step_rows(net, p0, p1, 1, k1);
-                    }
-                    let rows = &self.thr_rows;
-                    let (lo, hi) = self.acc.split_at_mut(ply * 2 * hl);
-                    for persp in 0..2 {
-                        let prev = &lo[((ply - 1) * 2 + persp) * hl..((ply - 1) * 2 + persp + 1) * hl];
-                        let dst = &mut hi[persp * hl..(persp + 1) * hl];
-                        if threats {
-                            apply_step(dst, prev, net, &adds[persp][..na[persp]], &subs[persp][..ns[persp]], rows[persp].adds(), rows[persp].subs());
-                        } else {
-                            apply(dst, prev, net, &adds[persp][..na[persp]], &subs[persp][..ns[persp]]);
-                        }
-                    }
+                    self.ensure(net, stack, ply, WHITE);
+                    self.ensure(net, stack, ply, BLACK);
                 }
-                self.ok[ply] = [true, true];
             } else {
                 self.ensure(net, stack, ply, WHITE);
                 self.ensure(net, stack, ply, BLACK);
             }
-        } else {
-            self.ensure(net, stack, ply, WHITE);
-            self.ensure(net, stack, ply, BLACK);
         }
         let pos = &stack[ply];
         let out = self.forward(net, ply, pos.stm, net.head(pos));

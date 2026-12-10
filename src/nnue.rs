@@ -1013,7 +1013,6 @@ fn piece_threats<V: ThreatView, const XRAY: bool>(
 /// Threat changes from `p0` to `p1`, worked out from the pieces that left and
 /// arrived rather than by rescanning both boards. A threat can appear in both
 /// lists; the accumulator arithmetic is linear, so that is harmless.
-#[cold]
 #[inline(never)]
 pub(crate) fn threat_changes_inc<const N: usize>(p0: &Position, p1: &Position, added_list: &mut IdxList<N>, removed_list: &mut IdxList<N>) {
     let (mut added_cur, mut removed_cur) = (added_list.cur(), removed_list.cur());
