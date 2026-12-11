@@ -820,6 +820,18 @@ fn score_to_tt(s: i32, ply: usize) -> i32 {
 /// Stockfish's value_from_tt: mate and tablebase scores that the 50-move rule
 /// could overtake are downgraded to the largest non-decisive bound.
 #[inline(always)]
+/// How much of an evaluation to take away as the fifty-move counter runs up.
+///
+/// The fraction is r(300 - r) / 37800 for r = min(rule50, 100): it reaches the
+/// same 53% at r = 100 as the old linear r / 189, but rises half again as fast
+/// early on, so a winning side that shuffles loses score sooner and prefers a
+/// pawn move or capture that resets the counter.
+#[inline]
+fn fade50(v: i32, rule50: u8) -> i32 {
+    let r = rule50.min(100) as i64;
+    (v as i64 * r * (300 - r) / 37800) as i32
+}
+
 fn score_from_tt(s: i32, ply: usize, rule50: u8) -> i32 {
     if s == NONE {
         return NONE;
@@ -1763,7 +1775,7 @@ impl Searcher {
         if self.nnue.is_small() {
             // A small network is trained to give the score directly; only the
             // fade towards a 50-move draw is applied.
-            let v = raw - raw * pos.rule50.min(100) as i32 / 189;
+            let v = raw - fade50(raw, pos.rule50);
             return v.clamp(-MATE_BOUND + 1, MATE_BOUND - 1);
         }
         if SF_EVAL_SCALE {
@@ -1774,7 +1786,7 @@ impl Searcher {
             + 5 * popcount(pos.by_type[ROOK]) as i32
             + 9 * popcount(pos.by_type[QUEEN]) as i32;
         let mut v = raw * (800 + 3 * phase.min(78)) / 800;
-        v = v * (200 - pos.rule50.min(100) as i32) / 200;
+        v -= fade50(v, pos.rule50);
         v.clamp(-MATE_BOUND + 1, MATE_BOUND - 1)
     }
 
@@ -1790,7 +1802,7 @@ impl Searcher {
         let mut v = nnue;
         let material = 521 * popcount(pos.by_type[PAWN]) as i32 + npm;
         v += (material as i64 * v as i64 / 90649) as i32;
-        v -= v * pos.rule50.min(100) as i32 / 189;
+        v -= fade50(v, pos.rule50);
         v.clamp(-MATE_BOUND + 1, MATE_BOUND - 1)
     }
 
