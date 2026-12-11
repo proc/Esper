@@ -15,6 +15,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use crate::clock::Instant;
 
+/// How often the search reports its node count and speed between iterations (ms).
+const STATS_EVERY_MS: u64 = 1000;
+
 pub const MAX_PLY: usize = 246;
 pub const MATE: i32 = 32000;
 /// Scores at or beyond this are real mates.
@@ -405,6 +408,8 @@ pub struct Searcher {
     /// instability, effort, best-move changes).
     telem_last: u64,
     telem_tm: Option<[f64; 6]>,
+    /// When the last periodic stats line went out (ms into the search).
+    stats_last: u64,
     /// The `Telemetry` option as the search began: this thread publishes
     /// what it is doing. `root_move_no`: the root move it is under, by number.
     telem: bool,
@@ -1475,6 +1480,7 @@ impl Searcher {
             tm_relax: 0.0,
             telem_last: 0,
             telem_tm: None,
+            stats_last: 0,
             telem: false,
             root_move_no: 0,
             silent: false,
@@ -1563,6 +1569,7 @@ impl Searcher {
         self.tm_relax = 0.0;
         self.telem_last = 0;
         self.telem_tm = None;
+        self.stats_last = 0;
         self.telem = self.shared.telemetry.0.load(Relaxed);
         self.root_move_no = 0;
         self.shared.depths[self.id].0.store(0, Relaxed);
@@ -2187,6 +2194,11 @@ impl Searcher {
         let elapsed = self.start.elapsed().as_millis() as u64;
         if self.shared.telemetry.0.load(Relaxed) && !self.silent && elapsed >= self.telem_last + 100 {
             self.print_telemetry("tick", elapsed);
+        }
+        // Once a second, past the first: how far and how fast it is going, so
+        // a GUI has news while a long iteration says nothing else.
+        if !self.silent && elapsed >= STATS_EVERY_MS && elapsed >= self.stats_last + STATS_EVERY_MS {
+            self.print_stats(elapsed);
         }
         if self.shared.pondering.0.load(Relaxed) {
             return;
@@ -3343,6 +3355,25 @@ impl Searcher {
         );
     }
 
+    /// The periodic `info depth … nodes … nps … hashfull … time …` line, with
+    /// no score or PV: the iteration in progress, its node count and speed.
+    #[cold]
+    #[inline(never)]
+    fn print_stats(&mut self, ms: u64) {
+        self.stats_last = ms;
+        let nodes = self.shared.total_nodes(self.threads).max(self.nodes);
+        println!(
+            "info depth {} seldepth {} nodes {} nps {} hashfull {} tbhits {} time {}",
+            self.root_depth.max(1),
+            self.seldepth.max(1),
+            nodes,
+            nodes * 1000 / ms.max(1),
+            self.tt.hashfull(),
+            self.shared.total_tb_hits(self.threads).max(self.tb_hits),
+            ms
+        );
+    }
+
     /// Telemetry: what this thread is doing, where the main thread reads it.
     #[cold]
     #[inline(never)]
@@ -3455,6 +3486,13 @@ impl Searcher {
                 }
                 None => s.push_str(",\"target\":null,\"falling\":null,\"reduction\":null,\"instability\":null,\"effort\":null,\"bmc\":null}"),
             }
+        } else if let Some(mt) = self.movetime {
+            // A fixed time a move ("go movetime"): the whole budget, known
+            // from the start, with no factors scaling it.
+            let _ = write!(
+                s,
+                ",\"tm\":{{\"soft\":{mt},\"hard\":{mt},\"target\":{mt},\"fixed\":true,\"falling\":null,\"reduction\":null,\"instability\":null,\"effort\":null,\"bmc\":null}}"
+            );
         } else {
             s.push_str(",\"tm\":null");
         }

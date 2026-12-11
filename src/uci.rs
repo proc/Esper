@@ -59,11 +59,15 @@ struct LagMeter {
     /// What the most recent moves cost, in milliseconds, oldest first.
     samples: std::collections::VecDeque<f64>,
     /// The search in progress: our clock when it was started, our increment,
-    /// our colour, and when our clock began to run (`None` while pondering).
-    pending: Option<(u64, u64, usize, Option<Instant>)>,
+    /// our colour, when our clock began to run (`None` while pondering), and
+    /// whether that clock is one the GUI showed (not one we worked out).
+    pending: Option<(u64, u64, usize, Option<Instant>, bool)>,
     /// After our last move: the clock we should be shown next if moving cost
-    /// nothing, and our colour.
-    expected: Option<(i64, usize)>,
+    /// nothing, our colour, what the search spent, and whether that clock can
+    /// be compared with the next one shown to measure lag.
+    expected: Option<(i64, usize, i64, bool)>,
+    /// A stale ponder clock has been reported in an `info string`.
+    stale_noted: bool,
     /// The last value reported in an `info string`.
     reported: u64,
     /// What the opponent's recent moves cost their clock, oldest first.
@@ -99,22 +103,44 @@ impl LagMeter {
     }
 
     /// A search for `side` starts with `time` on its clock.
-    /// `fullmove` is the game's move number.
-    fn on_go(&mut self, side: usize, fullmove: u32, time: u64, inc: u64, started: Option<Instant>) {
-        if let Some((expected, s)) = self.expected.take() {
+    /// `fullmove` is the game's move number. Returns the clock to plan with.
+    ///
+    /// Some GUIs (lichess-bot among them) send `go ponder` with our clock as it
+    /// was before our last move, since the server has not confirmed the move
+    /// yet: the clock is higher than the one we must have, by about what the
+    /// last search spent. After `ponderhit` the search would plan with time it
+    /// does not have, and the next comparison would count the previous
+    /// search's time as lag. Such a clock is taken less what the last search
+    /// spent, and no lag is measured from it.
+    fn on_go(&mut self, side: usize, fullmove: u32, time: u64, inc: u64, started: Option<Instant>) -> u64 {
+        let mut clock = time;
+        let mut shown = true;
+        if let Some((expected, s, spent, comparable)) = self.expected.take() {
             let lag = expected - time as i64;
+            if s == side && started.is_none() && lag < -20 && -lag <= spent + 50 {
+                clock = (time as i64 - spent).max(1) as u64;
+                shown = false;
+                if !self.stale_noted {
+                    self.stale_noted = true;
+                    println!(
+                        "info string go ponder shows our clock before our last move ({} ms over): planning with {clock} ms",
+                        -lag
+                    );
+                }
+            }
             // A clock well above the expected one is a new game or a clock
             // that was not running (a server's first moves): no information.
             // Nor do the first moves of a game tell what the later ones cost:
             // the game is still being set up on both ends.
-            if s == side && fullmove > LAG_SKIP_MOVES + 1 && (-20..=10_000).contains(&lag) {
+            else if comparable && s == side && fullmove > LAG_SKIP_MOVES + 1 && (-20..=10_000).contains(&lag) {
                 if self.samples.len() == LAG_SAMPLES {
                     self.samples.pop_front();
                 }
                 self.samples.push_back(lag.max(0) as f64);
             }
         }
-        self.pending = Some((time, inc, side, started));
+        self.pending = Some((clock, inc, side, started, shown));
+        clock
     }
 
     fn on_ponderhit(&mut self) {
@@ -126,9 +152,9 @@ impl LagMeter {
     /// The search's move went out.
     fn on_bestmove(&mut self) {
         // A ponder search that was stopped never had our clock running.
-        if let Some((time, inc, side, Some(started))) = self.pending.take() {
+        if let Some((time, inc, side, Some(started), shown)) = self.pending.take() {
             let spent = started.elapsed().as_millis() as i64;
-            self.expected = Some((time as i64 - spent + inc as i64, side));
+            self.expected = Some((time as i64 - spent + inc as i64, side, spent, shown));
         }
     }
 
@@ -737,7 +763,7 @@ impl Engine {
             match limits.time[us] {
                 Some(t) => {
                     let started = (!limits.ponder).then_some(limits.received.unwrap());
-                    lag.on_go(us, self.pos.fullmove as u32, t, limits.inc[us], started);
+                    limits.time[us] = Some(lag.on_go(us, self.pos.fullmove as u32, t, limits.inc[us], started));
                     if let Some(theirs) = limits.time[us ^ 1] {
                         // The moves the opponent has made; a ponder position
                         // holds one of theirs that is not yet played.
@@ -1495,5 +1521,67 @@ impl Drop for Engine {
         if let Some(h) = self.coord_thread.take() {
             let _ = h.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod lag_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn ago(ms: u64) -> Option<Instant> {
+        Instant::now().checked_sub(Duration::from_millis(ms))
+    }
+
+    /// A GUI that sends `go ponder` with our clock from before our move: every
+    /// search takes 500 ms and every move costs 180 ms of lag on top.
+    #[test]
+    fn stale_ponder_clock_is_not_lag() {
+        let mut m = LagMeter::default();
+        let (spent, lag) = (500, 180);
+        let mut real = 30_000i64; // our clock when the current search starts
+        assert_eq!(m.on_go(0, 10, real as u64, 0, ago(spent)), real as u64);
+        m.on_bestmove();
+        for move_no in 11..30 {
+            // The ponder `go` shows the clock our last search started with.
+            let shown = real as u64;
+            real -= spent as i64 + lag;
+            let clock = m.on_go(0, move_no, shown, 0, None);
+            // Planned with what is left, short only by the lag (which the
+            // move overhead is for), never with the stale clock.
+            assert!(clock as i64 >= real && clock as i64 <= real + lag + 5, "{clock} vs {real}");
+            m.pending.as_mut().unwrap().3 = ago(spent); // ponderhit
+            m.on_bestmove();
+            // Every third move the reply is not the one pondered: a fresh `go`
+            // with the true clock follows the stopped ponder search.
+            if move_no % 3 == 0 {
+                m.on_go(0, move_no, 0, 0, None);
+                m.on_bestmove(); // stopped while pondering: nothing learned
+                real -= spent as i64 + lag;
+                let shown = real as u64;
+                assert_eq!(m.on_go(0, move_no, shown, 0, ago(spent)), shown);
+                m.on_bestmove();
+            }
+        }
+        assert!(m.samples.len() <= 1, "{:?}", m.samples);
+        assert_eq!(m.overhead(10), 10);
+    }
+
+    /// A GUI with current ponder clocks: lag is measured as before.
+    #[test]
+    fn current_ponder_clock_measures_lag() {
+        let mut m = LagMeter::default();
+        let (spent, lag) = (500, 180);
+        let mut real = 30_000i64;
+        m.on_go(0, 10, real as u64, 0, ago(spent));
+        m.on_bestmove();
+        for move_no in 11..30 {
+            real -= spent as i64 + lag;
+            assert_eq!(m.on_go(0, move_no, real as u64, 0, None), real as u64);
+            m.pending.as_mut().unwrap().3 = ago(spent);
+            m.on_bestmove();
+        }
+        let est = m.estimate();
+        assert!((lag as f64 - 5.0..=lag as f64 + 5.0).contains(&est), "{est}");
     }
 }

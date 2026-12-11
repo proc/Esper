@@ -256,6 +256,9 @@ impl Network {
                 bucketed,
             });
         }
+        if data.starts_with(b"version https://git-lfs") {
+            return Err("this is a Git LFS pointer, not a network: run `git lfs pull`".into());
+        }
         if data.len() < 12 {
             return Err("file too short".into());
         }

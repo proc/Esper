@@ -4,6 +4,18 @@
 fn main() {
     println!("cargo:rerun-if-changed=third_party/fathom");
     println!("cargo:rerun-if-changed=build.rs");
+    // The networks are stored in Git LFS. Without git-lfs the checkout holds a
+    // small pointer file instead, which src/nnue.rs would embed and then reject
+    // at run time with a confusing "unsupported network file version".
+    println!("cargo:rerun-if-changed=next.esprnet");
+    if let Ok(head) = std::fs::read("next.esprnet").map(|d| d[..d.len().min(64)].to_vec()) {
+        if head.starts_with(b"version https://git-lfs") {
+            panic!(
+                "next.esprnet is a Git LFS pointer, not the network. Install git-lfs, then run \
+                 `git lfs install && git lfs pull` in the repository and build again."
+            );
+        }
+    }
     // The WebAssembly build has no tablebases (see src/tb.rs), and no C compiler
     // for that target is assumed.
     if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("wasm32") {
