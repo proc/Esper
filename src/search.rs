@@ -83,6 +83,8 @@ const TM_SOFT_STOP: bool = true;
 /// of the clock (sudden death and increment games).
 const MAX_OVER_PLAN: f64 = 5.0;
 const MAX_CLOCK_SHARE: f64 = 0.15;
+/// The clock share with 5 s or less left.
+const MIN_CLOCK_SHARE: f64 = 0.05;
 /// A deeper pass is started only while less than this share of the move's
 /// budget is used. 1.0 is Stockfish's rule; 0.62 left a third of the thinking
 /// time unused at bullet and cost about 25 Elo against Stockfish there.
@@ -1663,15 +1665,26 @@ impl Searcher {
                 // Stockfish lets one move run to almost seven times its planned
                 // time, which can be a quarter of the clock. Short of time and
                 // without a move count to reach, no single move is worth that:
-                // at most five times the plan, and never more than 15% of the
-                // clock plus the increment. With a minute or more on the clock
-                // the long think is affordable, and Stockfish's limit stands.
+                // at most five times the plan, and never more than a share of
+                // the clock (5% at 5 s, rising to 15% from 30 s) plus what the
+                // increment gives back once the overhead is paid. With a minute
+                // or more on the clock the long think is affordable, and
+                // Stockfish's limit stands.
                 self.tm_relax = if TM_GUARD && limits.movestogo.is_none() && t < TM_TIGHT_MS { 0.0 } else { 1.0 };
                 if limits.movestogo.is_none() {
                     // The plan counts on 50 more increments, so with a few
                     // seconds left it can itself be a third of the clock (3.6 s
                     // of 11 s at 60+1): the clock share caps the plan as well.
-                    let share = MAX_CLOCK_SHARE * t + inc;
+                    // Counting the whole increment let every move of a long
+                    // shuffle cost more than it gives back: at 30+1 a drawn
+                    // rook ending ran each unstable search to 1.6 s with 4 s
+                    // left, paid 0.15 s of lag on top, and flagged at move 97.
+                    // With the overhead taken off the increment and a smaller
+                    // share of a smaller clock, the clock can only shrink by
+                    // that share, never run out.
+                    let clock_share = interpolate(t, 5_000.0, 30_000.0, MIN_CLOCK_SHARE, MAX_CLOCK_SHARE)
+                        .clamp(MIN_CLOCK_SHARE, MAX_CLOCK_SHARE);
+                    let share = (clock_share * t + (inc - overhead).max(0.0)).max(1.0);
                     let tight = hard.min(MAX_OVER_PLAN * soft).min(share);
                     hard = tight + self.tm_relax * (hard - tight);
                     soft = soft.min(tight + self.tm_relax * (soft - tight));
