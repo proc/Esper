@@ -82,14 +82,13 @@ const TM_SOFT_STOP: bool = true;
 /// The most one move may take, as a multiple of its planned time and as a share
 /// of the clock (sudden death and increment games).
 const MAX_OVER_PLAN: f64 = 5.0;
-const MAX_CLOCK_SHARE: f64 = 0.10;
+const MAX_CLOCK_SHARE: f64 = 0.15;
 /// A deeper pass is started only while less than this share of the move's
 /// budget is used. 1.0 is Stockfish's rule; 0.62 left a third of the thinking
 /// time unused at bullet and cost about 25 Elo against Stockfish there.
 const NEXT_PASS_ROOM: f64 = 1.0;
-/// Those limits apply in full with this much clock or less (bullet pace) and
-/// not at all from `TM_RELAXED_MS` up, where Stockfish's own limits are used;
-/// in between they are blended.
+/// Those limits apply below this much clock (bullet pace); from here up
+/// Stockfish's own limits are used.
 const TM_TIGHT_MS: f64 = 60_000.0;
 /// Without increment, the move overhead is set aside for every move up to this
 /// move number, and always for at least the next `LAG_RESERVE_MOVES` moves.
@@ -103,7 +102,6 @@ const TM_TIGHT_MS: f64 = 60_000.0;
 /// moves played instantly.
 const LAG_RESERVE_UNTIL_MOVE: f64 = 80.0;
 const LAG_RESERVE_MOVES: f64 = 50.0;
-const TM_RELAXED_MS: f64 = 180_000.0;
 /// Without increment and below this much clock, a move may cost no more than
 /// the opponent's moves do, plus a share of the time lead: one move in
 /// `RACE_LEAD_MOVES` of it. A faster opponent (one with less lag, say) otherwise
@@ -117,8 +115,10 @@ const RACE_MIN_SHARE: f64 = 150.0;
 /// Apply those limits at all. Off: Stockfish's own limits at every clock. The
 /// long thinks they allow come when the score is falling or the best move keeps
 /// changing, and capping them cost about 9 Elo at 5s+0.05s (676 games, together
-/// with a 25 ms instead of 10 ms move overhead).
-const TM_GUARD: bool = false;
+/// with a 25 ms instead of 10 ms move overhead). On lichess, though, Stockfish's
+/// limits let a 60+1 game spend 14 s of a 32 s clock on a recapture (two ways
+/// to take, best move flipping between them) and lose on time.
+const TM_GUARD: bool = true;
 /// Stockfish's time allocation and stopping rule (with a fixed clock reserve)
 /// instead of the snappy scheme.
 const SF_TIME_MANAGEMENT: bool = true;
@@ -1663,17 +1663,18 @@ impl Searcher {
                 // Stockfish lets one move run to almost seven times its planned
                 // time, which can be a quarter of the clock. Short of time and
                 // without a move count to reach, no single move is worth that:
-                // at most five times the plan, and never more than 10% of the
-                // clock plus the increment. With plenty of clock the long think
-                // is affordable, so the limit eases back to Stockfish's.
-                self.tm_relax = if TM_GUARD && limits.movestogo.is_none() {
-                    ((t - TM_TIGHT_MS) / (TM_RELAXED_MS - TM_TIGHT_MS)).clamp(0.0, 1.0)
-                } else {
-                    1.0
-                };
+                // at most five times the plan, and never more than 15% of the
+                // clock plus the increment. With a minute or more on the clock
+                // the long think is affordable, and Stockfish's limit stands.
+                self.tm_relax = if TM_GUARD && limits.movestogo.is_none() && t < TM_TIGHT_MS { 0.0 } else { 1.0 };
                 if limits.movestogo.is_none() {
-                    let tight = hard.min(MAX_OVER_PLAN * soft).min((MAX_CLOCK_SHARE * t + inc).max(soft));
+                    // The plan counts on 50 more increments, so with a few
+                    // seconds left it can itself be a third of the clock (3.6 s
+                    // of 11 s at 60+1): the clock share caps the plan as well.
+                    let share = MAX_CLOCK_SHARE * t + inc;
+                    let tight = hard.min(MAX_OVER_PLAN * soft).min(share);
                     hard = tight + self.tm_relax * (hard - tight);
+                    soft = soft.min(tight + self.tm_relax * (soft - tight));
                 }
                 // Stockfish lets one move use up to 81% of the clock. Low on time
                 // that leaves a few hundred milliseconds, which network lag can
