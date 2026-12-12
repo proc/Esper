@@ -354,7 +354,7 @@ esper -t 4 bench
 | `BookBestMove` | false | Always play the most heavily weighted book move instead of choosing at random by weight |
 | `BookMinWeight` | 10 | Never draw a book move weighing less than this percentage of the position's heaviest one |
 | `BookDepth` | 0 | Last move number taken from the book; 0 means no limit |
-| `BookCheck` | true | Check each book move with a short search first, and think normally instead when the search finds a move at least 50 centipawns better |
+| `BookCheck` | false | Check each book move with a short search first, and think normally instead when the search finds a move at least 50 centipawns better |
 | `UCI_LimitStrength` | false | Play at the rating set by `UCI_Elo` instead of full strength |
 | `UCI_Elo` | 1500 | Rating to play at when `UCI_LimitStrength` is on, from 400 to 2800 |
 | `Clear Hash` | | Clears the hash table and the history tables |
@@ -478,12 +478,12 @@ safeguard: under a second on the clock it never plans to use more than half of i
 ### Opening book
 
 The book is off by default; `setoption name OwnBook value true` turns it on.
-While the position is in the book, `go` answers with a book move (and a book
-reply as the ponder move) after a short check instead of a full search. The
-check (`BookCheck`) searches the position briefly, and if the search prefers
-another move by 50 centipawns or more the book move is dropped and the engine
-thinks as usual. `go infinite`, `go ponder`
-and `go searchmoves` always search. Moves are drawn at random in proportion to
+While the position is in the book, `go` answers at once with a book move (and a
+book reply as the ponder move) instead of searching. With `BookCheck` on, the
+position is searched briefly first, and if the search prefers another move by
+50 centipawns or more the book move is dropped and the engine thinks as usual.
+`go ponder` on a book position waits without searching and answers from the
+book on `ponderhit`. `go infinite` and `go searchmoves` always search. Moves are drawn at random in proportion to
 their weights unless `BookBestMove` is set, leaving out moves that weigh less
 than `BookMinWeight` percent of the heaviest one, so rare sidelines in the
 source games are not played.

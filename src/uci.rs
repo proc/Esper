@@ -281,6 +281,9 @@ pub struct Engine {
     book_depth: u32,
     /// Check each book move with a short search before playing it.
     book_check: bool,
+    /// The limits of a `go ponder` on a book position: nothing is searched
+    /// then, and `ponderhit` answers from the book.
+    ponder_book: Option<Limits>,
     cancel: Arc<AtomicBool>,
     /// The `Ponder` option (time management plans a little more when it is on).
     ponder_opt: bool,
@@ -571,7 +574,8 @@ impl Engine {
             book_best: false,
             book_min_weight: 10,
             book_depth: 0,
-            book_check: true,
+            book_check: false,
+            ponder_book: None,
             cancel: Arc::new(AtomicBool::new(false)),
             ponder_opt: false,
             limit_strength: false,
@@ -731,6 +735,21 @@ impl Engine {
                 );
             }
         }
+        self.go_limits(limits, false);
+    }
+
+    /// Start the search for `limits`, or answer from the book. `hit` marks the
+    /// `ponderhit` on a book position: the clock in `limits` is the one that
+    /// `go ponder` gave.
+    fn go_limits(&mut self, mut limits: Limits, hit: bool) {
+        self.ponder_book = None;
+        if self.own_book && limits.ponder && limits.searchmoves.is_empty() && self.book_move().is_some() {
+            // Pondering a book position: wait, and play from the book on `ponderhit`.
+            self.stop();
+            limits.ponder = false;
+            self.ponder_book = Some(limits);
+            return;
+        }
         let mut book = None;
         if self.own_book && !limits.ponder && !limits.infinite && limits.searchmoves.is_empty() {
             if let Some(m) = self.book_move() {
@@ -747,7 +766,11 @@ impl Engine {
                     }
                     if let Some(t) = limits.time[self.pos.stm] {
                         let mut lag = self.lag.lock().unwrap();
-                        lag.on_go(self.pos.stm, self.pos.fullmove as u32, t, limits.inc[self.pos.stm], limits.received);
+                        let started = if hit { None } else { limits.received };
+                        lag.on_go(self.pos.stm, self.pos.fullmove as u32, t, limits.inc[self.pos.stm], started);
+                        if hit {
+                            lag.on_ponderhit();
+                        }
                         lag.on_bestmove();
                     }
                     return;
@@ -762,14 +785,17 @@ impl Engine {
             let mut lag = self.lag.lock().unwrap();
             match limits.time[us] {
                 Some(t) => {
-                    let started = (!limits.ponder).then_some(limits.received.unwrap());
+                    let started = (!limits.ponder && !hit).then_some(limits.received.unwrap());
                     limits.time[us] = Some(lag.on_go(us, self.pos.fullmove as u32, t, limits.inc[us], started));
+                    if hit {
+                        lag.on_ponderhit();
+                    }
                     if let Some(theirs) = limits.time[us ^ 1] {
                         // The moves the opponent has made; a ponder position
                         // holds one of theirs that is not yet played.
                         let full = self.pos.fullmove as u32;
                         let made = if us == WHITE { full.saturating_sub(1) } else { full };
-                        lag.on_opp_clock(made.saturating_sub(limits.ponder as u32), theirs, limits.inc[us ^ 1]);
+                        lag.on_opp_clock(made.saturating_sub((limits.ponder || hit) as u32), theirs, limits.inc[us ^ 1]);
                     }
                     limits.opp_pace = lag.opp_pace();
                 }
@@ -1406,7 +1432,7 @@ impl Engine {
                 println!("option name BookFile type string default {}", book::EMBEDDED_NAME);
                 println!("option name BookBestMove type check default false");
                 println!("option name BookMinWeight type spin default 10 min 0 max 100");
-                println!("option name BookCheck type check default true");
+                println!("option name BookCheck type check default false");
                 println!("option name BookDepth type spin default 0 min 0 max 1000");
                 println!("option name UCI_LimitStrength type check default false");
                 println!(
@@ -1423,14 +1449,29 @@ impl Engine {
             "isready" => println!("readyok"),
             "ucinewgame" => self.uci_new_game(),
             "position" => {
+                self.ponder_book = None;
                 self.stop();
                 self.set_position(args);
             }
             "go" => self.go(args),
-            "stop" => self.stop(),
+            "stop" => {
+                if self.ponder_book.take().is_some() {
+                    // Stopped while waiting on a book position: a move is still owed.
+                    match self.book_move() {
+                        Some(m) => println!("bestmove {}", self.pos.move_to_uci(m)),
+                        None => println!("bestmove 0000"),
+                    }
+                } else {
+                    self.stop();
+                }
+            }
             "ponderhit" => {
-                self.lag.lock().unwrap().on_ponderhit();
-                self.shared.pondering.0.store(false, Relaxed)
+                if let Some(limits) = self.ponder_book.take() {
+                    self.go_limits(Limits { received: Some(Instant::now()), ..limits }, true);
+                } else {
+                    self.lag.lock().unwrap().on_ponderhit();
+                    self.shared.pondering.0.store(false, Relaxed)
+                }
             }
             "setoption" => self.set_option(args),
             "quit" => {
