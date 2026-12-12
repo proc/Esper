@@ -617,6 +617,19 @@ games against that opponent count first. The engine plays from these before
 its book, drawing among a position's moves by weight (see `PrepFile` and
 `UCI_Opponent`). Run it again whenever there are new games.
 
+`tools/prepfor.py` does the same for one opponent from that opponent's own
+games against anyone, which are far more than the engine's games against it:
+
+```bash
+python3 tools/prepfor.py coda_bot abcd_engine
+```
+
+It downloads each account's recent games, weighs the book's moves by how the
+players facing it fared (only those rated 2800 and up), and writes
+`prep/NAME.bin`, keeping the general repertoire's weights where the opponent's
+games say nothing. It replaces the file `repertoire.py` wrote for that
+opponent, so run it after `repertoire.py`.
+
 #### Preparing for an opponent
 
 `prepare opponent NAME as white|black` prepares the way a player does for a
