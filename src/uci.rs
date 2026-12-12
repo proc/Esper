@@ -210,12 +210,34 @@ struct SearchTask {
     exp_write: bool,
     silent: bool,
     shared: Arc<Shared>,
-    /// A book move (and its book reply) to play if a short search does not refute it.
-    book: Option<(Move, Option<Move>)>,
+    /// A book move (and its book reply) to play if a short search does not refute it,
+    /// and its telemetry line ("" with `Telemetry` off).
+    book: Option<(Move, Option<Move>, String)>,
     /// Set by `stop`: skip what is left of the book check.
     cancel: Arc<AtomicBool>,
     /// Play below full strength (`UCI_LimitStrength`).
     strength: Option<Strength>,
+}
+
+/// Where a book move came from, for telemetry: "prep" (the engine's own
+/// preparation), "sharp" (the decisive-openings overlay of the embedded book)
+/// or "book", and the book's name as a player would know it.
+struct BookFrom {
+    source: &'static str,
+    name: String,
+}
+
+impl BookFrom {
+    fn new(source: &'static str, name: &str) -> BookFrom {
+        let name = if name == book::EMBEDDED_NAME {
+            "Esper book".to_string()
+        } else {
+            // A file: its name, without the folders or the extension.
+            let file = name.rsplit(['/', '\\']).next().unwrap_or(name);
+            file.strip_suffix(".bin").unwrap_or(file).to_string()
+        };
+        BookFrom { source, name }
+    }
 }
 
 /// A book move is dropped when a short search scores it this much (centipawns)
@@ -410,7 +432,7 @@ impl Engine {
                         // A book move is played only if a short search finds nothing
                         // clearly better: books built from game statistics hold blunders.
                         let mut book_played = false;
-                        if let Some((bm, bp)) = book {
+                        if let Some((bm, bp, telem)) = book {
                             let ms = book_check_ms(&limits, pos.stm);
                             let mut probe = Limits { movetime: Some(ms), ..Limits::default() };
                             let (best, ..) =
@@ -433,6 +455,9 @@ impl Engine {
                                 }
                             }
                             if keep {
+                                if !telem.is_empty() {
+                                    println!("{telem}");
+                                }
                                 println!("info string book move {}", to_san(&pos, bm));
                                 match bp {
                                     Some(p) => println!("bestmove {} ponder {}", pos.move_to_uci(bm), pos.move_to_uci(p)),
@@ -798,13 +823,17 @@ impl Engine {
         }
         let mut book = None;
         if self.own_book && !limits.ponder && !limits.infinite && limits.searchmoves.is_empty() {
-            if let Some(m) = self.book_move() {
+            if let Some((m, from)) = self.book_pick() {
+                let telem = self.book_telemetry(m, &from);
                 let next = self.pos.make(m);
                 let seen = |key: u64| key == next.key || self.keys.contains(&key);
                 let ponder = self.book.as_ref().and_then(|b| b.probe(&next, true, 0, |p| !seen(next.make(p).key)));
                 if self.book_check {
-                    book = Some((m, ponder));
+                    book = Some((m, ponder, telem));
                 } else {
+                    if !telem.is_empty() {
+                        println!("{telem}");
+                    }
                     println!("info string book move {}", to_san(&self.pos, m));
                     match ponder {
                         Some(p) => println!("bestmove {} ponder {}", self.pos.move_to_uci(m), self.pos.move_to_uci(p)),
@@ -895,6 +924,32 @@ impl Engine {
     }
 
     fn book_move(&mut self) -> Option<Move> {
+        self.book_pick().map(|(m, _)| m)
+    }
+
+    /// The `info string esper telemetry` line for a move played from a book,
+    /// or "" with `Telemetry` off: kind "book", the move (UCI), where it came
+    /// from ("prep", "sharp" or "book") and that book's name.
+    fn book_telemetry(&self, m: Move, from: &BookFrom) -> String {
+        if !self.shared.telemetry.0.load(Relaxed) {
+            return String::new();
+        }
+        let name: String = from.name.chars().flat_map(|c| match c {
+            '"' => vec!['\\', '"'],
+            '\\' => vec!['\\', '\\'],
+            c if (c as u32) < 0x20 => vec![' '],
+            c => vec![c],
+        }).collect();
+        format!(
+            "info string esper telemetry {{\"v\":3,\"kind\":\"book\",\"move\":\"{}\",\"source\":\"{}\",\"book\":\"{}\"}}",
+            self.pos.move_to_uci(m),
+            from.source,
+            name
+        )
+    }
+
+    /// The book move for the current position and the book it came from.
+    fn book_pick(&mut self) -> Option<(Move, BookFrom)> {
         // The book is for standard chess only.
         if chess960() {
             return None;
@@ -910,9 +965,11 @@ impl Engine {
         // The engine's own preparation first: inside the book it chooses among
         // the book's moves, and its lines run on past the book, so `BookDepth`
         // does not cut them. Only its move to play counts, never a candidate.
-        if let Some(m) = self.prep.as_ref().and_then(|b| b.moves(pos).into_iter().find(|m| m.weight > 0)) {
-            if fresh(m.mv) {
-                return Some(m.mv);
+        if let Some(b) = &self.prep {
+            if let Some(m) = b.moves(pos).into_iter().find(|m| m.weight > 0) {
+                if fresh(m.mv) {
+                    return Some((m.mv, BookFrom::new("prep", &b.name)));
+                }
             }
         }
         if !booked {
@@ -921,10 +978,11 @@ impl Engine {
         // The overlay belongs to the embedded book: its moves are that book's moves.
         if self.book_sharp && self.book_file == book::EMBEDDED_NAME {
             if let Some(m) = self.sharp.as_ref().and_then(|b| b.probe(pos, self.book_best, self.book_min_weight, fresh)) {
-                return Some(m);
+                return Some((m, BookFrom::new("sharp", book::EMBEDDED_NAME)));
             }
         }
-        self.book.as_ref()?.probe(pos, self.book_best, self.book_min_weight, fresh)
+        let b = self.book.as_ref()?;
+        b.probe(pos, self.book_best, self.book_min_weight, fresh).map(|m| (m, BookFrom::new("book", &b.name)))
     }
 
     /// The moves the book may play in `pos` with their weights: the overlay's
@@ -1262,7 +1320,7 @@ impl Engine {
         limits: Limits,
         silent: bool,
         overhead: u64,
-        book: Option<(Move, Option<Move>)>,
+        book: Option<(Move, Option<Move>, String)>,
     ) {
         self.stop();
         self.cancel.store(false, Relaxed);
@@ -1887,8 +1945,14 @@ impl Engine {
             "stop" => {
                 if self.ponder_book.take().is_some() {
                     // Stopped while waiting on a book position: a move is still owed.
-                    match self.book_move() {
-                        Some(m) => println!("bestmove {}", self.pos.move_to_uci(m)),
+                    match self.book_pick() {
+                        Some((m, from)) => {
+                            let telem = self.book_telemetry(m, &from);
+                            if !telem.is_empty() {
+                                println!("{telem}");
+                            }
+                            println!("bestmove {}", self.pos.move_to_uci(m))
+                        }
                         None => println!("bestmove 0000"),
                     }
                 } else {
