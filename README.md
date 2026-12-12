@@ -387,6 +387,7 @@ These are typed at the engine prompt (or given on the command line).
 | `epd <file> [ms]` | The same for any EPD file with `bm` or `am` operations |
 | `book` | Lists the book moves for the current position with their weights |
 | `prepare [ms N] [budget S] [width K] [margin CP] [err CP] [contempt CP] [plies P]` | Works out how to play the lines from the current position, favouring winning chances over forced draws, and stores them in `PrepFile` |
+| `prepare opponent NAME as white\|black [beyond N] ...` | The same against one opponent, whose moves come from `prep/NAME.scout` (see `tools/scout.py`); the result is `prep/NAME.bin` |
 | `tbprobe` | Shows the tablebase WDL and root DTZ result for the current position |
 | `datagen out=FILE [games=N] [nodes=N] [threads=N] [seed=N] [format=text\|plain] [pgn=FILE] [score=search\|pgn] [skip=N] [min-elo=N] [analysed=keep\|skip]` | Plays self-play games and appends training positions to FILE (see Training your own network) |
 | `selftest [games]` | Plays random games and checks incremental NNUE updates against full refreshes |
@@ -580,6 +581,47 @@ each colour is set to play.
 
 With `OwnBook` on, a prepared position is played from the preparation before
 the overlay and the book are consulted.
+
+#### Preparing for an opponent
+
+`prepare opponent NAME as white|black` prepares the way a player does for a
+known opponent: from that opponent's own games. `tools/scout.py` downloads a
+Lichess account's recent games and writes what it played to `prep/NAME.scout`:
+
+```bash
+python3 tools/scout.py coda_bot --prepare --budget 1800
+```
+
+With `--prepare` it then runs the command for both colours. In the opponent's
+positions the tree follows the moves their games show, each as often as they
+played it, and no longer the book or a search; a move seen in only a few games
+counts for less. Where their games end the position is searched, and its score
+is what the line leading there is worth (`beyond N` lets the tree run N of
+their positions further). Our own moves are the book's while the book lasts
+and searched ones after it, and every one of them is looked at, the book's
+main moves first. A move of theirs the tree does not get to is worth what
+their games with it brought: a win 400, a draw what a dead draw costs. So the
+line chosen is the one with the best prospects against what this opponent
+actually plays, not against the best replies.
+
+Where the opponent has to think, the command first runs a quick search from
+an empty hash table (`quick N` nodes, a million by default; 0 turns it off) to
+stand in for theirs, and then the long one. The quick search's move is taken to
+be what they play, with weight `trap` (percent, 60 by default), and the tree
+follows it. A position where that move is 30 centipawns or more worse than the
+best one is reported as a `TRAP`, and lines leading to traps are worth more.
+Traps are rare: in the main lines of the book a million-node search and a
+five-second one choose the same move or one within 15 centipawns nearly every
+time, so most of what preparation finds is a line that is merely comfortable.
+
+The result goes to `prep/NAME.bin`, which holds a move to play only for the
+side that prepared. When the client names the opponent through `UCI_Opponent`
+(the last word, lower case) and `prep/NAME.bin` exists in the working directory
+or beside the executable, that file is the preparation for the game in place of
+`PrepFile`. Engines that play a fixed book repeat themselves (the usual move
+in 95 to 99% of the positions one of them met five times or more), which is
+what makes this worth doing; one that varies its openings gives little to aim
+at, and one that changes its book makes the file stale.
 
 Any Polyglot book can be used instead through `BookFile`. Books are looked up in
 place (a binary search over the raw entries), so the embedded one costs no

@@ -271,6 +271,8 @@ pub struct Engine {
     /// which is all that lichess-bot sends); 0 when unknown.
     own_rating: i32,
     opp_rating: i32,
+    /// The opponent's name from `UCI_Opponent`, lower case; empty if unknown.
+    opp_name: String,
     /// Derive contempt from `rating_adv` (`Rating Contempt`).
     rating_contempt: bool,
     exp: Arc<Mutex<Experience>>,
@@ -339,6 +341,12 @@ fn load_named_network(embedded: Option<Result<Network, String>>, name: &str) -> 
         }
     }
     Err(format!("network file {name} not found; put it next to the executable or in the working directory"))
+}
+
+/// An opponent's name as a file name: lower case, nothing but letters, digits, `-` and `_`.
+fn prep_name(name: &str) -> Option<String> {
+    let n = name.to_ascii_lowercase();
+    (!n.is_empty() && n != "none" && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')).then_some(n)
 }
 
 /// The file `name` in the working directory or beside the executable.
@@ -595,6 +603,7 @@ impl Engine {
             rating_adv: 0,
             own_rating: 0,
             opp_rating: 0,
+            opp_name: String::new(),
             rating_contempt: true,
             exp: Arc::new(Mutex::new(Experience::empty())),
             exp_file: "esper.exp".to_string(),
@@ -873,7 +882,8 @@ impl Engine {
         }
         self.prep_loaded = true;
         self.prep = None;
-        if let Some(path) = find_file(&self.prep_file) {
+        let against = prep_name(&self.opp_name).and_then(|n| find_file(&format!("prep/{n}.bin")));
+        if let Some(path) = against.or_else(|| find_file(&self.prep_file)) {
             match Book::load(&path) {
                 Ok(b) => {
                     println!("info string preparation {} loaded: {} entries", b.name, b.len());
@@ -953,7 +963,10 @@ impl Engine {
     /// continues where the last one stopped.
     fn prepare(&mut self, args: &[&str]) {
         let (mut ms, mut budget, mut width, mut plies) = (10_000u64, 600u64, 4usize, 16usize);
-        let mut model = prep::Model { margin: 30, err: 40, contempt: 30 };
+        let mut model = prep::Model { margin: 30, err: 40, contempt: 30, us: None, trap: 0.6 };
+        let (mut opponent, mut beyond, mut plies_set) = (None::<String>, 0usize, false);
+        let mut quick_nodes = 1_000_000u64;
+        let mut side = self.pos.stm;
         for pair in args.chunks(2) {
             let v = pair.get(1).copied().unwrap_or("");
             match pair[0] {
@@ -963,14 +976,47 @@ impl Engine {
                 "margin" => model.margin = v.parse().unwrap_or(model.margin).max(0),
                 "err" => model.err = v.parse().unwrap_or(model.err).max(1),
                 "contempt" => model.contempt = v.parse().unwrap_or(model.contempt),
-                "plies" => plies = v.parse().unwrap_or(plies),
+                "plies" => {
+                    plies = v.parse().unwrap_or(plies);
+                    plies_set = true;
+                }
+                "opponent" => opponent = prep_name(v),
+                "as" => side = if v.eq_ignore_ascii_case("black") { BLACK } else { WHITE },
+                "beyond" => beyond = v.parse().unwrap_or(beyond),
+                "quick" => quick_nodes = v.parse().unwrap_or(quick_nodes),
+                "trap" => model.trap = v.parse::<f64>().unwrap_or(60.0).clamp(0.0, 100.0) / 100.0,
                 other => {
                     println!("info string prepare: unknown argument {other}");
                     return;
                 }
             }
         }
-        let path = find_file(&self.prep_file).unwrap_or_else(|| self.prep_file.clone());
+        // Against one opponent: their moves come from `prep/NAME.scout` (written
+        // by tools/scout.py from their games) and the result goes beside it.
+        let mut scout = None;
+        let mut path = find_file(&self.prep_file).unwrap_or_else(|| self.prep_file.clone());
+        if args.contains(&"opponent") {
+            let Some(name) = &opponent else {
+                println!("info string prepare: an opponent's name is letters, digits, - and _");
+                return;
+            };
+            let Some(found) = find_file(&format!("prep/{name}.scout")) else {
+                println!("info string prepare: no prep/{name}.scout; tools/scout.py writes it");
+                return;
+            };
+            match Book::load(&found) {
+                Ok(b) => scout = Some(b),
+                Err(e) => {
+                    println!("info string prepare: {e}");
+                    return;
+                }
+            }
+            path = format!("{}.bin", found.strip_suffix(".scout").unwrap_or(&found));
+            model.us = Some(side);
+            if !plies_set {
+                plies = 60;
+            }
+        }
         let mut file = match Prep::load(&path) {
             Ok(p) => p,
             Err(e) => {
@@ -997,16 +1043,20 @@ impl Engine {
             let choice = prep::choose(tree, &root.0, &model);
             for (&key, node) in tree {
                 if let Some(first) = node.lines.first() {
-                    file.set(key, node, choice.get(&key).copied().unwrap_or(first.0));
+                    let ours = model.us.map_or(true, |us| us == node.stm);
+                    file.set(key, node, ours.then(|| choice.get(&key).copied().unwrap_or(first.0)));
                 }
             }
             file.save(&path)
         };
-        let mut frontier: Vec<(f64, Vec<Move>)> = vec![(1.0, Vec::new())];
+        // A line, how likely it is, and how many of the opponent's positions on
+        // it lie past what their games show.
+        let mut frontier: Vec<(f64, Vec<Move>, usize)> = vec![(1.0, Vec::new(), 0)];
         let (mut searched, mut reused, mut booked, mut deepest, mut out_of_time) = (0u32, 0u32, 0u32, 0usize, false);
+        let mut traps = 0u32;
         while !frontier.is_empty() {
             let at = (0..frontier.len()).max_by(|&a, &b| frontier[a].0.total_cmp(&frontier[b].0)).unwrap();
-            let (prob, line) = frontier.swap_remove(at);
+            let (prob, line, mut extra) = frontier.swap_remove(at);
             let (mut pos, mut keys) = (root.0, root.1.clone());
             let mut san = Vec::new();
             for &m in &line {
@@ -1021,13 +1071,29 @@ impl Engine {
             if tree.contains_key(&key) || legal_moves(&pos).is_empty() {
                 continue;
             }
-            let in_book = self.book_candidates(&pos, false);
-            let node = if !in_book.is_empty() {
+            // The opponent's position: what they played there, if their games
+            // show it; otherwise it is searched, in the book or not, since what
+            // they do there is no longer known and the score of the position is
+            // what the line leading to it is worth.
+            let theirs = scout.is_some() && pos.stm != side;
+            let known: Vec<book::BookMove> = if theirs { scout.as_ref().unwrap().moves(&pos) } else { Vec::new() };
+            let in_book = if theirs { Vec::new() } else { self.book_candidates(&pos, false) };
+            let node = if !known.is_empty() {
                 booked += 1;
-                prep::Node { lines: in_book.iter().map(|&(m, w)| (m, None, w)).collect(), ms: 0 }
-            } else if let Some(stored) = file.get(&pos, ms) {
+                prep::Node {
+                    lines: known.iter().map(|m| (m.mv, None, m.weight as f64)).collect(),
+                    ms: 0,
+                    stm: pos.stm,
+                    seen: known.iter().map(|m| (m.learn & 1023, m.learn >> 10 & 1023, m.learn >> 20 & 1023)).collect(),
+                    predicted: None,
+                }
+            } else if !in_book.is_empty() {
+                booked += 1;
+                prep::Node { lines: in_book.iter().map(|&(m, w)| (m, None, w)).collect(), ms: 0, stm: pos.stm, seen: Vec::new(), predicted: None }
+            } else if let Some((stored, quick)) = file.get(&pos, ms).filter(|s| s.1.is_some() || !theirs || quick_nodes == 0) {
                 reused += 1;
-                prep::Node::searched(&stored, model.margin, ms)
+                extra += theirs as usize;
+                prep::Node::searched(&stored, model.margin, ms, pos.stm, quick)
             } else {
                 if start.elapsed().as_secs() >= budget {
                     out_of_time = true;
@@ -1035,10 +1101,21 @@ impl Engine {
                 }
                 self.pos = pos;
                 self.keys = keys;
+                let cp = |s: i32| s * 100 / search::NORMALIZE_PAWN;
+                // Where the opponent must think: what a quick search plays,
+                // from an empty hash table, before the long one fills it.
+                let mut quick = None;
+                if theirs && quick_nodes > 0 {
+                    self.new_game();
+                    self.multipv = 1;
+                    self.start_search(Limits { nodes: Some(quick_nodes), ..Limits::default() }, true);
+                    self.wait();
+                    quick = Some(self.pool.as_ref().unwrap().main.best_move).filter(|m| !m.is_none());
+                    self.multipv = width;
+                }
                 self.start_search(Limits { movetime: Some(ms), ..Limits::default() }, true);
                 self.wait();
                 let main = &self.pool.as_ref().unwrap().main;
-                let cp = |s: i32| s * 100 / search::NORMALIZE_PAWN;
                 let mut lines: Vec<(Move, i32)> = main.root_lines.iter().map(|&(m, s, _)| (m, cp(s))).collect();
                 if lines.is_empty() && !main.best_move.is_none() {
                     lines.push((main.best_move, cp(main.best_score)));
@@ -1046,19 +1123,48 @@ impl Engine {
                 if lines.is_empty() {
                     continue;
                 }
+                // The quick move's true worth, if the long search did not rate it.
+                if let Some(q) = quick.filter(|q| !lines.iter().any(|l| l.0 == *q)) {
+                    self.multipv = 1;
+                    self.start_search(Limits { movetime: Some(ms / 2), searchmoves: vec![q], ..Limits::default() }, true);
+                    self.wait();
+                    self.multipv = width;
+                    let main = &self.pool.as_ref().unwrap().main;
+                    if main.best_move == q {
+                        lines.push((q, cp(main.best_score)));
+                    } else {
+                        quick = None;
+                    }
+                }
                 lines.sort_by_key(|l| -l.1);
                 searched += 1;
+                let slip = quick.and_then(|q| lines.iter().find(|l| l.0 == q)).map_or(0, |l| lines[0].1 - l.1);
+                if slip >= 30 {
+                    traps += 1;
+                }
                 let shown: Vec<String> = lines.iter().map(|&(m, s)| format!("{} {:+.2}", to_san(&pos, m), s as f64 / 100.0)).collect();
                 println!(
                     "info string prepare {searched} ({} s): {} -> {}",
                     start.elapsed().as_secs(),
                     if san.is_empty() { "start".to_string() } else { san.join(" ") },
-                    shown.join(", ")
+                    shown.join(", ") + &quick.map_or(String::new(), |q| format!(" | quick {}{}", to_san(&pos, q), if slip >= 30 { " TRAP" } else { "" }))
                 );
-                prep::Node::searched(&lines, model.margin, ms)
+                extra += theirs as usize;
+                prep::Node::searched(&lines, model.margin, ms, pos.stm, quick)
             };
+            let scouted = !node.seen.is_empty();
             let fresh = node.ms > 0 && file.get(&pos, ms).is_none();
-            let children: Vec<(Move, f64)> = node.lines.iter().filter(|l| l.2 > 0.0).map(|l| (l.0, l.2)).collect();
+            let mut children: Vec<(Move, f64)> = node.lines.iter().filter(|l| l.2 > 0.0).map(|l| (l.0, l.2)).collect();
+            // Where the opponent had to think, the quick search's move is the
+            // one to follow, sound or not.
+            if let Some(q) = node.predicted.filter(|_| theirs) {
+                let sum: f64 = children.iter().map(|c| c.1).sum();
+                children.iter_mut().for_each(|c| c.1 *= (1.0 - model.trap) / sum.max(f64::MIN_POSITIVE));
+                match children.iter_mut().find(|c| c.0 == q) {
+                    Some(c) => c.1 += model.trap,
+                    None => children.push((q, model.trap)),
+                }
+            }
             tree.insert(key, node);
             if fresh {
                 if let Err(e) = store(&tree, &mut file) {
@@ -1067,14 +1173,26 @@ impl Engine {
                 }
             }
             deepest = deepest.max(line.len() + 1);
-            if line.len() + 1 >= plies {
+            if line.len() + 1 >= plies || extra > beyond {
                 continue;
             }
             let total: f64 = children.iter().map(|c| c.1).sum();
+            let top = children.iter().map(|c| c.1).fold(0.0, f64::max);
             for &(m, w) in &children {
                 let mut next = line.clone();
                 next.push(m);
-                frontier.push((prob * w / total, next));
+                // Against an opponent our own move is ours to choose, so every
+                // candidate is worth a look, the book's main ones first.
+                // Their moves count for less the fewer games show them: one
+                // game is thin evidence of what they will do next time.
+                let p = if scout.is_some() && pos.stm == side {
+                    prob * (w / top).sqrt()
+                } else if scouted {
+                    prob * w / total * total / (total + 1.0)
+                } else {
+                    prob * w / total
+                };
+                frontier.push((p, next, extra));
             }
         }
         if let Err(e) = store(&tree, &mut file) {
@@ -1082,10 +1200,10 @@ impl Engine {
         }
         // The line each side is now set to play, the other side answering with its likeliest move.
         let choice = prep::choose(&tree, &root.0, &model);
-        for side in [WHITE, BLACK] {
+        for side in [WHITE, BLACK].into_iter().filter(|&s| model.us.map_or(true, |us| us == s)) {
             let (mut pos, mut out) = (root.0, Vec::new());
             while let Some(node) = tree.get(&book::hash(&pos)) {
-                let likeliest = node.lines.iter().max_by(|a, b| a.2.total_cmp(&b.2)).map(|l| l.0);
+                let likeliest = node.predicted.or(node.lines.iter().max_by(|a, b| a.2.total_cmp(&b.2)).map(|l| l.0));
                 let pick = if pos.stm == side { choice.get(&book::hash(&pos)).copied() } else { likeliest };
                 let Some(m) = pick else { break };
                 out.push(to_san(&pos, m));
@@ -1100,7 +1218,7 @@ impl Engine {
         self.multipv = saved_multipv;
         self.prep_loaded = false;
         println!(
-            "info string prepare: {} after {} s: {searched} positions searched, {reused} taken from the file, {booked} in the book, {deepest} plies deep; {path} holds {} positions",
+            "info string prepare: {} after {} s: {searched} positions searched ({traps} traps), {reused} taken from the file, {booked} in the book, {deepest} plies deep; {path} holds {} positions",
             if out_of_time { "out of time" } else { "tree complete" },
             start.elapsed().as_secs(),
             file.positions()
@@ -1254,7 +1372,16 @@ impl Engine {
             }
             "rating" => self.own_rating = value.trim().parse().unwrap_or(0),
             // "<title> <rating> <computer|human> <name>", each possibly `none`.
-            "uci_opponent" => self.opp_rating = value.split_whitespace().nth(1).and_then(|r| r.parse().ok()).unwrap_or(0),
+            "uci_opponent" => {
+                let mut parts = value.split_whitespace();
+                self.opp_rating = parts.nth(1).and_then(|r| r.parse().ok()).unwrap_or(0);
+                let name = parts.nth(1).unwrap_or("").to_ascii_lowercase();
+                // Preparation against this opponent takes the place of `PrepFile`.
+                if name != self.opp_name {
+                    self.opp_name = name;
+                    self.prep_loaded = false;
+                }
+            }
             "uci_ratingadv" => self.rating_adv = value.trim().parse().unwrap_or(0),
             "rating contempt" => self.rating_contempt = value.trim().eq_ignore_ascii_case("true"),
             "dynamic contempt" => self.dynamic_contempt = value.trim().eq_ignore_ascii_case("true"),

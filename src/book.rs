@@ -65,6 +65,8 @@ pub struct Book {
 pub struct BookMove {
     pub mv: Move,
     pub weight: u16,
+    /// The entry's `learn` field, whatever its writer keeps there.
+    pub learn: u32,
 }
 
 impl Book {
@@ -117,10 +119,11 @@ impl Book {
             let e = &self.data[16 * i..16 * i + 16];
             let raw = u16::from_be_bytes([e[8], e[9]]);
             let weight = u16::from_be_bytes([e[10], e[11]]);
+            let learn = u32::from_be_bytes(e[12..16].try_into().unwrap());
             i += 1;
             if let Some(mv) = decode(pos, raw, &legal) {
                 if !out.iter().any(|b| b.mv == mv) {
-                    out.push(BookMove { mv, weight });
+                    out.push(BookMove { mv, weight, learn });
                 }
             }
         }
