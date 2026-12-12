@@ -316,6 +316,9 @@ pub struct Engine {
     book_check: bool,
     /// Look a position up in the decisive-openings overlay before the book (`BookSharp`).
     book_sharp: bool,
+    /// The overlay's own choices are only played against an opponent rated at
+    /// least this much below us (`BookSharpAdv`; 0 plays them against anyone).
+    book_sharp_adv: i32,
     sharp: Option<Book>,
     /// The engine's own preparation (`PrepFile`, written by `prepare`): looked
     /// up before the overlay and the book. Loaded on first use.
@@ -642,6 +645,7 @@ impl Engine {
             book_depth: 0,
             book_check: false,
             book_sharp: true,
+            book_sharp_adv: 100,
             sharp: Book::sharp(),
             prep_file: "esper-prep.bin".to_string(),
             prep: None,
@@ -976,8 +980,18 @@ impl Engine {
             return None;
         }
         // The overlay belongs to the embedded book: its moves are that book's moves.
+        // Its moves trade draws for decisive games, which pays against a weaker
+        // opponent and costs against an equal one: without a known rating gap of
+        // `BookSharpAdv` only the choices made by hand (`learn` 1) are played.
+        let gap = match (self.rating_adv, self.own_rating, self.opp_rating) {
+            (0, own, opp) if own > 0 && opp > 0 => Some(own - opp),
+            (0, ..) => None,
+            (adv, ..) => Some(adv),
+        };
+        let weaker = self.book_sharp_adv <= 0 || gap.is_some_and(|g| g >= self.book_sharp_adv);
+        let by_hand = |b: &Book| b.moves(pos).iter().any(|m| m.learn == 1);
         if self.book_sharp && self.book_file == book::EMBEDDED_NAME {
-            if let Some(m) = self.sharp.as_ref().and_then(|b| b.probe(pos, self.book_best, self.book_min_weight, fresh)) {
+            if let Some(m) = self.sharp.as_ref().filter(|b| weaker || by_hand(b)).and_then(|b| b.probe(pos, self.book_best, self.book_min_weight, fresh)) {
                 return Some((m, BookFrom::new("sharp", book::EMBEDDED_NAME)));
             }
         }
@@ -1528,6 +1542,7 @@ impl Engine {
                 self.prep_loaded = false;
             }
             "booksharp" => self.book_sharp = value.trim().eq_ignore_ascii_case("true"),
+            "booksharpadv" => self.book_sharp_adv = value.trim().parse().unwrap_or(100),
             "bookcheck" => self.book_check = value.trim().eq_ignore_ascii_case("true"),
             "bookbestmove" => self.book_best = value.trim().eq_ignore_ascii_case("true"),
             "bookminweight" => {
@@ -1920,6 +1935,7 @@ impl Engine {
                 println!("option name BookMinWeight type spin default 10 min 0 max 100");
                 println!("option name BookCheck type check default false");
                 println!("option name BookSharp type check default true");
+                println!("option name BookSharpAdv type spin default 100 min 0 max 2000");
                 println!("option name PrepFile type string default esper-prep.bin");
                 println!("option name BookDepth type spin default 0 min 0 max 1000");
                 println!("option name UCI_LimitStrength type check default false");

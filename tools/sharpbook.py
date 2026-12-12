@@ -44,6 +44,8 @@ MIN_GAIN = 0.01   # leave a position alone unless the choice matters this much
 # Choices made by hand, from the engine's own games rather than the PGN's:
 # (moves leading to the position, the move to play there). The move must be one
 # the main book would play.
+# These are played against any opponent (learn = 1 in the file); the rest of
+# the overlay only against a weaker one (the engine's BookSharpAdv).
 #   Italian, not Ruy Lopez: against opponents rated 2900 and up on Lichess the
 #   Ruy Lopez (mostly the Berlin) won 21 of 247 games, the Italian 19 of 99.
 PREFER = [
@@ -229,7 +231,7 @@ def main():
             continue
         kept = [(raw, max(1, round(10000 * (1 - (best - v) / KEEP) ** 2))) for raw, v in worth.items() if best - v <= KEEP]
         changed += 1
-        out.extend((key, raw, w) for raw, w in kept)
+        out.extend((key, raw, w, 0) for raw, w in kept)
         # How drawish the choice is before and after, weighted by how often the position occurs.
         tot_w = sum(c[1] for c in cands)
         rate = {c[0]: c[3] / max(1, c[2] + c[3] + c[4]) for c in cands}
@@ -245,13 +247,13 @@ def main():
         moves = book.get(key, {})
         if 100 * moves.get(raw, 0) < MIN_PCT * max(moves.values(), default=1):
             sys.exit(f"{line} {san}: not a move the main book plays")
-        out = [e for e in out if e[0] != key] + [(key, raw, 10000)]
+        out = [e for e in out if e[0] != key] + [(key, raw, 10000, 1)]
         print(f"by hand: {line} {san}")
 
     out.sort()
     with open(args.out, "wb") as f:
-        for key, raw, w in out:
-            f.write(struct.pack(">QHHI", key, raw, w, 0))
+        for key, raw, w, learn in out:
+            f.write(struct.pack(">QHHI", key, raw, w, learn))
     print(f"wrote {args.out}: {len(out)} entries in {changed} positions")
     if weight_sum:
         print(f"draw rate of the games behind the chosen moves, in those positions: "

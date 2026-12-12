@@ -361,6 +361,7 @@ esper -t 4 bench
 | `BookMinWeight` | 10 | Never draw a book move weighing less than this percentage of the position's heaviest one |
 | `BookDepth` | 0 | Last move number taken from the book; 0 means no limit |
 | `BookSharp` | true | With the embedded book, prefer the book moves whose games were drawn least often |
+| `BookSharpAdv` | 100 | Play those moves only against an opponent known (`UCI_RatingAdv`, or `Rating` and `UCI_Opponent`) to be rated this much lower; 0 plays them against anyone. The few choices made by hand are played regardless |
 | `PrepFile` | `esper-prep.bin` | The engine's own preparation, written by `prepare` and played from before the book |
 | `BookCheck` | false | Check each book move with a short search first, and think normally instead when the search finds a move at least 50 centipawns better |
 | `UCI_LimitStrength` | false | Play at the rating set by `UCI_Elo` instead of full strength |
@@ -532,8 +533,10 @@ with a slightly better score in games that mostly are. It holds no moves of its
 own: every move in it is a move of the main book that passes `BookMinWeight`.
 In the 98,136 positions it changes, the games behind the moves the book would
 play were drawn 53.2% of the time, and those behind the overlay's moves 46.5%.
-Fewer draws mean more losses as well as more wins in those games; the setting
-suits an engine that is stronger than its opponents. A few choices are made
+Fewer draws mean more losses as well as more wins in those games, so the
+overlay's choices are only played against an opponent known to be rated at
+least `BookSharpAdv` (100) lower: against an equal one they cost more than
+they bring. A few choices are made
 by hand from the engine's own games (`PREFER` in the script): after 1.e4 e5
 2.Nf3 Nc6 it plays the Italian, which won about twice as often as the Ruy
 Lopez against its strongest opponents. It is built by:
