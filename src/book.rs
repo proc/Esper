@@ -16,6 +16,14 @@ static EMBEDDED: &[u8] = include_bytes!("../books/esper.bin");
 #[cfg(not(feature = "book"))]
 static EMBEDDED: &[u8] = &[];
 
+/// The decisive-openings overlay (feature `book`): for the main-book positions
+/// with a real choice, the book moves whose games were drawn least often for
+/// the score they gave. Built by `tools/sharpbook.py`.
+#[cfg(feature = "book")]
+static SHARP: &[u8] = include_bytes!("../books/sharp.bin");
+#[cfg(not(feature = "book"))]
+static SHARP: &[u8] = &[];
+
 pub const EMBEDDED_NAME: &str = "<embedded>";
 
 /// Polyglot key of a position.
@@ -63,6 +71,11 @@ impl Book {
     /// The embedded book, if this build has one.
     pub fn embedded() -> Option<Book> {
         (!EMBEDDED.is_empty()).then(|| Book { data: Cow::Borrowed(EMBEDDED), name: EMBEDDED_NAME.to_string() })
+    }
+
+    /// The decisive-openings overlay, if this build has one.
+    pub fn sharp() -> Option<Book> {
+        (!SHARP.is_empty()).then(|| Book { data: Cow::Borrowed(SHARP), name: "<sharp>".to_string() })
     }
 
     /// `<embedded>` or a path to a Polyglot `.bin` file.
@@ -147,7 +160,7 @@ impl Book {
 
 /// Polyglot move: to:6 from:6 promo:3 (n b r q = 1..4); castling is written
 /// as the king taking its own rook.
-fn decode(pos: &Position, raw: u16, legal: &[Move]) -> Option<Move> {
+pub fn decode(pos: &Position, raw: u16, legal: &[Move]) -> Option<Move> {
     let to = (raw & 63) as usize;
     let from = ((raw >> 6) & 63) as usize;
     let promo = ((raw >> 12) & 7) as usize;

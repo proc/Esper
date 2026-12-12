@@ -5,6 +5,7 @@ use crate::exp::Experience;
 use crate::movegen::{legal_moves, parse_move, parse_san, perft, to_san};
 use crate::nnue::{Network, NnueState, DEFAULT_NET_NAME, STOCKFISH_NET_NAME};
 use crate::position::*;
+use crate::prep::{self, Prep};
 use crate::search::{self, Limits, Shared, ThreadPool};
 use crate::strength::{self, Strength};
 use crate::tb::{self, TbConfig};
@@ -264,6 +265,14 @@ pub struct Engine {
     show_wdl: bool,
     contempt: i32,
     dynamic_contempt: bool,
+    /// Our rating less the opponent's (`UCI_RatingAdv`); 0 when unknown.
+    rating_adv: i32,
+    /// Our own rating (`Rating`) and the opponent's (from `UCI_Opponent`,
+    /// which is all that lichess-bot sends); 0 when unknown.
+    own_rating: i32,
+    opp_rating: i32,
+    /// Derive contempt from `rating_adv` (`Rating Contempt`).
+    rating_contempt: bool,
     exp: Arc<Mutex<Experience>>,
     exp_file: String,
     exp_write: bool,
@@ -281,6 +290,14 @@ pub struct Engine {
     book_depth: u32,
     /// Check each book move with a short search before playing it.
     book_check: bool,
+    /// Look a position up in the decisive-openings overlay before the book (`BookSharp`).
+    book_sharp: bool,
+    sharp: Option<Book>,
+    /// The engine's own preparation (`PrepFile`, written by `prepare`): looked
+    /// up before the overlay and the book. Loaded on first use.
+    prep_file: String,
+    prep: Option<Book>,
+    prep_loaded: bool,
     /// The limits of a `go ponder` on a book position: nothing is searched
     /// then, and `ponderhit` answers from the book.
     ponder_book: Option<Limits>,
@@ -322,6 +339,17 @@ fn load_named_network(embedded: Option<Result<Network, String>>, name: &str) -> 
         }
     }
     Err(format!("network file {name} not found; put it next to the executable or in the working directory"))
+}
+
+/// The file `name` in the working directory or beside the executable.
+fn find_file(name: &str) -> Option<String> {
+    let mut candidates = vec![std::path::PathBuf::from(name)];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join(name));
+        }
+    }
+    candidates.iter().find(|c| c.is_file()).map(|c| c.to_string_lossy().into_owned())
 }
 
 impl Engine {
@@ -564,6 +592,10 @@ impl Engine {
             show_wdl: false,
             contempt: 0,
             dynamic_contempt: false,
+            rating_adv: 0,
+            own_rating: 0,
+            opp_rating: 0,
+            rating_contempt: true,
             exp: Arc::new(Mutex::new(Experience::empty())),
             exp_file: "esper.exp".to_string(),
             exp_write: false,
@@ -575,6 +607,11 @@ impl Engine {
             book_min_weight: 10,
             book_depth: 0,
             book_check: false,
+            book_sharp: true,
+            sharp: Book::sharp(),
+            prep_file: "esper-prep.bin".to_string(),
+            prep: None,
+            prep_loaded: false,
             ponder_book: None,
             cancel: Arc::new(AtomicBool::new(false)),
             ponder_opt: false,
@@ -829,25 +866,263 @@ impl Engine {
         self.book.is_some()
     }
 
+    /// Load the preparation named by `PrepFile` if it exists and is not loaded yet.
+    fn ensure_prep(&mut self) {
+        if self.prep_loaded {
+            return;
+        }
+        self.prep_loaded = true;
+        self.prep = None;
+        if let Some(path) = find_file(&self.prep_file) {
+            match Book::load(&path) {
+                Ok(b) => {
+                    println!("info string preparation {} loaded: {} entries", b.name, b.len());
+                    self.prep = Some(b);
+                }
+                Err(e) => println!("info string could not load preparation: {e}"),
+            }
+        }
+    }
+
     fn book_move(&mut self) -> Option<Move> {
         // The book is for standard chess only.
-        if chess960() || (self.book_depth != 0 && self.pos.fullmove as u32 > self.book_depth) {
+        if chess960() {
             return None;
         }
-        if !self.ensure_book() {
-            return None;
-        }
+        self.ensure_prep();
+        let in_depth = self.book_depth == 0 || self.pos.fullmove as u32 <= self.book_depth;
+        let booked = in_depth && self.ensure_book();
         // Book lines can loop (engines shuffled pieces in the source games), and
         // Polyglot keys know nothing of the game's history, so never let the book
         // repeat a position this game has already had.
         let (pos, keys) = (&self.pos, &self.keys);
-        self.book.as_ref()?.probe(pos, self.book_best, self.book_min_weight, |m| !keys.contains(&pos.make(m).key))
+        let fresh = |m: Move| !keys.contains(&pos.make(m).key);
+        // The engine's own preparation first: inside the book it chooses among
+        // the book's moves, and its lines run on past the book, so `BookDepth`
+        // does not cut them. Only its move to play counts, never a candidate.
+        if let Some(m) = self.prep.as_ref().and_then(|b| b.moves(pos).into_iter().find(|m| m.weight > 0)) {
+            if fresh(m.mv) {
+                return Some(m.mv);
+            }
+        }
+        if !booked {
+            return None;
+        }
+        // The overlay belongs to the embedded book: its moves are that book's moves.
+        if self.book_sharp && self.book_file == book::EMBEDDED_NAME {
+            if let Some(m) = self.sharp.as_ref().and_then(|b| b.probe(pos, self.book_best, self.book_min_weight, fresh)) {
+                return Some(m);
+            }
+        }
+        self.book.as_ref()?.probe(pos, self.book_best, self.book_min_weight, fresh)
+    }
+
+    /// The moves the book may play in `pos` with their weights: the overlay's
+    /// for the steering side, the main book's otherwise.
+    fn book_candidates(&self, pos: &Position, steering: bool) -> Vec<(Move, f64)> {
+        let moves = |b: &Book| {
+            let all = b.moves(pos);
+            let top = all.first().map_or(0, |m| m.weight as u64);
+            all.iter()
+                .filter(|m| m.weight > 0 && 100 * m.weight as u64 >= self.book_min_weight as u64 * top)
+                .map(|m| (m.mv, m.weight as f64))
+                .collect::<Vec<_>>()
+        };
+        if steering && self.book_sharp && self.book_file == book::EMBEDDED_NAME {
+            let sharp = self.sharp.as_ref().map(&moves).unwrap_or_default();
+            if !sharp.is_empty() {
+                return sharp;
+            }
+        }
+        self.book.as_ref().map(&moves).unwrap_or_default()
+    }
+
+    /// `prepare [ms N] [budget S] [width K] [margin CP] [err CP] [contempt CP] [plies P]`:
+    /// work out how to play the lines that start at the current position, and
+    /// store the result in `PrepFile`, which is played from before the book.
+    ///
+    /// The tree follows the book's moves without searching and searches each
+    /// position past the book for `ms` with `width` lines; the moves within
+    /// `margin` centipawns of the best are the ones a player may choose, and
+    /// the tree grows best first along them. After every search the whole tree
+    /// is valued again (see `prep::choose`) and each position's move to play
+    /// is the one with the best prospects against an opponent who errs by
+    /// about `err` centipawns, a dead draw costing `contempt`. In a book
+    /// position only book moves are candidates. Positions already in the file
+    /// with at least `ms` behind them are not searched again, so a run
+    /// continues where the last one stopped.
+    fn prepare(&mut self, args: &[&str]) {
+        let (mut ms, mut budget, mut width, mut plies) = (10_000u64, 600u64, 4usize, 16usize);
+        let mut model = prep::Model { margin: 30, err: 40, contempt: 30 };
+        for pair in args.chunks(2) {
+            let v = pair.get(1).copied().unwrap_or("");
+            match pair[0] {
+                "ms" => ms = v.parse().unwrap_or(ms).max(100),
+                "budget" => budget = v.parse().unwrap_or(budget),
+                "width" => width = v.parse().unwrap_or(width).clamp(1, 8),
+                "margin" => model.margin = v.parse().unwrap_or(model.margin).max(0),
+                "err" => model.err = v.parse().unwrap_or(model.err).max(1),
+                "contempt" => model.contempt = v.parse().unwrap_or(model.contempt),
+                "plies" => plies = v.parse().unwrap_or(plies),
+                other => {
+                    println!("info string prepare: unknown argument {other}");
+                    return;
+                }
+            }
+        }
+        let path = find_file(&self.prep_file).unwrap_or_else(|| self.prep_file.clone());
+        let mut file = match Prep::load(&path) {
+            Ok(p) => p,
+            Err(e) => {
+                println!("info string prepare: {e}");
+                return;
+            }
+        };
+        self.stop();
+        self.ensure_book();
+        let root = (self.pos, self.keys.clone());
+        let saved_multipv = self.multipv;
+        self.multipv = width;
+        println!(
+            "info string prepare: {ms} ms per position, {budget} s in all, {width} lines, {plies} plies, margin {} err {} contempt {}, file {path} ({} positions)",
+            model.margin,
+            model.err,
+            model.contempt,
+            file.positions()
+        );
+        let start = Instant::now();
+        let mut tree: std::collections::HashMap<u64, prep::Node> = std::collections::HashMap::new();
+        // Value the tree and write it out with each position's move to play.
+        let store = |tree: &std::collections::HashMap<u64, prep::Node>, file: &mut Prep| {
+            let choice = prep::choose(tree, &root.0, &model);
+            for (&key, node) in tree {
+                if let Some(first) = node.lines.first() {
+                    file.set(key, node, choice.get(&key).copied().unwrap_or(first.0));
+                }
+            }
+            file.save(&path)
+        };
+        let mut frontier: Vec<(f64, Vec<Move>)> = vec![(1.0, Vec::new())];
+        let (mut searched, mut reused, mut booked, mut deepest, mut out_of_time) = (0u32, 0u32, 0u32, 0usize, false);
+        while !frontier.is_empty() {
+            let at = (0..frontier.len()).max_by(|&a, &b| frontier[a].0.total_cmp(&frontier[b].0)).unwrap();
+            let (prob, line) = frontier.swap_remove(at);
+            let (mut pos, mut keys) = (root.0, root.1.clone());
+            let mut san = Vec::new();
+            for &m in &line {
+                san.push(to_san(&pos, m));
+                pos = pos.make(m);
+                if pos.rule50 == 0 {
+                    keys.clear();
+                }
+                keys.push(pos.key);
+            }
+            let key = book::hash(&pos);
+            if tree.contains_key(&key) || legal_moves(&pos).is_empty() {
+                continue;
+            }
+            let in_book = self.book_candidates(&pos, false);
+            let node = if !in_book.is_empty() {
+                booked += 1;
+                prep::Node { lines: in_book.iter().map(|&(m, w)| (m, None, w)).collect(), ms: 0 }
+            } else if let Some(stored) = file.get(&pos, ms) {
+                reused += 1;
+                prep::Node::searched(&stored, model.margin, ms)
+            } else {
+                if start.elapsed().as_secs() >= budget {
+                    out_of_time = true;
+                    break;
+                }
+                self.pos = pos;
+                self.keys = keys;
+                self.start_search(Limits { movetime: Some(ms), ..Limits::default() }, true);
+                self.wait();
+                let main = &self.pool.as_ref().unwrap().main;
+                let cp = |s: i32| s * 100 / search::NORMALIZE_PAWN;
+                let mut lines: Vec<(Move, i32)> = main.root_lines.iter().map(|&(m, s, _)| (m, cp(s))).collect();
+                if lines.is_empty() && !main.best_move.is_none() {
+                    lines.push((main.best_move, cp(main.best_score)));
+                }
+                if lines.is_empty() {
+                    continue;
+                }
+                lines.sort_by_key(|l| -l.1);
+                searched += 1;
+                let shown: Vec<String> = lines.iter().map(|&(m, s)| format!("{} {:+.2}", to_san(&pos, m), s as f64 / 100.0)).collect();
+                println!(
+                    "info string prepare {searched} ({} s): {} -> {}",
+                    start.elapsed().as_secs(),
+                    if san.is_empty() { "start".to_string() } else { san.join(" ") },
+                    shown.join(", ")
+                );
+                prep::Node::searched(&lines, model.margin, ms)
+            };
+            let fresh = node.ms > 0 && file.get(&pos, ms).is_none();
+            let children: Vec<(Move, f64)> = node.lines.iter().filter(|l| l.2 > 0.0).map(|l| (l.0, l.2)).collect();
+            tree.insert(key, node);
+            if fresh {
+                if let Err(e) = store(&tree, &mut file) {
+                    println!("info string prepare: {e}");
+                    break;
+                }
+            }
+            deepest = deepest.max(line.len() + 1);
+            if line.len() + 1 >= plies {
+                continue;
+            }
+            let total: f64 = children.iter().map(|c| c.1).sum();
+            for &(m, w) in &children {
+                let mut next = line.clone();
+                next.push(m);
+                frontier.push((prob * w / total, next));
+            }
+        }
+        if let Err(e) = store(&tree, &mut file) {
+            println!("info string prepare: {e}");
+        }
+        // The line each side is now set to play, the other side answering with its likeliest move.
+        let choice = prep::choose(&tree, &root.0, &model);
+        for side in [WHITE, BLACK] {
+            let (mut pos, mut out) = (root.0, Vec::new());
+            while let Some(node) = tree.get(&book::hash(&pos)) {
+                let likeliest = node.lines.iter().max_by(|a, b| a.2.total_cmp(&b.2)).map(|l| l.0);
+                let pick = if pos.stm == side { choice.get(&book::hash(&pos)).copied() } else { likeliest };
+                let Some(m) = pick else { break };
+                out.push(to_san(&pos, m));
+                pos = pos.make(m);
+                if out.len() >= plies {
+                    break;
+                }
+            }
+            println!("info string prepare: as {}: {}", if side == WHITE { "White" } else { "Black" }, out.join(" "));
+        }
+        (self.pos, self.keys) = root;
+        self.multipv = saved_multipv;
+        self.prep_loaded = false;
+        println!(
+            "info string prepare: {} after {} s: {searched} positions searched, {reused} taken from the file, {booked} in the book, {deepest} plies deep; {path} holds {} positions",
+            if out_of_time { "out of time" } else { "tree complete" },
+            start.elapsed().as_secs(),
+            file.positions()
+        );
     }
 
     /// `book`: list the book moves of the current position with their weights.
     fn show_book(&mut self) {
         if !self.ensure_book() {
             return;
+        }
+        self.ensure_prep();
+        let prepared = self.prep.as_ref().map(|b| b.moves(&self.pos)).unwrap_or_default();
+        if let Some(m) = prepared.iter().find(|m| m.weight > 0) {
+            println!("preparation plays: {}", to_san(&self.pos, m.mv));
+        }
+        if self.book_sharp && self.book_file == book::EMBEDDED_NAME {
+            let sharp = self.sharp.as_ref().map(|b| b.moves(&self.pos)).unwrap_or_default();
+            if !sharp.is_empty() {
+                let names: Vec<String> = sharp.iter().map(|m| to_san(&self.pos, m.mv)).collect();
+                println!("sharp overlay plays: {}", names.join(", "));
+            }
         }
         let moves = self.book.as_ref().unwrap().moves(&self.pos);
         if moves.is_empty() {
@@ -876,9 +1151,20 @@ impl Engine {
         self.shared.stop.0.store(false, Relaxed);
         self.shared.pondering.0.store(limits.ponder, Relaxed);
         let pool = self.pool.take().unwrap();
-        let contempt = if self.dynamic_contempt {
+        // Against a weaker opponent a draw is a poor result and against a
+        // stronger one a good one: a known rating gap sets the contempt, an
+        // eighth of a centipawn per point, on top of the `Contempt` option.
+        let adv = match (self.rating_adv, self.own_rating, self.opp_rating) {
+            (0, own, opp) if own > 0 && opp > 0 => own - opp,
+            (adv, ..) => adv,
+        };
+        let rated = if self.rating_contempt { (adv / 8).clamp(-25, 50) } else { 0 };
+        let contempt = if rated != 0 || self.dynamic_contempt {
             let prev = if pool.main.completed_depth > 0 { pool.main.avg_score } else { 0 };
-            search::dynamic_contempt(&self.pos, &limits, prev, self.contempt)
+            match self.contempt + rated {
+                0 if !self.dynamic_contempt => 0,
+                base => search::dynamic_contempt(&self.pos, &limits, prev, base),
+            }
         } else {
             self.contempt * search::NORMALIZE_PAWN / 100
         };
@@ -966,6 +1252,11 @@ impl Engine {
                     self.contempt = n.clamp(-100, 100);
                 }
             }
+            "rating" => self.own_rating = value.trim().parse().unwrap_or(0),
+            // "<title> <rating> <computer|human> <name>", each possibly `none`.
+            "uci_opponent" => self.opp_rating = value.split_whitespace().nth(1).and_then(|r| r.parse().ok()).unwrap_or(0),
+            "uci_ratingadv" => self.rating_adv = value.trim().parse().unwrap_or(0),
+            "rating contempt" => self.rating_contempt = value.trim().eq_ignore_ascii_case("true"),
             "dynamic contempt" => self.dynamic_contempt = value.trim().eq_ignore_ascii_case("true"),
             "experiencefile" => {
                 let v = value.trim();
@@ -1046,6 +1337,12 @@ impl Engine {
                     self.ensure_book();
                 }
             }
+            "prepfile" => {
+                let v = value.trim();
+                self.prep_file = if v.is_empty() || v == "<empty>" { "esper-prep.bin".to_string() } else { v.to_string() };
+                self.prep_loaded = false;
+            }
+            "booksharp" => self.book_sharp = value.trim().eq_ignore_ascii_case("true"),
             "bookcheck" => self.book_check = value.trim().eq_ignore_ascii_case("true"),
             "bookbestmove" => self.book_best = value.trim().eq_ignore_ascii_case("true"),
             "bookminweight" => {
@@ -1421,6 +1718,10 @@ impl Engine {
                 println!("option name UCI_Chess960 type check default false");
                 println!("option name Contempt type spin default 0 min -100 max 100");
                 println!("option name Dynamic Contempt type check default false");
+                println!("option name Rating Contempt type check default true");
+                println!("option name UCI_RatingAdv type spin default 0 min -4000 max 4000");
+                println!("option name UCI_Opponent type string default <empty>");
+                println!("option name Rating type spin default 0 min 0 max 4000");
                 println!("option name ExperienceFile type string default esper.exp");
                 println!("option name ExperienceWrite type check default false");
                 println!("option name EvalFile type string default <embedded>");
@@ -1433,6 +1734,8 @@ impl Engine {
                 println!("option name BookBestMove type check default false");
                 println!("option name BookMinWeight type spin default 10 min 0 max 100");
                 println!("option name BookCheck type check default false");
+                println!("option name BookSharp type check default true");
+                println!("option name PrepFile type string default esper-prep.bin");
                 println!("option name BookDepth type spin default 0 min 0 max 1000");
                 println!("option name UCI_LimitStrength type check default false");
                 println!(
@@ -1521,6 +1824,7 @@ impl Engine {
             "evalbench" => self.eval_bench(args.first().and_then(|s| s.parse().ok()).unwrap_or(50_000)),
             "perftbench" => self.perft_bench(),
             "book" => self.show_book(),
+            "prepare" => self.prepare(args),
             "tbprobe" => {
                 let wdl = if self.pos.castling == 0 && self.pos.rule50 == 0 { tb::probe_wdl(&self.pos) } else { None };
                 let root = tb::probe_root(&self.pos, &self.tb);

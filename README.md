@@ -349,11 +349,19 @@ esper -t 4 bench
 | `SyzygyProbeDepth` | 1 | Minimum remaining depth for probing inside the search |
 | `Syzygy50MoveRule` | true | Treat wins and losses that the 50-move rule would draw as draws |
 | `SyzygyProbeLimit` | 7 | Only probe positions with at most this many pieces |
+| `Contempt` | 0 | Centipawns a draw by repetition, the fifty-move rule or stalemate is scored against the engine; negative values make it welcome draws |
+| `Dynamic Contempt` | false | Scale the contempt by the position: less with little material, none when clearly worse or very short of time, more when ahead on the clock (a base of 20 when `Contempt` is 0) |
+| `Rating Contempt` | true | When the rating gap to the opponent is known, add an eighth of a centipawn of contempt per rating point (at most 50, at least -25), scaled like `Dynamic Contempt`: avoid draws against weaker opponents, accept them against stronger ones |
+| `UCI_RatingAdv` | 0 | The engine's rating less the opponent's; 0 when unknown |
+| `UCI_Opponent` | | The opponent as `title rating computer\|human name`; with `Rating` it gives the rating gap when `UCI_RatingAdv` is not set |
+| `Rating` | 0 | The engine's own rating, for use with `UCI_Opponent` |
 | `OwnBook` | false | Play opening moves from the book |
 | `BookFile` | `<embedded>` | The built-in book, or the path of any Polyglot `.bin` book |
 | `BookBestMove` | false | Always play the most heavily weighted book move instead of choosing at random by weight |
 | `BookMinWeight` | 10 | Never draw a book move weighing less than this percentage of the position's heaviest one |
 | `BookDepth` | 0 | Last move number taken from the book; 0 means no limit |
+| `BookSharp` | true | With the embedded book, prefer the book moves whose games were drawn least often |
+| `PrepFile` | `esper-prep.bin` | The engine's own preparation, written by `prepare` and played from before the book |
 | `BookCheck` | false | Check each book move with a short search first, and think normally instead when the search finds a move at least 50 centipawns better |
 | `UCI_LimitStrength` | false | Play at the rating set by `UCI_Elo` instead of full strength |
 | `UCI_Elo` | 1500 | Rating to play at when `UCI_LimitStrength` is on, from 400 to 2800 |
@@ -378,6 +386,7 @@ These are typed at the engine prompt (or given on the command line).
 | `wac [ms]` | Runs the 300 "Win at Chess" positions (built in from `suites/wac.epd`) at `ms` per position, default 1000, and reports the number solved |
 | `epd <file> [ms]` | The same for any EPD file with `bm` or `am` operations |
 | `book` | Lists the book moves for the current position with their weights |
+| `prepare [ms N] [budget S] [width K] [margin CP] [err CP] [contempt CP] [plies P]` | Works out how to play the lines from the current position, favouring winning chances over forced draws, and stores them in `PrepFile` |
 | `tbprobe` | Shows the tablebase WDL and root DTZ result for the current position |
 | `datagen out=FILE [games=N] [nodes=N] [threads=N] [seed=N] [format=text\|plain] [pgn=FILE] [score=search\|pgn] [skip=N] [min-elo=N] [analysed=keep\|skip]` | Plays self-play games and appends training positions to FILE (see Training your own network) |
 | `selftest [games]` | Plays random games and checks incremental NNUE updates against full refreshes |
@@ -506,6 +515,72 @@ and a move was removed when it scored 80 centipawns or more below the best move
 in a 40,000-node search. That took out about 6,800 moves and the 49,000 entries
 that could only be reached through them.
 
+#### Decisive openings
+
+With `BookSharp` on (the default), the embedded book is steered toward openings
+that are drawn less often. `books/sharp.bin` (150,210 entries, 2.4 MB, also
+embedded) is an overlay built from the results of the same CCRL 40/40 games
+(2,511,001 of them): for each book position with a real choice it keeps the
+book moves that give the side playing them the best mix of score and
+decisiveness,
+
+    worth = score + 0.5 * (wins + losses) / games
+
+so a move with a 50% score in games that are seldom drawn is preferred to one
+with a slightly better score in games that mostly are. It holds no moves of its
+own: every move in it is a move of the main book that passes `BookMinWeight`.
+In the 98,136 positions it changes, the games behind the moves the book would
+play were drawn 53.2% of the time, and those behind the overlay's moves 46.5%.
+Fewer draws mean more losses as well as more wins in those games; the setting
+suits an engine that is stronger than its opponents. It is built by:
+
+```bash
+python3 tools/sharpbook.py --pgn CCRL-4040.pgn
+```
+
+#### Preparation
+
+`prepare` lets the engine work out for itself how to play an opening, with far
+more time than a game allows and with winning in mind. Set up the opening with
+`position`, then:
+
+```
+setoption name Threads value 16
+setoption name Hash value 4096
+position startpos moves e2e4 c7c5 g1f3 d7d6 d2d4 c5d4 f3d4 g8f6 b1c3 a7a6 c1g5 e7e6 f2f4 d8b6
+prepare ms 30000 budget 28800 plies 40
+```
+
+From the current position it builds a tree of lines. Book positions are not
+searched: their candidates are the book's moves. Past the book each position is
+searched for `ms` milliseconds (default 10000) with `width` lines (default 4),
+and the moves within `margin` centipawns of the best (default 30) are the ones
+a player may choose. The tree grows best first, the position most likely to
+occur next, until `budget` seconds (default 600) are used or every line is
+`plies` deep (default 16).
+
+The move stored for a position is not simply the one the search scored highest.
+After every search the whole tree is valued again for each colour, as if that
+side were the one preparing: it takes the candidate with the best prospects,
+while the other side's replies are weighted by how good they are, a move `err`
+centipawns (default 40) below the best being played 1/e times as often, and a
+score of exactly zero, a dead draw, costs the preparing side `contempt`
+centipawns (default 30). So a line where the opponent has to keep finding the
+only move is preferred to one that is equal whatever they play, and a forced
+draw is avoided when something else is within `margin`. Inside the book the
+choice is only ever among book moves. One file serves both colours.
+
+The result is saved after every search to `PrepFile` (a Polyglot file, looked
+up in the working directory and beside the executable; the move to play has
+weight 10000 and the other candidates weight 0), and a later run does not
+search again what an earlier one stored with at least the same `ms`, so
+preparation can be stopped and continued. The command cannot be interrupted
+with `stop`; end the process instead. When it ends normally it prints the line
+each colour is set to play.
+
+With `OwnBook` on, a prepared position is played from the preparation before
+the overlay and the book are consulted.
+
 Any Polyglot book can be used instead through `BookFile`. Books are looked up in
 place (a binary search over the raw entries), so the embedded one costs no
 loading time or extra memory.
@@ -568,6 +643,8 @@ distance. `info` lines include `tbhits`.
 | `src/tb.rs` | Syzygy probing (bindings to Fathom) |
 | `src/book.rs`, `src/polyglot_keys.rs` | Polyglot opening book |
 | `books/esper.bin` | The embedded opening book |
+| `books/sharp.bin`, `tools/sharpbook.py` | The decisive-openings overlay and the script that builds it |
+| `src/prep.rs` | The preparation file written by `prepare` |
 | `src/strength.rs` | Limited playing strength (`UCI_LimitStrength`, `UCI_Elo`) |
 | `src/tune.rs` | Tunable search parameters |
 | `src/uci.rs` | UCI front end and the extra commands |

@@ -31,6 +31,7 @@ mod nnue;
 mod pgn;
 mod polyglot_keys;
 mod position;
+mod prep;
 mod search;
 mod simd;
 mod small;
