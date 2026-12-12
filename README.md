@@ -363,6 +363,7 @@ esper -t 4 bench
 | `BookSharp` | true | With the embedded book, prefer the book moves whose games were drawn least often |
 | `BookSharpAdv` | 100 | Play those moves only against an opponent known (`UCI_RatingAdv`, or `Rating` and `UCI_Opponent`) to be rated this much lower; 0 plays them against anyone. The few choices made by hand are played regardless |
 | `PrepFile` | `esper-prep.bin` | The engine's own preparation, written by `prepare` and played from before the book |
+| `PrepDir` | `prep` | The folder with one preparation file per opponent (`NAME.bin`), used in place of `PrepFile` when `UCI_Opponent` names that opponent. Like `PrepFile` it may be an absolute path; a relative one is looked up in the working directory and beside the executable |
 | `BookCheck` | false | Check each book move with a short search first, and think normally instead when the search finds a move at least 50 centipawns better |
 | `UCI_LimitStrength` | false | Play at the rating set by `UCI_Elo` instead of full strength |
 | `UCI_Elo` | 1500 | Rating to play at when `UCI_LimitStrength` is on, from 400 to 2800 |

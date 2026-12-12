@@ -323,6 +323,8 @@ pub struct Engine {
     /// The engine's own preparation (`PrepFile`, written by `prepare`): looked
     /// up before the overlay and the book. Loaded on first use.
     prep_file: String,
+    /// Where the opponents' preparation files are (`PrepDir`): NAME.bin each.
+    prep_dir: String,
     prep: Option<Book>,
     prep_loaded: bool,
     /// The limits of a `go ponder` on a book position: nothing is searched
@@ -648,6 +650,7 @@ impl Engine {
             book_sharp_adv: 100,
             sharp: Book::sharp(),
             prep_file: "esper-prep.bin".to_string(),
+            prep_dir: "prep".to_string(),
             prep: None,
             prep_loaded: false,
             ponder_book: None,
@@ -915,7 +918,7 @@ impl Engine {
         }
         self.prep_loaded = true;
         self.prep = None;
-        let against = prep_name(&self.opp_name).and_then(|n| find_file(&format!("prep/{n}.bin")));
+        let against = prep_name(&self.opp_name).and_then(|n| find_file(&format!("{}/{n}.bin", self.prep_dir)));
         if let Some(path) = against.or_else(|| find_file(&self.prep_file)) {
             match Book::load(&path) {
                 Ok(b) => {
@@ -1074,8 +1077,8 @@ impl Engine {
                 println!("info string prepare: an opponent's name is letters, digits, - and _");
                 return;
             };
-            let Some(found) = find_file(&format!("prep/{name}.scout")) else {
-                println!("info string prepare: no prep/{name}.scout; tools/scout.py writes it");
+            let Some(found) = find_file(&format!("{}/{name}.scout", self.prep_dir)) else {
+                println!("info string prepare: no {}/{name}.scout; tools/scout.py writes it", self.prep_dir);
                 return;
             };
             match Book::load(&found) {
@@ -1538,6 +1541,11 @@ impl Engine {
                     self.ensure_book();
                 }
             }
+            "prepdir" => {
+                let v = value.trim().trim_end_matches(['/', '\\']);
+                self.prep_dir = if v.is_empty() || v == "<empty>" { "prep".to_string() } else { v.to_string() };
+                self.prep_loaded = false;
+            }
             "prepfile" => {
                 let v = value.trim();
                 self.prep_file = if v.is_empty() || v == "<empty>" { "esper-prep.bin".to_string() } else { v.to_string() };
@@ -1939,6 +1947,7 @@ impl Engine {
                 println!("option name BookSharp type check default true");
                 println!("option name BookSharpAdv type spin default 100 min 0 max 2000");
                 println!("option name PrepFile type string default esper-prep.bin");
+                println!("option name PrepDir type string default prep");
                 println!("option name BookDepth type spin default 0 min 0 max 1000");
                 println!("option name UCI_LimitStrength type check default false");
                 println!(
