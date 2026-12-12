@@ -112,6 +112,9 @@ const LAG_RESERVE_MOVES: f64 = 50.0;
 /// on time at move 77 with the opponent still on 1.9 s.
 const RACE_MS: f64 = 20_000.0;
 const RACE_LEAD_MOVES: f64 = 20.0;
+/// One long think (falling score, unstable best move) may take the cap plus
+/// this share of the time lead: 1/4.
+const RACE_SPIKE_LEAD: f64 = 4.0;
 /// Behind such an opponent a move still gets this share of the clock (1/150).
 const RACE_MIN_SHARE: f64 = 150.0;
 /// Apply those limits at all. Off: Stockfish's own limits at every clock. The
@@ -1707,9 +1710,18 @@ impl Searcher {
                 let keep = (0.5 * t).min(1000.0 + 2.0 * overhead).max(reserve as f64);
                 let mut hard = hard.min(t - keep).max(1.0);
                 if let Some(cap) = race_cap {
-                    // A long think on a falling score may run past the cap, but
-                    // never to more than twice it.
-                    hard = hard.min(2.0 * cap).max(1.0);
+                    // A long think on a falling score may run past the cap: to
+                    // twice it, or by a share of the time lead (one think in
+                    // `RACE_SPIKE_LEAD` of it) when that is more. Twice the cap
+                    // alone starved the moves that needed thought most: 2.5-3 s
+                    // ahead with 12-14 s left, every search of a collapsing
+                    // middlegame asked for 1-1.8 s and was cut at 0.4-0.6 s, and
+                    // the game was lost with 7 s unused. A think paid out of the
+                    // lead cannot lose the race: each takes a share of what is
+                    // left of it, so the lead shrinks but never turns negative.
+                    let theirs = limits.time[us ^ 1].unwrap_or(0) as f64;
+                    let spike = cap + (t - theirs).max(0.0) / RACE_SPIKE_LEAD;
+                    hard = hard.min((2.0 * cap).max(spike)).max(1.0);
                 }
                 if limits.ponder_option {
                     soft += soft / 4.0;
