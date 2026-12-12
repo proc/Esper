@@ -588,6 +588,35 @@ each colour is set to play.
 With `OwnBook` on, a prepared position is played from the preparation before
 the overlay and the book are consulted.
 
+#### A repertoire learned from results
+
+`tools/repertoire.py` learns which of the book's moves to play from how the
+engine's own games went. It downloads the recent Lichess games of the accounts
+the engine plays under and, in every book position where there was a choice,
+weighs the book's moves by `(wins - losses) / games`: a draw counts for
+nothing, so a move that wins more is preferred to one that only draws, and one
+that loses more pays for it.
+
+```bash
+python3 tools/repertoire.py Account1 Account2      # download and learn
+python3 tools/repertoire.py --no-fetch             # learn again from the cache
+```
+
+A move's weight is the chance that it is the best one given how few games
+stand behind the numbers, so a difference has to be real to move much weight,
+and every candidate keeps at least a 4% share so that the numbers stay current.
+Only book moves weighing at least a quarter of the position's heaviest are
+candidates, a position is left to the book until 30 games have gone through
+it, and a move with fewer than 15 games of its own is played no more often
+than the book plays it. Nothing is searched and no move outside the book is
+ever added.
+
+It writes `esper-prep.bin` from the games against opponents rated 2850 and up,
+and `prep/NAME.bin` for every opponent met 40 times or more, in which the
+games against that opponent count first. The engine plays from these before
+its book, drawing among a position's moves by weight (see `PrepFile` and
+`UCI_Opponent`). Run it again whenever there are new games.
+
 #### Preparing for an opponent
 
 `prepare opponent NAME as white|black` prepares the way a player does for a
