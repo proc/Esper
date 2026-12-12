@@ -15,7 +15,8 @@ slightly better score in games that mostly are. Small samples are pulled toward
 the position's own average (PRIOR games). Only main-book moves weighing at
 least MIN_PCT percent of the position's heaviest move are candidates, so the
 overlay never plays a line the main book would not. The engine looks a position
-up here first (option BookSharp) and in the main book otherwise.
+up here first (option BookSharp) and in the main book otherwise. A few choices
+are made by hand instead (PREFER).
 
     python tools/sharpbook.py --pgn CCRL-4040.pgn      # count (slow), then build
     python tools/sharpbook.py                          # rebuild from the saved counts
@@ -39,6 +40,15 @@ DECISIVE = 0.5    # what a decisive game is worth next to the score
 PRIOR = 30        # games of the position's average mixed into every move
 KEEP = 0.03       # keep the moves within this of the best worth
 MIN_GAIN = 0.01   # leave a position alone unless the choice matters this much
+
+# Choices made by hand, from the engine's own games rather than the PGN's:
+# (moves leading to the position, the move to play there). The move must be one
+# the main book would play.
+#   Italian, not Ruy Lopez: against opponents rated 2900 and up on Lichess the
+#   Ruy Lopez (mostly the Berlin) won 21 of 247 games, the Italian 19 of 99.
+PREFER = [
+    ("e4 e5 Nf3 Nc6", "Bc4"),
+]
 
 TOKEN = re.compile(r"\{[^}]*\}|\([^)]*\)|\$\d+|\d+\.(?:\.\.)?|[^\s]+")
 RESULTS = {"1-0": 0, "1/2-1/2": 1, "0-1": 2}
@@ -226,6 +236,17 @@ def main():
         draw_before += n_all * sum(c[1] * rate[c[0]] for c in cands) / tot_w
         draw_after += n_all * sum(w * rate[raw] for raw, w in kept) / sum(w for _, w in kept)
         weight_sum += n_all
+
+    for line, san in PREFER:
+        board = chess.Board()
+        for m in line.split():
+            board.push_san(m)
+        key, raw = chess.polyglot.zobrist_hash(board), raw_move(board, board.parse_san(san))
+        moves = book.get(key, {})
+        if 100 * moves.get(raw, 0) < MIN_PCT * max(moves.values(), default=1):
+            sys.exit(f"{line} {san}: not a move the main book plays")
+        out = [e for e in out if e[0] != key] + [(key, raw, 10000)]
+        print(f"by hand: {line} {san}")
 
     out.sort()
     with open(args.out, "wb") as f:

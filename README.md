@@ -519,7 +519,7 @@ that could only be reached through them.
 #### Decisive openings
 
 With `BookSharp` on (the default), the embedded book is steered toward openings
-that are drawn less often. `books/sharp.bin` (150,210 entries, 2.4 MB, also
+that are drawn less often. `books/sharp.bin` (150,211 entries, 2.4 MB, also
 embedded) is an overlay built from the results of the same CCRL 40/40 games
 (2,511,001 of them): for each book position with a real choice it keeps the
 book moves that give the side playing them the best mix of score and
@@ -533,7 +533,10 @@ own: every move in it is a move of the main book that passes `BookMinWeight`.
 In the 98,136 positions it changes, the games behind the moves the book would
 play were drawn 53.2% of the time, and those behind the overlay's moves 46.5%.
 Fewer draws mean more losses as well as more wins in those games; the setting
-suits an engine that is stronger than its opponents. It is built by:
+suits an engine that is stronger than its opponents. A few choices are made
+by hand from the engine's own games (`PREFER` in the script): after 1.e4 e5
+2.Nf3 Nc6 it plays the Italian, which won about twice as often as the Ruy
+Lopez against its strongest opponents. It is built by:
 
 ```bash
 python3 tools/sharpbook.py --pgn CCRL-4040.pgn
