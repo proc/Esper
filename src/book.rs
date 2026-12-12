@@ -16,15 +16,27 @@ static EMBEDDED: &[u8] = include_bytes!("../books/esper.bin");
 #[cfg(not(feature = "book"))]
 static EMBEDDED: &[u8] = &[];
 
-/// The decisive-openings overlay (feature `book`): for the main-book positions
-/// with a real choice, the book moves whose games were drawn least often for
-/// the score they gave. Built by `tools/sharpbook.py`.
-#[cfg(feature = "book")]
-static SHARP: &[u8] = include_bytes!("../books/sharp.bin");
-#[cfg(not(feature = "book"))]
-static SHARP: &[u8] = &[];
-
 pub const EMBEDDED_NAME: &str = "<embedded>";
+
+/// Choices made by hand from the engine's own games, played with the embedded
+/// book against any opponent: (the moves from the start, the move to play).
+/// Each move must be one the main book would play.
+///   Italian, not Ruy Lopez: against opponents rated 2900 and up on Lichess the
+///   Ruy Lopez (mostly the Berlin) won 21 of 247 games, the Italian 19 of 99.
+const PREFER: &[(&str, &str)] = &[("e2e4 e7e5 g1f3 b8c6", "f1c4")];
+
+/// The move chosen by hand (`PREFER`) for `pos`, if there is one.
+pub fn preferred(pos: &Position) -> Option<Move> {
+    let key = hash(pos);
+    let by_uci = |p: &Position, u: &str| legal_moves(p).into_iter().find(|&m| p.move_to_uci(m) == u);
+    PREFER.iter().find_map(|&(line, mv)| {
+        let mut p = Position::startpos();
+        for u in line.split_whitespace() {
+            p = p.make(by_uci(&p, u)?);
+        }
+        (hash(&p) == key).then(|| by_uci(pos, mv)).flatten()
+    })
+}
 
 /// Polyglot key of a position.
 pub fn hash(pos: &Position) -> u64 {
@@ -73,11 +85,6 @@ impl Book {
     /// The embedded book, if this build has one.
     pub fn embedded() -> Option<Book> {
         (!EMBEDDED.is_empty()).then(|| Book { data: Cow::Borrowed(EMBEDDED), name: EMBEDDED_NAME.to_string() })
-    }
-
-    /// The decisive-openings overlay, if this build has one.
-    pub fn sharp() -> Option<Book> {
-        (!SHARP.is_empty()).then(|| Book { data: Cow::Borrowed(SHARP), name: "<sharp>".to_string() })
     }
 
     /// `<embedded>` or a path to a Polyglot `.bin` file.
@@ -202,6 +209,25 @@ fn random() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Every hand-picked line and move is legal, and the move is in the main book.
+    #[test]
+    fn preferred_moves() {
+        crate::bitboard::init();
+        for &(line, mv) in PREFER {
+            let mut p = Position::startpos();
+            for u in line.split_whitespace() {
+                let m = legal_moves(&p).into_iter().find(|&m| p.move_to_uci(m) == u).expect(line);
+                p = p.make(m);
+            }
+            let m = preferred(&p).expect(line);
+            assert_eq!(p.move_to_uci(m), mv);
+            if let Some(b) = Book::embedded() {
+                assert!(b.moves(&p).iter().any(|e| e.mv == m), "{mv} after {line} is not a book move");
+            }
+        }
+        assert!(preferred(&Position::startpos()).is_none());
+    }
 
     // Reference keys from the Polyglot specification.
     #[test]

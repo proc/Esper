@@ -220,8 +220,8 @@ struct SearchTask {
 }
 
 /// Where a book move came from, for telemetry: "prep" (the engine's own
-/// preparation), "sharp" (the decisive-openings overlay of the embedded book)
-/// or "book", and the book's name as a player would know it.
+/// preparation), "hand" (a choice made by hand, `book::PREFER`) or "book", and
+/// the book's name as a player would know it.
 struct BookFrom {
     source: &'static str,
     name: String,
@@ -314,12 +314,6 @@ pub struct Engine {
     book_depth: u32,
     /// Check each book move with a short search before playing it.
     book_check: bool,
-    /// Look a position up in the decisive-openings overlay before the book (`BookSharp`).
-    book_sharp: bool,
-    /// The overlay's own choices are only played against an opponent rated at
-    /// least this much below us (`BookSharpAdv`; 0 plays them against anyone).
-    book_sharp_adv: i32,
-    sharp: Option<Book>,
     /// The engine's own preparation (`PrepFile`, written by `prepare`): looked
     /// up before the overlay and the book. Loaded on first use.
     prep_file: String,
@@ -646,9 +640,6 @@ impl Engine {
             book_min_weight: 10,
             book_depth: 0,
             book_check: false,
-            book_sharp: true,
-            book_sharp_adv: 100,
-            sharp: Book::sharp(),
             prep_file: "esper-prep.bin".to_string(),
             prep_dir: "prep".to_string(),
             prep: None,
@@ -936,7 +927,7 @@ impl Engine {
 
     /// The `info string esper telemetry` line for a move played from a book,
     /// or "" with `Telemetry` off: kind "book", the move (UCI), where it came
-    /// from ("prep", "sharp" or "book") and that book's name.
+    /// from ("prep", "hand" or "book") and that book's name.
     fn book_telemetry(&self, m: Move, from: &BookFrom) -> String {
         if !self.shared.telemetry.0.load(Relaxed) {
             return String::new();
@@ -984,44 +975,25 @@ impl Engine {
         if !booked {
             return None;
         }
-        // The overlay belongs to the embedded book: its moves are that book's moves.
-        // Its moves trade draws for decisive games, which pays against a weaker
-        // opponent and costs against an equal one: without a known rating gap of
-        // `BookSharpAdv` only the choices made by hand (`learn` 1) are played.
-        let gap = match (self.rating_adv, self.own_rating, self.opp_rating) {
-            (0, own, opp) if own > 0 && opp > 0 => Some(own - opp),
-            (0, ..) => None,
-            (adv, ..) => Some(adv),
-        };
-        let weaker = self.book_sharp_adv <= 0 || gap.is_some_and(|g| g >= self.book_sharp_adv);
-        let by_hand = |b: &Book| b.moves(pos).iter().any(|m| m.learn == 1);
-        if self.book_sharp && self.book_file == book::EMBEDDED_NAME {
-            if let Some(m) = self.sharp.as_ref().filter(|b| weaker || by_hand(b)).and_then(|b| b.probe(pos, self.book_best, self.book_min_weight, fresh)) {
-                return Some((m, BookFrom::new("sharp", book::EMBEDDED_NAME)));
+        // Then the choices made by hand, which belong to the embedded book.
+        if self.book_file == book::EMBEDDED_NAME {
+            if let Some(m) = book::preferred(pos).filter(|&m| fresh(m)) {
+                return Some((m, BookFrom::new("hand", book::EMBEDDED_NAME)));
             }
         }
         let b = self.book.as_ref()?;
         b.probe(pos, self.book_best, self.book_min_weight, fresh).map(|m| (m, BookFrom::new("book", &b.name)))
     }
 
-    /// The moves the book may play in `pos` with their weights: the overlay's
-    /// for the steering side, the main book's otherwise.
-    fn book_candidates(&self, pos: &Position, steering: bool) -> Vec<(Move, f64)> {
-        let moves = |b: &Book| {
-            let all = b.moves(pos);
-            let top = all.first().map_or(0, |m| m.weight as u64);
-            all.iter()
-                .filter(|m| m.weight > 0 && 100 * m.weight as u64 >= self.book_min_weight as u64 * top)
-                .map(|m| (m.mv, m.weight as f64))
-                .collect::<Vec<_>>()
-        };
-        if steering && self.book_sharp && self.book_file == book::EMBEDDED_NAME {
-            let sharp = self.sharp.as_ref().map(&moves).unwrap_or_default();
-            if !sharp.is_empty() {
-                return sharp;
-            }
-        }
-        self.book.as_ref().map(&moves).unwrap_or_default()
+    /// The moves the book may play in `pos` with their weights.
+    fn book_candidates(&self, pos: &Position) -> Vec<(Move, f64)> {
+        let Some(b) = self.book.as_ref() else { return Vec::new() };
+        let all = b.moves(pos);
+        let top = all.first().map_or(0, |m| m.weight as u64);
+        all.iter()
+            .filter(|m| m.weight > 0 && 100 * m.weight as u64 >= self.book_min_weight as u64 * top)
+            .map(|m| (m.mv, m.weight as f64))
+            .collect()
     }
 
     /// `prepare [ms N] [budget S] [width K] [margin CP] [err CP] [contempt CP] [plies P]`:
@@ -1154,7 +1126,7 @@ impl Engine {
             // what the line leading to it is worth.
             let theirs = scout.is_some() && pos.stm != side;
             let known: Vec<book::BookMove> = if theirs { scout.as_ref().unwrap().moves(&pos) } else { Vec::new() };
-            let in_book = if theirs { Vec::new() } else { self.book_candidates(&pos, false) };
+            let in_book = if theirs { Vec::new() } else { self.book_candidates(&pos) };
             let node = if !known.is_empty() {
                 booked += 1;
                 prep::Node {
@@ -1312,11 +1284,9 @@ impl Engine {
         if let Some(m) = prepared.iter().find(|m| m.weight > 0) {
             println!("preparation plays: {}", to_san(&self.pos, m.mv));
         }
-        if self.book_sharp && self.book_file == book::EMBEDDED_NAME {
-            let sharp = self.sharp.as_ref().map(|b| b.moves(&self.pos)).unwrap_or_default();
-            if !sharp.is_empty() {
-                let names: Vec<String> = sharp.iter().map(|m| to_san(&self.pos, m.mv)).collect();
-                println!("sharp overlay plays: {}", names.join(", "));
+        if self.book_file == book::EMBEDDED_NAME {
+            if let Some(m) = book::preferred(&self.pos) {
+                println!("chosen by hand: {}", to_san(&self.pos, m));
             }
         }
         let moves = self.book.as_ref().unwrap().moves(&self.pos);
@@ -1551,8 +1521,6 @@ impl Engine {
                 self.prep_file = if v.is_empty() || v == "<empty>" { "esper-prep.bin".to_string() } else { v.to_string() };
                 self.prep_loaded = false;
             }
-            "booksharp" => self.book_sharp = value.trim().eq_ignore_ascii_case("true"),
-            "booksharpadv" => self.book_sharp_adv = value.trim().parse().unwrap_or(100),
             "bookcheck" => self.book_check = value.trim().eq_ignore_ascii_case("true"),
             "bookbestmove" => self.book_best = value.trim().eq_ignore_ascii_case("true"),
             "bookminweight" => {
@@ -1944,8 +1912,6 @@ impl Engine {
                 println!("option name BookBestMove type check default false");
                 println!("option name BookMinWeight type spin default 10 min 0 max 100");
                 println!("option name BookCheck type check default false");
-                println!("option name BookSharp type check default true");
-                println!("option name BookSharpAdv type spin default 100 min 0 max 2000");
                 println!("option name PrepFile type string default esper-prep.bin");
                 println!("option name PrepDir type string default prep");
                 println!("option name BookDepth type spin default 0 min 0 max 1000");
